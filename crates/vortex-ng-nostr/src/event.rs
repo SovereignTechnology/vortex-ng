@@ -402,6 +402,8 @@ mod tests {
         };
         let (author, _) = read_offer_event(&build(&eight).unwrap(), "regtest", NOW).unwrap();
         assert_eq!(author.relays, eight);
+        // A port, a path, a query and a percent-encoded `#` are fine.
+        build(&["wss://relay.example:443/nostr?x=1%23".to_string()]).unwrap();
         read_public_event(
             &public_event(&k, "regtest", "!orderbook", &[longest.as_str()], NOW).unwrap(),
             "regtest",
@@ -420,6 +422,7 @@ mod tests {
             vec!["wss://".to_string()],
             vec!["ws:///relay".to_string()],
             vec!["wss://?relay".to_string()],
+            vec!["wss://relay.example/#fragment".to_string()],
             vec![
                 "wss://relay.example".to_string(),
                 "relay2.example".to_string(),
