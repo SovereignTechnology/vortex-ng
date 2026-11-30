@@ -3,8 +3,10 @@
 //! One [`NickClient`] per nick, so a relay connection serves exactly one nick; a per-nick SOCKS proxy (an
 //! isolated Tor circuit) can be given. It subscribes to the nick's gift wraps and, as asked, to offers and
 //! public messages (filtering on single-letter tags only, as relays index no others), publishes, and sends
-//! private lines to the recipient's advertised relays. [`NickClient::next`] yields only events that passed
-//! every check of the draft, deduplicated by event id.
+//! private lines to the recipient's advertised relays. Gift wraps go out on a connection of their own, on a
+//! path of its own, never the one the nick subscribes on: a relay links everything sent over one
+//! connection, and would otherwise tie each wrap to its sender (the draft's network privacy).
+//! [`NickClient::next`] yields only events that passed every check of the draft, deduplicated by event id.
 
 use std::collections::HashSet;
 use std::net::SocketAddr;
@@ -61,6 +63,8 @@ pub struct NickClient {
     outbound: Outbound,
     /// This nick's own way out; a local shim behind it lives as long as the client.
     _path: NickPath,
+    /// The connection gift wraps go out on, on a path of its own (with its shim), opened at the first.
+    sender: tokio::sync::OnceCell<(Client, NickPath)>,
     // Only `next(&mut self)` touches the stream; the Mutex (reached via `get_mut`, never locked) makes the
     // client `Sync`, so futures holding `&NickClient` can be spawned.
     notifications: std::sync::Mutex<Pin<Box<dyn Stream<Item = ClientNotification> + Send>>>,
@@ -81,6 +85,16 @@ impl std::fmt::Debug for NickClient {
 
 fn io<E: std::fmt::Display>(e: E) -> ChannelError {
     ChannelError::Crypto(format!("relay: {e}"))
+}
+
+/// A relay client that connects by `path`. It holds no signer: every event is signed before it is sent,
+/// and it never answers a NIP-42 AUTH challenge, which on a connection carrying gift wraps would name
+/// the sender.
+fn relay_client(path: &NickPath) -> Client {
+    match path.proxy() {
+        Some(addr) => Client::builder().proxy(Proxy::all(addr)).build(),
+        None => Client::builder().build(),
+    }
 }
 
 impl NickClient {
@@ -113,10 +127,7 @@ impl NickClient {
             return Err(ChannelError::Invalid("at least one relay"));
         }
         let path = outbound.path().await.map_err(io)?;
-        let client = match path.proxy() {
-            Some(addr) => Client::builder().proxy(Proxy::all(addr)).build(),
-            None => Client::builder().build(),
-        };
+        let client = relay_client(&path);
         // Take the notification stream before subscribing, so no event is missed.
         let notifications = client.notifications();
         for relay in relays {
@@ -134,6 +145,7 @@ impl NickClient {
             client,
             outbound: outbound.clone(),
             _path: path,
+            sender: tokio::sync::OnceCell::new(),
             notifications: std::sync::Mutex::new(notifications),
             seen: HashSet::new(),
             reassembler: Reassembler::new(REASSEMBLY_CAP),
@@ -241,16 +253,16 @@ impl NickClient {
         if targets.is_empty() {
             return Err(ChannelError::Invalid("recipient advertises no relay"));
         }
+        let sender = self.sender().await?;
         for relay in &targets {
-            self.client
+            sender
                 .add_relay(relay.as_str())
                 .and_connect()
                 .await
                 .map_err(io)?;
         }
         for wrap in wrap_line(&self.keys, to, line, &self.relays, unix_now())? {
-            let out = self
-                .client
+            let out = sender
                 .send_event(&wrap)
                 .to(targets.iter().map(|r| r.as_str()))
                 .await
@@ -309,9 +321,26 @@ impl NickClient {
         None
     }
 
+    /// The connection gift wraps go out on: opened at the first, on a path of its own taken from the
+    /// nick's way out, so with [`Outbound::IsolatingProxy`] or `Outbound::Tor` it shares no circuit with the
+    /// nick's subscriptions.
+    async fn sender(&self) -> Result<&Client, ChannelError> {
+        let (client, _) = self
+            .sender
+            .get_or_try_init(|| async {
+                let path = self.outbound.path().await.map_err(io)?;
+                Ok::<_, ChannelError>((relay_client(&path), path))
+            })
+            .await?;
+        Ok(client)
+    }
+
     /// Disconnect from every relay.
     pub async fn shutdown(&self) {
         self.client.shutdown().await;
+        if let Some((sender, _)) = self.sender.get() {
+            sender.shutdown().await;
+        }
     }
 }
 

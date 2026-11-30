@@ -276,6 +276,97 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn gift_wraps_go_out_on_a_path_of_their_own() {
+        use vortex_ng_core::bitcoin::secp256k1::Secp256k1;
+        use vortex_ng_core::line::sign_line;
+        use vortex_ng_core::protocol::NOSTR_HOSTID;
+
+        use crate::testing::AuthSocks;
+
+        let relay = MockRelay::run().await.unwrap();
+        let port = relay
+            .url()
+            .await
+            .to_string()
+            .rsplit(':')
+            .next()
+            .unwrap()
+            .trim_end_matches('/')
+            .to_string();
+        let relays = vec![format!("ws://relay.test:{port}")];
+        let proxy = AuthSocks::start().await.unwrap();
+        let outbound = Outbound::IsolatingProxy(proxy.addr());
+        let wait = Duration::from_secs(10);
+        let mut maker =
+            NickClient::connect_via(NickKeys::generate(), "regtest", &relays, &outbound, wait)
+                .await
+                .unwrap();
+        let mut taker =
+            NickClient::connect_via(NickKeys::generate(), "regtest", &relays, &outbound, wait)
+                .await
+                .unwrap();
+        maker
+            .subscribe(unix_now() - 60, false, false)
+            .await
+            .unwrap();
+        taker
+            .subscribe(unix_now() - 60, false, false)
+            .await
+            .unwrap();
+        // Each nick's subscriptions, under credentials of its own.
+        assert_eq!(proxy.usernames().len(), 2);
+
+        let secp = Secp256k1::new();
+        let line = |from: &NickClient, to: &NickClient, command: &str| {
+            sign_line(
+                &secp,
+                from.keys().secret(),
+                to.keys().nick(),
+                command,
+                "0 1000000 ab P00",
+                NOSTR_HOSTID,
+            )
+            .unwrap()
+        };
+        let fill = line(&taker, &maker, "fill");
+        taker
+            .send_line(&maker.keys().nostr().public_key(), &relays, &fill)
+            .await
+            .unwrap();
+        let Some(Incoming::Private(msg, _)) = maker.next(wait).await else {
+            panic!("no private message")
+        };
+        assert_eq!(msg.from, taker.keys().nick());
+        // The taker's wrap went out on a third path, not the one it subscribes on.
+        assert_eq!(proxy.usernames().len(), 3);
+
+        // The maker's answer opens the maker's own; the taker's next message reuses its path.
+        let answer = line(&maker, &taker, "pubkey");
+        maker
+            .send_line(&taker.keys().nostr().public_key(), &relays, &answer)
+            .await
+            .unwrap();
+        let Some(Incoming::Private(msg, _)) = taker.next(wait).await else {
+            panic!("no answer")
+        };
+        assert_eq!(msg.from, maker.keys().nick());
+        taker
+            .send_line(&maker.keys().nostr().public_key(), &relays, &fill)
+            .await
+            .unwrap();
+        assert!(maker.next(wait).await.is_some());
+        assert_eq!(proxy.usernames().len(), 4);
+        assert!(
+            proxy
+                .seen()
+                .iter()
+                .all(|(_, to)| *to == format!("relay.test:{port}"))
+        );
+        maker.shutdown().await;
+        taker.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_nick_client_reaches_its_relay_through_the_shim() {
         let relay = MockRelay::run().await.unwrap();
         let url = relay.url().await.to_string();
