@@ -5,7 +5,8 @@
 //! public messages (filtering on single-letter tags only, as relays index no others), publishes, and sends
 //! private lines to the recipient's advertised relays. Gift wraps go out on a connection of their own, on a
 //! path of its own, never the one the nick subscribes on: a relay links everything sent over one
-//! connection, and would otherwise tie each wrap to its sender (the draft's network privacy).
+//! connection, and would otherwise tie each wrap to its sender (the draft's network privacy). Only the
+//! nick's own connection answers NIP-42 AUTH, with the nick key; the one gift wraps go out on never does.
 //! [`NickClient::next`] yields only events that passed every check of the draft, deduplicated by event id.
 
 use std::collections::HashSet;
@@ -15,7 +16,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures::{Stream, StreamExt};
 use nostr::prelude::{Event, EventId, Filter, Kind, Timestamp};
-use nostr_sdk::prelude::{Client, ClientNotification, Proxy};
+use nostr_sdk::prelude::{Client, ClientNotification, Proxy, SignerAuthenticator};
 use vortex_ng_channel::{MAX_UNLINKED, SideTasks};
 use vortex_ng_core::command::Command;
 use vortex_ng_core::line::PrivMsg;
@@ -87,14 +88,18 @@ fn io<E: std::fmt::Display>(e: E) -> ChannelError {
     ChannelError::Crypto(format!("relay: {e}"))
 }
 
-/// A relay client that connects by `path`. It holds no signer: every event is signed before it is sent,
-/// and it never answers a NIP-42 AUTH challenge, which on a connection carrying gift wraps would name
-/// the sender.
-fn relay_client(path: &NickPath) -> Client {
-    match path.proxy() {
-        Some(addr) => Client::builder().proxy(Proxy::all(addr)).build(),
-        None => Client::builder().build(),
+/// A relay client that connects by `path`. It holds no signer (every event is signed before it is sent),
+/// and it answers a NIP-42 AUTH challenge only when given `auth`, the key to answer with. Without one it
+/// never authenticates, as the connection gift wraps go out on must not: AUTH there would name the sender.
+fn relay_client(path: &NickPath, auth: Option<&NickKeys>) -> Client {
+    let mut builder = Client::builder();
+    if let Some(addr) = path.proxy() {
+        builder = builder.proxy(Proxy::all(addr));
     }
+    if let Some(keys) = auth {
+        builder = builder.authenticator(SignerAuthenticator::new(keys.nostr().clone()));
+    }
+    builder.build()
 }
 
 impl NickClient {
@@ -130,7 +135,9 @@ impl NickClient {
             ));
         }
         let path = outbound.path().await.map_err(io)?;
-        let client = relay_client(&path);
+        // The nick's own connection answers AUTH with the nick key, for relays that deliver a gift wrap only
+        // to its recipient. That tells the relay nothing new: this connection's subscription names the key.
+        let client = relay_client(&path, Some(&keys));
         // Take the notification stream before subscribing, so no event is missed.
         let notifications = client.notifications();
         for relay in relays {
@@ -332,7 +339,7 @@ impl NickClient {
             .sender
             .get_or_try_init(|| async {
                 let path = self.outbound.path().await.map_err(io)?;
-                Ok::<_, ChannelError>((relay_client(&path), path))
+                Ok::<_, ChannelError>((relay_client(&path, None), path))
             })
             .await?;
         Ok(client)
@@ -349,7 +356,7 @@ impl NickClient {
 
 #[cfg(test)]
 mod tests {
-    use nostr_sdk::prelude::MockRelay;
+    use nostr_sdk::prelude::{LocalRelay, LocalRelayBuilderNip42, MockRelay};
     use vortex_ng_core::bitcoin::secp256k1::Secp256k1;
     use vortex_ng_core::line::sign_line;
     use vortex_ng_core::offer::Pit;
@@ -472,6 +479,83 @@ mod tests {
 
     fn author_relays(url: &str) -> Vec<String> {
         vec![url.to_string()]
+    }
+
+    /// A local relay that wants NIP-42 AUTH `nip42` (before it serves reads, or before it takes events).
+    async fn relay_with_auth(nip42: LocalRelayBuilderNip42) -> (LocalRelay, String) {
+        let relay = LocalRelay::builder().nip42(nip42).build();
+        relay.run().await.unwrap();
+        let url = relay.url().await.to_string();
+        (relay, url)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_nick_authenticates_where_it_reads_its_mail_and_never_where_it_sends() {
+        let secp = Secp256k1::new();
+        let line = |from: &NickClient, to: &NickClient| {
+            sign_line(
+                &secp,
+                from.keys().secret(),
+                to.keys().nick(),
+                "fill",
+                "0 1000000 ab P00",
+                NOSTR_HOSTID,
+            )
+            .unwrap()
+        };
+
+        // A relay that serves gift wraps only after AUTH: the recipient's own connection authenticates
+        // with its nick key, and the line arrives.
+        let (_relay, url) = relay_with_auth(LocalRelayBuilderNip42::read()).await;
+        let (mut maker, taker) = pair(&url).await;
+        taker
+            .send_line(
+                &maker.keys().nostr().public_key(),
+                &author_relays(&url),
+                &line(&taker, &maker),
+            )
+            .await
+            .unwrap();
+        let Some(Incoming::Private(msg, _)) = maker.next(WAIT).await else {
+            panic!("no private message from behind AUTH")
+        };
+        assert_eq!(msg.from, taker.keys().nick());
+
+        // A relay that takes events only after AUTH (a conforming relay takes them without): a nick's own
+        // connection publishes there, authenticating with the nick key, which signs what it publishes anyway.
+        let (_strict, strict_url) = relay_with_auth(LocalRelayBuilderNip42::write()).await;
+        let author = NickClient::connect(
+            NickKeys::generate(),
+            "regtest",
+            &author_relays(&strict_url),
+            None,
+            WAIT,
+        )
+        .await
+        .unwrap();
+        let orderbook = public_event(
+            author.keys(),
+            "regtest",
+            "!orderbook",
+            &[strict_url.as_str()],
+            unix_now(),
+        )
+        .unwrap();
+        author.publish(&orderbook).await.unwrap();
+        author.shutdown().await;
+        // The connection gift wraps go out on never authenticates, so the wrap is not taken there.
+        assert!(
+            taker
+                .send_line(
+                    &maker.keys().nostr().public_key(),
+                    &author_relays(&strict_url),
+                    &line(&taker, &maker),
+                )
+                .await
+                .is_err()
+        );
+        maker.shutdown().await;
+        taker.shutdown().await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
