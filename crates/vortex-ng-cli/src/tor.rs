@@ -1,0 +1,146 @@
+//! How a command reaches relays, directory nodes and IRC servers: through Tor unless told otherwise. The Nostr
+//! draft says implementations MUST reach relays over Tor by default, with a direct connection an explicit
+//! opt-in. A command goes through a Tor daemon's SOCKS port, `--proxy <address>` or else 127.0.0.1:9050, and
+//! connects directly only with `--direct`, or on regtest when no `--proxy` is given.
+
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
+use std::time::Duration;
+
+use vortex_ng_core::bitcoin::Network;
+use vortex_ng_nostr::socks::Outbound;
+
+use crate::Failure;
+use crate::args::Args;
+use crate::wallet::failed;
+
+/// A Tor daemon's usual SOCKS port, where a command looks for Tor when not given `--proxy`.
+pub(crate) const DEFAULT_TOR: SocketAddr =
+    SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9050));
+/// How long a command waits to find a Tor daemon at [`DEFAULT_TOR`].
+const FIND_TOR: Duration = Duration::from_secs(3);
+
+/// The way out a command's options choose.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Way {
+    /// `--direct`: no Tor, which is said aloud.
+    Direct,
+    /// Regtest without `--proxy`: no Tor, as the relays and nodes of a regtest setup are local.
+    Local,
+    /// `--proxy <address>`: a SOCKS5 proxy, such as a Tor daemon's SOCKS port elsewhere.
+    Proxy(SocketAddr),
+    /// Neither option, outside regtest: the Tor daemon at [`DEFAULT_TOR`].
+    DefaultTor,
+}
+
+impl Way {
+    /// The way `--proxy` and `--direct` choose on `network` (`None` for a command on no one network).
+    pub(crate) fn of(args: &Args, network: Option<Network>) -> Result<Way, Failure> {
+        let proxy = args.get("proxy");
+        if args.flag("direct") {
+            return match proxy {
+                Some(_) => Err(Failure::Usage(
+                    "`--direct` and `--proxy` exclude each other".into(),
+                )),
+                None => Ok(Way::Direct),
+            };
+        }
+        match proxy {
+            Some(text) => text.parse().map(Way::Proxy).map_err(|_| {
+                Failure::Usage(
+                    "`--proxy` is the address of a SOCKS5 proxy, such as 127.0.0.1:9050".into(),
+                )
+            }),
+            None if network == Some(Network::Regtest) => Ok(Way::Local),
+            None => Ok(Way::DefaultTor),
+        }
+    }
+
+    /// Whether streams go through a proxy (Tor), as the onion directories and IRC need outside regtest.
+    pub(crate) fn is_proxied(self) -> bool {
+        matches!(self, Way::Proxy(_) | Way::DefaultTor)
+    }
+
+    /// The SOCKS5 address streams go through, if any. For [`Way::DefaultTor`] a Tor daemon must be listening
+    /// there; a command never falls back to connecting directly.
+    pub(crate) fn proxy(self) -> Result<Option<SocketAddr>, Failure> {
+        match self {
+            Way::Direct => {
+                eprintln!(
+                    "vortex-ng: connecting directly (`--direct`): every relay, directory node and IRC server \
+                     named sees this machine's address."
+                );
+                Ok(None)
+            }
+            Way::Local => Ok(None),
+            Way::Proxy(addr) => Ok(Some(addr)),
+            Way::DefaultTor => {
+                TcpStream::connect_timeout(&DEFAULT_TOR, FIND_TOR).map_err(|_| {
+                    failed(format!(
+                        "no Tor daemon answers at {DEFAULT_TOR}, which vortex-ng connects through unless told \
+                         otherwise: start one, give `--proxy <address>` (its SOCKS port), or `--direct` to \
+                         connect without Tor (every relay, directory node and IRC server named then sees this \
+                         machine's address)"
+                    ))
+                })?;
+                Ok(Some(DEFAULT_TOR))
+            }
+        }
+    }
+
+    /// How a command's nicks reach their channels: through Tor, each nick under SOCKS credentials of its own
+    /// (so Tor gives it circuits of its own), or directly.
+    pub(crate) fn outbound(self) -> Result<Outbound, Failure> {
+        Ok(match self.proxy()? {
+            Some(addr) => Outbound::IsolatingProxy(addr),
+            None => Outbound::Direct,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn way(given: &[&str], network: Option<Network>) -> Result<Way, Failure> {
+        let given: Vec<String> = given.iter().map(|s| s.to_string()).collect();
+        let args = Args::parse(&given, &["proxy"], &["direct"]).unwrap();
+        Way::of(&args, network)
+    }
+
+    fn ok(given: &[&str], network: Option<Network>) -> Way {
+        match way(given, network) {
+            Ok(way) => way,
+            Err(_) => panic!("{given:?} on {network:?} refused"),
+        }
+    }
+
+    #[test]
+    fn tor_unless_told_otherwise() {
+        let proxy: SocketAddr = "127.0.0.1:9150".parse().unwrap();
+        for network in [Some(Network::Signet), Some(Network::Testnet4), None] {
+            assert_eq!(ok(&[], network), Way::DefaultTor);
+            assert_eq!(ok(&["--direct"], network), Way::Direct);
+            assert_eq!(
+                ok(&["--proxy", "127.0.0.1:9150"], network),
+                Way::Proxy(proxy)
+            );
+        }
+        // Regtest connects directly unless given a proxy, and takes `--direct` too.
+        assert_eq!(ok(&[], Some(Network::Regtest)), Way::Local);
+        assert_eq!(ok(&["--direct"], Some(Network::Regtest)), Way::Direct);
+        assert_eq!(
+            ok(&["--proxy", "127.0.0.1:9150"], Some(Network::Regtest)),
+            Way::Proxy(proxy)
+        );
+        assert!(matches!(
+            way(&["--direct", "--proxy", "127.0.0.1:9150"], None),
+            Err(Failure::Usage(_))
+        ));
+        assert!(matches!(
+            way(&["--proxy", "tor"], None),
+            Err(Failure::Usage(_))
+        ));
+        assert!(Way::DefaultTor.is_proxied() && Way::Proxy(proxy).is_proxied());
+        assert!(!Way::Direct.is_proxied() && !Way::Local.is_proxied());
+    }
+}

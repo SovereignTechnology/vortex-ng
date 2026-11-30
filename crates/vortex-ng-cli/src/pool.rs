@@ -26,6 +26,7 @@ use vortex_ng_wallet::{MIXDEPTHS, PitWallet};
 use crate::args::Args;
 use crate::claims::Claims;
 use crate::market::{node, relays, runtime};
+use crate::tor::Way;
 use crate::wallet::{failed, network_name, parse};
 use crate::{Failure, secret, wallet};
 
@@ -42,20 +43,10 @@ fn usage(why: &str) -> Failure {
     Failure::Usage(why.into())
 }
 
-/// `--proxy <address>`: the SOCKS5 proxy pools are reached through; said aloud when there is none.
-fn proxy(args: &Args) -> Result<Option<SocketAddr>, Failure> {
-    match args.get("proxy") {
-        Some(text) => text.parse().map(Some).map_err(|_| {
-            usage("`--proxy` is the address of a SOCKS5 proxy, such as 127.0.0.1:9050")
-        }),
-        None => {
-            eprintln!(
-                "vortex-ng: connecting directly: every relay named sees this machine's address. Give \
-                 `--proxy <address>` (a Tor daemon's SOCKS port) to hide it."
-            );
-            Ok(None)
-        }
-    }
+/// The SOCKS5 proxy pools are reached through: Tor unless `--direct` (or regtest) says otherwise
+/// ([`Way`]); `network` is `None` for `pools`, which is on no one network.
+fn proxy(args: &Args, network: Option<Network>) -> Result<Option<SocketAddr>, Failure> {
+    Way::of(args, network)?.proxy()
 }
 
 /// The open pools on `relays`, one per pool key.
@@ -100,7 +91,7 @@ fn now() -> i64 {
 
 /// `vortex-ng pools`: the open joinstr pools on the relays named.
 pub(crate) fn pools(rest: &[String]) -> Result<(), Failure> {
-    let args = parse(rest, &["relays", "wait", "proxy"], &[])?;
+    let args = parse(rest, &["relays", "wait", "proxy"], &["direct"])?;
     let relays = relays(&args)?;
     if relays.is_empty() {
         return Err(usage(
@@ -108,7 +99,7 @@ pub(crate) fn pools(rest: &[String]) -> Result<(), Failure> {
         ));
     }
     let wait = args.number("wait", 10, 1..=600).map_err(Failure::Usage)?;
-    let proxy = proxy(&args)?;
+    let proxy = proxy(&args, None)?;
     let pools = gather_pools(&relays, proxy, Duration::from_secs(wait.into()))?;
     let now = now();
     for pool in &pools {
@@ -161,7 +152,7 @@ fn setup(args: &Args) -> Result<Setup, Failure> {
         chain,
         claims,
         mixdepth,
-        proxy: proxy(args)?,
+        proxy: proxy(args, Some(network))?,
     })
 }
 
@@ -346,7 +337,7 @@ const WALLET_OPTIONS: [&str; 10] = [
 pub(crate) fn join(rest: &[String]) -> Result<(), Failure> {
     let mut valued = WALLET_OPTIONS.to_vec();
     valued.extend(["pool", "wait"]);
-    let args = parse(rest, &valued, &["yes"])?;
+    let args = parse(rest, &valued, &["yes", "direct"])?;
     let wanted = args.required("pool").map_err(Failure::Usage)?.to_string();
     let relays = relays(&args)?;
     if relays.is_empty() {
@@ -395,7 +386,7 @@ pub(crate) fn join(rest: &[String]) -> Result<(), Failure> {
 pub(crate) fn create(rest: &[String]) -> Result<(), Failure> {
     let mut valued = WALLET_OPTIONS.to_vec();
     valued.extend(["denomination", "peers", "fee-rate", "expires"]);
-    let args = parse(rest, &valued, &["yes"])?;
+    let args = parse(rest, &valued, &["yes", "direct"])?;
     let relays = relays(&args)?;
     let Some(relay) = relays.first().cloned() else {
         return Err(usage("give the relay to announce on: `--relays <url>`"));

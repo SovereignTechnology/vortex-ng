@@ -38,6 +38,7 @@ use crate::args::Args;
 use crate::claims::Claims;
 use crate::podle_log::PodleLog;
 use crate::seen_log::SeenLog;
+use crate::tor::Way;
 use crate::wallet::{failed, network_name, parse};
 use crate::{Failure, lightning, secret, wallet};
 
@@ -147,7 +148,7 @@ fn meeting(args: &Args) -> Result<Meeting, Failure> {
 
 impl Meeting {
     /// JoinMarket's onion directories and IRC are for regtest only in this pre-release (ADR 0007): nothing
-    /// here has been tried on a live network. Outside regtest they also need a proxy; that is checked first,
+    /// here has been tried on a live network. Outside regtest they also need Tor; that is checked first,
     /// so the rule is already in force on the day the regtest limit goes.
     fn allowed_on(&self, network: Network, proxied: bool) -> Result<(), Failure> {
         if (self.directories.is_empty() && self.irc.is_empty()) || network == Network::Regtest {
@@ -156,8 +157,8 @@ impl Meeting {
         Err(failed(if proxied {
             "JoinMarket's onion directories and IRC are enabled on regtest only in this pre-release"
         } else {
-            "outside regtest JoinMarket's onion directories and IRC need `--proxy <address>` (a Tor \
-             daemon's SOCKS port), and in this pre-release they are enabled on regtest only"
+            "outside regtest JoinMarket's onion directories and IRC need Tor (leave out `--direct`), and in \
+             this pre-release they are enabled on regtest only"
         }))
     }
 }
@@ -210,26 +211,6 @@ fn open_pit_wallet(
     let claims = Claims::open(path).map_err(failed)?;
     claims.apply(&mut pit_wallet).map_err(failed)?;
     Ok((pit_wallet, claims))
-}
-
-/// How the command's nicks reach their channels: through `--proxy` when given, each nick under SOCKS
-/// credentials of its own; directly otherwise, which is said aloud.
-fn outbound(args: &Args) -> Result<Outbound, Failure> {
-    match args.get("proxy") {
-        Some(text) => {
-            let addr = text.parse().map_err(|_| {
-                usage("`--proxy` is the address of a SOCKS5 proxy, such as 127.0.0.1:9050")
-            })?;
-            Ok(Outbound::IsolatingProxy(addr))
-        }
-        None => {
-            eprintln!(
-                "vortex-ng: connecting directly: every relay, directory node and IRC server named sees \
-                 this machine's address. Give `--proxy <address>` (a Tor daemon's SOCKS port) to hide it."
-            );
-            Ok(Outbound::Direct)
-        }
-    }
 }
 
 fn fee_text(offer: &Offer) -> String {
@@ -369,10 +350,13 @@ pub(crate) fn orderbook(rest: &[String]) -> Result<(), Failure> {
         "proxy",
     ];
     valued.extend(RPC_OPTIONS);
-    let args = parse(rest, &valued, &[])?;
+    let args = parse(rest, &valued, &["direct"])?;
     let network = wallet::network(&args)?;
     let meeting = meeting(&args)?;
-    meeting.allowed_on(network, args.get("proxy").is_some())?;
+    let way = Way::of(&args, Some(network))?;
+    meeting.allowed_on(network, way.is_proxied())?;
+    // Tor is found (or not) before anything is held, committed or asked.
+    let outbound = way.outbound()?;
     let only = match args.get("pit") {
         Some(_) => Some(wallet::pit(&args)?.0),
         None => None,
@@ -383,7 +367,6 @@ pub(crate) fn orderbook(rest: &[String]) -> Result<(), Failure> {
         Some(_) => Some(node(&args, network)?),
         None => None,
     };
-    let outbound = outbound(&args)?;
     let channel = channel_network(network);
     let (us, seen_on, book) = runtime()?.block_on(async {
         let (mut client, labels) =
@@ -506,7 +489,7 @@ pub(crate) fn maker(rest: &[String]) -> Result<(), Failure> {
         "serve-onion",
     ];
     valued.extend(RPC_OPTIONS);
-    let args = parse(rest, &valued, &[])?;
+    let args = parse(rest, &valued, &["direct"])?;
     let meeting = meeting(&args)?;
     let serve = serve(&args, &meeting)?;
     let (pit, pit_name) = wallet::pit(&args)?;
@@ -550,7 +533,10 @@ pub(crate) fn maker(rest: &[String]) -> Result<(), Failure> {
 
     let file = wallet::open(&args)?;
     let network = file.network();
-    meeting.allowed_on(network, args.get("proxy").is_some())?;
+    let way = Way::of(&args, Some(network))?;
+    meeting.allowed_on(network, way.is_proxied())?;
+    // Tor is found (or not) before anything is held, committed or asked.
+    let outbound = way.outbound()?;
     let chain = node(&args, network)?;
     let (pit_wallet, claims) = open_pit_wallet(&args, &file, pit)?;
     let mut maker = Maker::new(MakerConfig::new(Vec::new()), pit_wallet).map_err(failed)?;
@@ -567,7 +553,6 @@ pub(crate) fn maker(rest: &[String]) -> Result<(), Failure> {
         birthday: file.birthday(),
         upkeep: Duration::from_secs(upkeep.into()),
     };
-    let outbound = outbound(&args)?;
     let channel = channel_network(network);
     runtime()?.block_on(async {
         let serving = match &serve {
@@ -848,6 +833,7 @@ pub(crate) fn coinjoin(rest: &[String]) -> Result<(), Failure> {
             "from-closes",
             "from-lnd",
             "merge-closes",
+            "direct",
         ],
     )?;
     if args.flag("from-closes") && args.flag("from-lnd") {
@@ -906,7 +892,10 @@ pub(crate) fn coinjoin(rest: &[String]) -> Result<(), Failure> {
     let wallet_path = Path::new(args.required("wallet").map_err(Failure::Usage)?);
     let file = wallet::open(&args)?;
     let network = file.network();
-    meeting.allowed_on(network, args.get("proxy").is_some())?;
+    let way = Way::of(&args, Some(network))?;
+    meeting.allowed_on(network, way.is_proxied())?;
+    // Tor is found (or not) before anything is held, committed or asked.
+    let outbound = way.outbound()?;
     let chain = node(&args, network)?;
     let (mut pit_wallet, claims) = open_pit_wallet(&args, &file, pit)?;
     let height = pit_wallet.sync(&chain, file.birthday()).map_err(failed)?;
@@ -1066,7 +1055,6 @@ pub(crate) fn coinjoin(rest: &[String]) -> Result<(), Failure> {
     if args.flag("strict-routes") {
         taker = taker.require_first_hand();
     }
-    let outbound = outbound(&args)?;
     let channel = channel_network(network);
     let tx = runtime()?.block_on(async {
         let (mut client, _) =

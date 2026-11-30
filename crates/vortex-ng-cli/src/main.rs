@@ -17,6 +17,7 @@ mod podle_log;
 mod pool;
 mod secret;
 mod seen_log;
+mod tor;
 mod wallet;
 
 use std::process::ExitCode;
@@ -53,12 +54,12 @@ Usage:
   vortex-ng coins     --wallet <file> node [--pit sw0|tr0|wsh0] [--mixdepth 0-4] [--closes-only]
                       [--outpoints]
   vortex-ng lnd-coins --network <network> lnd [--closes-only] [--outpoints]
-  vortex-ng pools     --relays <url[,url...]> [--wait <seconds>] [--proxy <address>]
+  vortex-ng pools     --relays <url[,url...]> [--wait <seconds>] [--proxy <address> | --direct]
   vortex-ng pool join   --wallet <file> --relays <url[,url...]> --pool <id|key> node [--pit sw0|tr0]
-                        [--mixdepth 0-4] [--wait <seconds>] [--proxy <address>] [--yes]
+                        [--mixdepth 0-4] [--wait <seconds>] [--proxy <address> | --direct] [--yes]
   vortex-ng pool create --wallet <file> --relays <url> --denomination <sats> --peers <n> node
                         [--pit sw0|tr0] [--mixdepth 0-4] [--fee-rate <sat/vB>] [--expires <seconds>]
-                        [--proxy <address>] [--yes]
+                        [--proxy <address> | --direct] [--yes]
   vortex-ng --version
 
 where: at least one of these. None is on by default.
@@ -67,8 +68,8 @@ where: at least one of these. None is on by default.
   --irc <host:port[,...]>          JoinMarket's IRC pit. TLS unless the host is an onion or loopback;
                                    `irc://host:port` is plain text, for regtest.
 --directories and --irc work on regtest only in this pre-release, and are refused elsewhere; outside regtest
-they also need --proxy. A maker uses one nick on all its channels, a taker a different nick on each. A round
-stays on the channel its `!fill` came on. `orderbook` shows the channel each offer came from.
+they also need Tor (no --direct). A maker uses one nick on all its channels, a taker a different nick on
+each. A round stays on the channel its `!fill` came on. `orderbook` shows the channel each offer came from.
 
 --serve-onion <name>.onion:<port> (maker, with --directories): a v3 onion service your Tor daemon already
 forwards to 127.0.0.1:<port> (torrc: HiddenServicePort <port> 127.0.0.1:<port>). The maker listens there and
@@ -116,10 +117,11 @@ and it merges coins of different channels only with `--merge-closes`. The node c
 <n> must hold a coin of the pit to commit to (five confirmations, a fifth of the amount, not from a CoinJoin,
 never committed to before). The makers see that coin and can link it to the round: keep a small one for it.
 
-`orderbook`, `maker` and `coinjoin` take `--proxy <address>`: a SOCKS5 proxy that isolates streams by
-username and password, such as a Tor daemon's SOCKS port (127.0.0.1:9050). Every nick, a maker's throwaway
-`!hp2` nick included, then reaches its channels under credentials of its own. Without it every relay,
-directory node and IRC server named sees this machine's address, and the command says so.
+Tor: `orderbook`, `maker`, `coinjoin` and the pool commands go through a Tor daemon's SOCKS port,
+127.0.0.1:9050 unless `--proxy <address>` names another, and stop if none answers. Every nick, a maker's
+throwaway `!hp2` nick included, reaches its channels under SOCKS credentials of its own, so Tor gives it
+circuits of its own. `--direct` connects without Tor: every relay, directory node and IRC server named then
+sees this machine's address, and the command says so. On regtest, without `--proxy`, commands connect directly.
 
 Networks: regtest, signet, testnet4, testnet. Mainnet wallets are disabled in this pre-release.
 

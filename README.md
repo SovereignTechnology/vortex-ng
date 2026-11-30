@@ -98,7 +98,7 @@ vortex-ng lnd-coins --network <network> lnd [--closes-only] [--outpoints]
   text and works on regtest only.
 
 `--directories` and `--irc` work on regtest only in this pre-release and are refused on any other network
-(ADR 0007). Outside regtest they also need `--proxy`, a Tor daemon's SOCKS port. On several channels at once a
+(ADR 0007). Outside regtest they also need Tor, so they refuse `--direct`. On several channels at once a
 maker uses one nick on all of them and a taker a different nick on each, and a round stays on the channel its
 `!fill` came on. An IRC server whose signature domain (its `NETWORK` name) could be mistaken for another
 channel's is refused.
@@ -212,12 +212,14 @@ one round the makers can link them, since every one of them sees the round's com
   `coinjoin` or a pool holds, until when, and the highest address index handed out on each chain, read and
   written under a file lock. A coin one of them holds is never put into another's transaction and no address
   is handed out twice, so a `maker` and `pool` commands can run on one wallet at the same time (issue #51).
-- `orderbook`, `maker` and `coinjoin` take `--proxy <address>`: a SOCKS5 proxy that isolates streams by
-  username and password, such as a Tor daemon's SOCKS port (`127.0.0.1:9050`). Every nick then reaches its
-  channels under credentials of its own, so Tor gives it circuits of its own: a maker and the throwaway nick it
-  sends `!hp2` from share nothing. Host names are resolved by the proxy, never on this machine. A proxy that
-  takes no credentials could not keep nicks apart and is refused. **Without `--proxy` every relay, directory
-  node and IRC server named sees this machine's address**, and the command says so when it starts. In-process Tor (arti, feature `tor` of
+- **Tor by default.** `orderbook`, `maker`, `coinjoin` and the pool commands go through a Tor daemon's SOCKS
+  port: `127.0.0.1:9050`, or the one `--proxy <address>` names. If none answers there, the command stops
+  rather than connect without Tor. Every nick reaches its channels under SOCKS credentials of its own, so Tor
+  gives it circuits of its own: a maker and the throwaway nick it sends `!hp2` from share nothing. Host names
+  are resolved by the proxy, never on this machine. A proxy that takes no credentials could not keep nicks apart
+  and is refused. `--direct` connects without Tor: **every relay, directory node and IRC server named then sees
+  this machine's address**, and the command says so when it starts. On regtest, where the relays and nodes are
+  local, commands connect directly unless given `--proxy`. In-process Tor (arti, feature `tor` of
   `vortex-ng-nostr`) is not wired into the commands yet.
 
 ## Building

@@ -200,7 +200,7 @@ fn show(logs: &[PathBuf]) -> String {
         .join("\n---\n")
 }
 
-/// Off regtest, every command refuses the legacy channels, naming `--proxy` when it is missing, and before
+/// Off regtest, every command refuses the legacy channels, naming Tor when told to go without it, and before
 /// connecting to anything.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_legacy_channels_are_refused_outside_regtest() {
@@ -237,21 +237,67 @@ async fn the_legacy_channels_are_refused_outside_regtest() {
         ] {
             let mut args = command.clone();
             args.extend(channel);
-            let bare = run(&args);
+            let mut direct = args.clone();
+            direct.push("--direct");
+            let bare = run(&direct);
             let said = String::from_utf8_lossy(&bare.stderr);
-            assert_eq!(bare.status.code(), Some(1), "{args:?}: {said}");
-            assert!(said.contains("need `--proxy"), "{args:?}: {said}");
+            assert_eq!(bare.status.code(), Some(1), "{direct:?}: {said}");
+            assert!(said.contains("need Tor"), "{direct:?}: {said}");
 
-            args.extend(["--proxy", &proxy_addr]);
-            let proxied = run(&args);
-            let said = String::from_utf8_lossy(&proxied.stderr);
-            assert_eq!(proxied.status.code(), Some(1), "{args:?}: {said}");
-            assert!(said.contains("on regtest only"), "{args:?}: {said}");
-            assert!(!said.contains("need `--proxy"), "{args:?}: {said}");
+            // Through Tor, the default one or a proxy named, they are regtest-only, before Tor is looked for.
+            for tor in [vec![], vec!["--proxy", proxy_addr.as_str()]] {
+                let mut args = args.clone();
+                args.extend(tor);
+                let proxied = run(&args);
+                let said = String::from_utf8_lossy(&proxied.stderr);
+                assert_eq!(proxied.status.code(), Some(1), "{args:?}: {said}");
+                assert!(said.contains("on regtest only"), "{args:?}: {said}");
+                assert!(!said.contains("need Tor"), "{args:?}: {said}");
+            }
         }
     }
     assert!(proxy.seen().is_empty(), "{:?}", proxy.seen());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Off regtest a command goes through Tor unless told otherwise: with no Tor daemon at 127.0.0.1:9050 and no
+/// `--proxy`, it stops, naming both ways on, rather than connect directly; `--direct` and `--proxy` together
+/// are refused.
+#[test]
+fn off_regtest_a_command_without_tor_stops() {
+    if std::net::TcpStream::connect("127.0.0.1:9050").is_ok() {
+        eprintln!("a Tor daemon (or something) listens on 127.0.0.1:9050 here: nothing to check");
+        return;
+    }
+    for args in [
+        vec![
+            "orderbook",
+            "--network",
+            "signet",
+            "--relays",
+            "ws://relay.test:7777",
+        ],
+        vec!["pools", "--relays", "ws://relay.test:7777"],
+    ] {
+        let out = run(&args);
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {said}");
+        assert!(
+            said.contains("no Tor daemon answers at 127.0.0.1:9050"),
+            "{args:?}: {said}"
+        );
+        assert!(
+            said.contains("`--proxy") && said.contains("`--direct`"),
+            "{args:?}: {said}"
+        );
+
+        let mut both = args.clone();
+        both.extend(["--direct", "--proxy", "127.0.0.1:9150"]);
+        let out = run(&both);
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert_ne!(out.status.code(), Some(0), "{both:?}: {said}");
+        assert!(said.contains("exclude each other"), "{both:?}: {said}");
+    }
 }
 
 /// `--serve-onion` takes a v3 onion and a port, needs `--directories`, and is checked before anything starts.
