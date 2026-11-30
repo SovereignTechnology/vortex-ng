@@ -1,12 +1,14 @@
 //! A whole CoinJoin over a real relay: two makers and a taker, each with its own nick and wallet, talking
 //! only through gift-wrapped Nostr events on nostr-sdk's in-process relay. The makers hold fidelity bonds
 //! and charge a fee, so under joinmarket-ng's default policy (bondless makers only at zero fee) the round
-//! happens only if their `!tbond` proofs cross the relay and verify against the chain.
+//! happens only if their `!tbond` proofs cross the relay and verify against the chain. A subscriber to
+//! everything the relay carries checks what the nick keys published.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use nostr_sdk::prelude::MockRelay;
+use futures::StreamExt;
+use nostr_sdk::prelude::{Client, ClientNotification, Event, EventId, Filter, Kind, MockRelay};
 use vortex_ng_chain::Utxo;
 use vortex_ng_core::bitcoin::block::{Header, Version as BlockVersion};
 use vortex_ng_core::bitcoin::blockdata::constants::genesis_block;
@@ -23,6 +25,7 @@ use vortex_ng_core::protocol::NOSTR_HOSTID;
 use vortex_ng_maker::MakerConfig;
 use vortex_ng_nostr::client::NickClient;
 use vortex_ng_nostr::keys::NickKeys;
+use vortex_ng_nostr::{KIND_OFFER, KIND_PUBLIC};
 use vortex_ng_taker::{MAX_PUBKEY_CANDIDATES, podle_for};
 use vortex_ng_wallet::{PitWallet, Seed};
 
@@ -132,24 +135,24 @@ async fn a_whole_coinjoin_over_a_nostr_relay() {
     let mut taker_wallet = funded(pit, "taker", 600_000, None, 20, &mut utxos);
     let chain = SharedChain(Arc::new(utxos));
     let until = Instant::now() + Duration::from_secs(60);
+    // Everything the relay carries from here on, as one subscriber to all of it sees it (ephemeral kinds
+    // included, which the relay forwards but never stores).
+    let carried = watch_relay(&url).await;
+    let mut nicks = HashSet::new();
 
     // Two makers, each its own task, nick and connection.
     let mut handles = Vec::new();
     for (i, wallet) in maker_wallets.into_iter().enumerate() {
         let (chain, url) = (chain.clone(), url.clone());
+        let keys = NickKeys::generate();
+        nicks.insert(keys.nostr().public_key());
         handles.push(tokio::spawn(async move {
             let offer =
                 Offer::parse("tr0absoffer", &format!("{i} 10000 10000000 100 500")).unwrap();
             let mut maker = Maker::new(MakerConfig::new(vec![offer]), wallet).unwrap();
-            let mut client = NickClient::connect(
-                NickKeys::generate(),
-                "regtest",
-                &[url],
-                None,
-                CONNECT_TIMEOUT,
-            )
-            .await
-            .unwrap();
+            let mut client = NickClient::connect(keys, "regtest", &[url], None, CONNECT_TIMEOUT)
+                .await
+                .unwrap();
             run_maker(&mut maker, &mut client, &chain, "regtest", until).await
         }));
     }
@@ -196,10 +199,12 @@ async fn a_whole_coinjoin_over_a_nostr_relay() {
     let taker_key = client.keys().nostr().public_key();
     let taker_nick = client.keys().nick().to_string();
     let eve_url = url.clone();
+    let eve_keys = NickKeys::generate();
+    nicks.extend([taker_key, eve_keys.nostr().public_key()]);
     let eve = tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(3_300)).await;
         let eve = NickClient::connect(
-            NickKeys::generate(),
+            eve_keys,
             "regtest",
             std::slice::from_ref(&eve_url),
             None,
@@ -251,6 +256,72 @@ async fn a_whole_coinjoin_over_a_nostr_relay() {
     for handle in handles {
         handle.abort();
     }
+
+    // A nick key publishes offers, public messages and offer deletions, nothing else (no profile, contact
+    // list or relay list to link it by). Private messages leave only as gift wraps, each under a key of
+    // its own: never a nick's, never another wrap's. No seal or rumor reaches the relay bare.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let carried = carried.lock().unwrap().clone();
+    let nick_kinds = [
+        Kind::Custom(KIND_OFFER),
+        Kind::Custom(KIND_PUBLIC),
+        Kind::EventDeletion,
+    ];
+    for event in carried.values() {
+        if nicks.contains(&event.pubkey) {
+            assert!(
+                nick_kinds.contains(&event.kind),
+                "a nick key published kind {}",
+                event.kind
+            );
+        } else {
+            // The other authors: the wraps' one-time keys, and the throwaway nick a `!hp2` goes out under.
+            assert!(
+                [Kind::GiftWrap, Kind::Custom(KIND_PUBLIC)].contains(&event.kind),
+                "kind {} on the relay",
+                event.kind
+            );
+        }
+    }
+    let wraps: Vec<_> = carried
+        .values()
+        .filter(|e| e.kind == Kind::GiftWrap)
+        .collect();
+    let wrap_keys: HashSet<_> = wraps.iter().map(|e| e.pubkey).collect();
+    assert!(wraps.len() >= 10, "{} gift wraps", wraps.len());
+    assert_eq!(wrap_keys.len(), wraps.len());
+    // The round's public side crossed the same relay: the makers' offers and the taker's `!orderbook`.
+    assert!(
+        carried
+            .values()
+            .any(|e| e.kind == Kind::Custom(KIND_OFFER) && nicks.contains(&e.pubkey))
+    );
+    assert!(
+        carried
+            .values()
+            .any(|e| e.kind == Kind::Custom(KIND_PUBLIC) && e.pubkey == taker_key)
+    );
+}
+
+/// Every event `url` carries from now on, by id, as a subscriber to all of it sees it.
+async fn watch_relay(url: &str) -> Arc<std::sync::Mutex<HashMap<EventId, Event>>> {
+    let watcher = Client::builder().build();
+    watcher.add_relay(url).await.unwrap();
+    watcher.connect().and_wait(CONNECT_TIMEOUT).await;
+    let mut notifications = watcher.notifications();
+    watcher.subscribe(vec![Filter::new()]).await.unwrap();
+    let carried = Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let sink = carried.clone();
+    tokio::spawn(async move {
+        // Owning the client keeps its connection open for the rest of the test.
+        let _watcher = watcher;
+        while let Some(notification) = notifications.next().await {
+            if let ClientNotification::Event { event, .. } = notification {
+                sink.lock().unwrap().insert(event.id, *event);
+            }
+        }
+    });
+    carried
 }
 
 /// Counts the chain lookups a bond check makes.
