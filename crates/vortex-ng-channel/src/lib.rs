@@ -14,6 +14,7 @@ pub mod set;
 pub mod socks;
 #[cfg(any(test, feature = "test-util"))]
 pub mod testing;
+pub mod tls;
 #[cfg(feature = "tor")]
 pub mod tor;
 

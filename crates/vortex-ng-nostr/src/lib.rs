@@ -10,6 +10,7 @@ pub mod channel;
 pub mod client;
 pub mod event;
 pub mod keys;
+pub mod nip11;
 pub mod pool;
 pub mod private;
 pub use vortex_ng_channel::socks;

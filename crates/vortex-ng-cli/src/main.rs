@@ -62,7 +62,9 @@ Usage:
   vortex-ng --version
 
 where: at least one of these. None is on by default.
-  --relays <url[,url...]>          Nostr relays.
+  --relays <url[,url...]>          Nostr relays. Outside regtest each relay's NIP-11 document is read first
+                                   (over --proxy when given); one without NIP-40 or below the channel's
+                                   limits is not used.
   --directories <host:port[,...]>  JoinMarket's onion directory nodes.
   --irc <host:port[,...]>          JoinMarket's IRC pit. TLS unless the host is an onion or loopback;
                                    `irc://host:port` is plain text, for regtest.

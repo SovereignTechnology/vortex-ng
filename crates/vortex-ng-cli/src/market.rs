@@ -78,6 +78,63 @@ pub(crate) fn relays(args: &Args) -> Result<Vec<String>, Failure> {
     Ok(relays)
 }
 
+/// How long a relay has to hand over its NIP-11 document.
+const NIP11_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The relays of `relays` a command uses: those whose NIP-11 document shows they can carry the channel (the
+/// draft's relay requirements), each read on a path no nick uses. On regtest every relay is used, as local
+/// test relays serve no document. Fewer than three relays from different operators is allowed, with a word.
+async fn usable_relays(
+    network: &str,
+    relays: &[String],
+    outbound: &Outbound,
+) -> Result<Vec<String>, Failure> {
+    if network == "regtest" {
+        return Ok(relays.to_vec());
+    }
+    let checked = vortex_ng_nostr::nip11::check_all(relays, outbound, NIP11_TIMEOUT).await;
+    let (usable, operators) = pick_relays(relays, checked);
+    if usable.is_empty() {
+        return Err(failed(
+            "no relay given can carry the channel (see above): nothing was sent",
+        ));
+    }
+    if operators < 3 {
+        eprintln!(
+            "vortex-ng: {} usable relay(s) from {operators} operator(s): use at least three relays run by \
+             different operators, so that no one of them sees every message or can stop the channel.",
+            usable.len()
+        );
+    }
+    Ok(usable)
+}
+
+/// The relays whose check passed, each one not used named on stderr with why, and how many operators the usable
+/// ones have at least: one per distinct key their documents give, and one for each relay whose gives none.
+fn pick_relays(
+    relays: &[String],
+    checked: Vec<Result<vortex_ng_nostr::nip11::RelayDocument, String>>,
+) -> (Vec<String>, usize) {
+    let mut usable = Vec::new();
+    let mut keys = HashSet::new();
+    let mut unnamed = 0;
+    for (relay, result) in relays.iter().zip(checked) {
+        match result {
+            Ok(doc) => {
+                usable.push(relay.clone());
+                match doc.operator {
+                    Some(key) => {
+                        keys.insert(key);
+                    }
+                    None => unnamed += 1,
+                }
+            }
+            Err(why) => eprintln!("vortex-ng: not using {relay}: {why}"),
+        }
+    }
+    (usable, keys.len() + unnamed)
+}
+
 /// Directory nodes a command may use at most.
 const MAX_DIRECTORIES: usize = 16;
 
@@ -293,11 +350,11 @@ async fn channels(
     let mut set: Vec<Box<dyn DynChannel>> = Vec::new();
     let mut labels = Vec::new();
     if !meeting.relays.is_empty() {
+        let relays = usable_relays(network, &meeting.relays, outbound).await?;
         let keys = NickKeys::from_identity(identity()).map_err(failed)?;
-        let nostr =
-            NickClient::connect_via(keys, network, &meeting.relays, outbound, CONNECT_TIMEOUT)
-                .await
-                .map_err(failed)?;
+        let nostr = NickClient::connect_via(keys, network, &relays, outbound, CONNECT_TIMEOUT)
+            .await
+            .map_err(failed)?;
         set.push(Box::new(nostr));
         labels.push("nostr".to_string());
     }
@@ -1133,4 +1190,47 @@ pub(crate) fn coinjoin(rest: &[String]) -> Result<(), Failure> {
         total.saturating_sub(amount).saturating_sub(kept)
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use vortex_ng_nostr::nip11::RelayDocument;
+
+    use super::*;
+
+    #[test]
+    fn relays_that_failed_their_check_are_dropped_and_operators_counted() {
+        let relays: Vec<String> = [
+            "wss://a.example",
+            "wss://b.example",
+            "wss://c.example",
+            "wss://d.example",
+        ]
+        .map(String::from)
+        .to_vec();
+        let run_by = |key: Option<&str>| {
+            Ok(RelayDocument {
+                operator: key.map(String::from),
+            })
+        };
+        // Two relays of one operator, one that names none, and one ruled out.
+        let (usable, operators) = pick_relays(
+            &relays,
+            vec![
+                run_by(Some("k1")),
+                run_by(Some("k1")),
+                Err("its NIP-11 document does not list NIP-40 (expiration)".to_string()),
+                run_by(None),
+            ],
+        );
+        assert_eq!(
+            usable,
+            ["wss://a.example", "wss://b.example", "wss://d.example"]
+        );
+        assert_eq!(operators, 2);
+        let (usable, operators) =
+            pick_relays(&relays, relays.iter().map(|_| Err("x".into())).collect());
+        assert!(usable.is_empty());
+        assert_eq!(operators, 0);
+    }
 }
