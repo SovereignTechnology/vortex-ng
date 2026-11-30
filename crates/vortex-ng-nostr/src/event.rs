@@ -402,8 +402,15 @@ mod tests {
         };
         let (author, _) = read_offer_event(&build(&eight).unwrap(), "regtest", NOW).unwrap();
         assert_eq!(author.relays, eight);
-        // A port, a path, a query and a percent-encoded `#` are fine.
-        build(&["wss://relay.example:443/nostr?x=1%23".to_string()]).unwrap();
+        // A port, a path, a query and a percent-encoded `#` are fine, and so are onion names and addresses.
+        for usual in [
+            "wss://relay.example:443/nostr?x=1%23",
+            "ws://abcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqrstuvwx.onion",
+            "ws://127.0.0.1:7777",
+            "ws://[::1]:7777/",
+        ] {
+            build(&[usual.to_string()]).unwrap();
+        }
         read_public_event(
             &public_event(&k, "regtest", "!orderbook", &[longest.as_str()], NOW).unwrap(),
             "regtest",
@@ -423,6 +430,9 @@ mod tests {
             vec!["ws:///relay".to_string()],
             vec!["wss://?relay".to_string()],
             vec!["wss://relay.example/#fragment".to_string()],
+            vec!["wss://:443".to_string()],
+            vec!["wss://user@relay.example".to_string()],
+            vec!["wss://relay.example:port".to_string()],
             vec![
                 "wss://relay.example".to_string(),
                 "relay2.example".to_string(),
