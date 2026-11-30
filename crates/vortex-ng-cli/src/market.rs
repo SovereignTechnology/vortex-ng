@@ -1100,8 +1100,12 @@ pub(crate) fn coinjoin(rest: &[String]) -> Result<(), Failure> {
         lightning::check_before_round(lnd, &inputs)?;
     }
     // Held in `<wallet>.claims` for the round, which ends at the latest the gathering plus five minutes from
-    // now: a maker or a pool on this wallet puts none of them into another transaction.
-    let round_ends = unix_now() + u64::from(wait) + 300;
+    // now: a maker or a pool on this wallet puts none of them into another transaction. The round's deadline
+    // is taken now too, so setting up its channels (connections, the relays' NIP-11 documents) comes out of
+    // the round's time and never runs it past the hold.
+    let round_time = Duration::from_secs(u64::from(wait) + 300);
+    let round_ends = unix_now() + round_time.as_secs();
+    let round_deadline = Instant::now() + round_time;
     if !claims.hold_until(&outpoints, round_ends).map_err(failed)? {
         return Err(failed(
             "another command on this wallet has just taken one of these coins: nothing was sent",
@@ -1139,7 +1143,7 @@ pub(crate) fn coinjoin(rest: &[String]) -> Result<(), Failure> {
             &chain,
             &cfg,
             gather,
-            Instant::now() + gather + Duration::from_secs(300),
+            round_deadline,
         )
         .await;
         client.shutdown().await;
