@@ -8,7 +8,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use futures::StreamExt;
-use nostr_sdk::prelude::{Client, ClientNotification, Event, EventId, Filter, Kind, MockRelay};
+use nostr_sdk::prelude::{
+    Client, ClientNotification, Event, EventBuilder, EventId, Filter, FinalizeEvent, Keys, Kind,
+    MockRelay,
+};
 use vortex_ng_chain::Utxo;
 use vortex_ng_core::bitcoin::block::{Header, Version as BlockVersion};
 use vortex_ng_core::bitcoin::blockdata::constants::genesis_block;
@@ -139,6 +142,7 @@ async fn a_whole_coinjoin_over_a_nostr_relay() {
     // included, which the relay forwards but never stores).
     let carried = watch_relay(&url).await;
     let mut nicks = HashSet::new();
+    let mut makers = HashSet::new();
 
     // Two makers, each its own task, nick and connection.
     let mut handles = Vec::new();
@@ -146,6 +150,7 @@ async fn a_whole_coinjoin_over_a_nostr_relay() {
         let (chain, url) = (chain.clone(), url.clone());
         let keys = NickKeys::generate();
         nicks.insert(keys.nostr().public_key());
+        makers.insert(keys.nostr().public_key());
         handles.push(tokio::spawn(async move {
             let offer =
                 Offer::parse("tr0absoffer", &format!("{i} 10000 10000000 100 500")).unwrap();
@@ -255,13 +260,13 @@ async fn a_whole_coinjoin_over_a_nostr_relay() {
     eve.await.unwrap();
     for handle in handles {
         handle.abort();
+        let _ = handle.await;
     }
 
     // A nick key publishes offers, public messages and offer deletions, nothing else (no profile, contact
     // list or relay list to link it by). Private messages leave only as gift wraps, each under a key of
     // its own: never a nick's, never another wrap's. No seal or rumor reaches the relay bare.
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let carried = carried.lock().unwrap().clone();
+    let carried = everything_until_now(&url, &carried).await;
     let nick_kinds = [
         Kind::Custom(KIND_OFFER),
         Kind::Custom(KIND_PUBLIC),
@@ -290,17 +295,49 @@ async fn a_whole_coinjoin_over_a_nostr_relay() {
     let wrap_keys: HashSet<_> = wraps.iter().map(|e| e.pubkey).collect();
     assert!(wraps.len() >= 10, "{} gift wraps", wraps.len());
     assert_eq!(wrap_keys.len(), wraps.len());
-    // The round's public side crossed the same relay: the makers' offers and the taker's `!orderbook`.
-    assert!(
-        carried
-            .values()
-            .any(|e| e.kind == Kind::Custom(KIND_OFFER) && nicks.contains(&e.pubkey))
-    );
+    // The round's public side crossed the same relay: each maker's offer and the taker's `!orderbook`.
+    for maker in &makers {
+        assert!(
+            carried
+                .values()
+                .any(|e| e.kind == Kind::Custom(KIND_OFFER) && e.pubkey == *maker),
+            "no offer from maker {maker}"
+        );
+    }
     assert!(
         carried
             .values()
             .any(|e| e.kind == Kind::Custom(KIND_PUBLIC) && e.pubkey == taker_key)
     );
+}
+
+/// What the watcher of [`watch_relay`] holds once it has seen everything `url` took until now. A marker
+/// event is published last and waited for: the relay forwards events in the order it takes them, so once the
+/// watcher holds the marker it holds every event taken before it. The marker itself is left out.
+async fn everything_until_now(
+    url: &str,
+    carried: &Arc<std::sync::Mutex<HashMap<EventId, Event>>>,
+) -> HashMap<EventId, Event> {
+    let marker = EventBuilder::new(Kind::TextNote, "end of round")
+        .finalize(&Keys::generate())
+        .unwrap();
+    let publisher = Client::builder().build();
+    publisher.add_relay(url).await.unwrap();
+    publisher.connect().and_wait(CONNECT_TIMEOUT).await;
+    publisher.send_event(&marker).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let mut seen = carried.lock().unwrap().clone();
+        if seen.remove(&marker.id).is_some() {
+            publisher.shutdown().await;
+            return seen;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the watcher never saw the marker"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 /// Every event `url` carries from now on, by id, as a subscriber to all of it sees it.
