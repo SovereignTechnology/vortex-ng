@@ -260,7 +260,8 @@ fn document(response: &[u8]) -> Result<Value, String> {
     Ok(doc)
 }
 
-/// A chunked HTTP body, joined.
+/// A chunked HTTP body, joined, once all of it has arrived: the last chunk (`0`), any trailer fields (ignored)
+/// and the empty line that ends them.
 fn dechunk(mut body: &[u8]) -> Option<Vec<u8>> {
     let mut joined = Vec::new();
     loop {
@@ -269,7 +270,8 @@ fn dechunk(mut body: &[u8]) -> Option<Vec<u8>> {
         let size = usize::from_str_radix(size.split(';').next()?.trim(), 16).ok()?;
         body = &body[line + 2..];
         if size == 0 {
-            return Some(joined);
+            let ended = body.starts_with(b"\r\n") || find(body, b"\r\n\r\n").is_some();
+            return ended.then_some(joined);
         }
         let chunk = body.get(..size)?;
         if body.get(size..size.checked_add(2)?)? != b"\r\n" {
@@ -431,7 +433,15 @@ mod tests {
             let quick = Duration::from_secs(5);
             assert!(check(&url, &NickConnector::Direct, quick).await.is_ok());
         }
-        // A body cut short of its declared length is refused when the connection closes.
+        // A chunked body cut short after its last chunk, and one cut short of its declared length, are refused
+        // when the connection closes.
+        let (url, _server) = serve(ok(
+            &format!("{:x}\r\n{body}\r\n0\r\n", body.len()),
+            "Transfer-Encoding: chunked\r\n",
+        ))
+        .await;
+        let refused = check(&url, &NickConnector::Direct, WAIT).await.unwrap_err();
+        assert!(refused.contains("chunked"), "{refused}");
         let cut = ok(&body, &format!("Content-Length: {}\r\n", body.len() + 10));
         let (url, _server) = serve(cut).await;
         let refused = check(&url, &NickConnector::Direct, WAIT).await.unwrap_err();
@@ -481,5 +491,9 @@ mod tests {
         assert_eq!(dechunk(b"zz\r\nab\r\n"), None);
         assert_eq!(dechunk(b"ffffffffffffffff\r\nab\r\n"), None);
         assert_eq!(dechunk(b"3\r\nabc\r\n"), None);
+        // The last chunk is not the end: the empty line after any trailer fields is.
+        assert_eq!(dechunk(b"3\r\nabc\r\n0\r\n"), None);
+        assert_eq!(dechunk(b"3\r\nabc\r\n0\r\nX-T: 1\r\n"), None);
+        assert_eq!(dechunk(b"3\r\nabc\r\n0\r\nX-T: 1\r\n\r\n").unwrap(), b"abc");
     }
 }
