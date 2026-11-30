@@ -64,10 +64,13 @@ pub(crate) fn relays(args: &Args) -> Result<Vec<String>, Failure> {
     let Some(given) = args.get("relays") else {
         return Ok(Vec::new());
     };
-    let relays: Vec<String> = given
-        .split(',')
-        .map(|relay| relay.trim().to_string())
-        .collect();
+    // A relay named twice is one relay: it is used, and counted, once.
+    let mut relays: Vec<String> = Vec::new();
+    for relay in given.split(',').map(|relay| relay.trim().to_string()) {
+        if !relays.contains(&relay) {
+            relays.push(relay);
+        }
+    }
     // A relay tag's rule (the draft's common tags).
     if relays.is_empty()
         || relays.len() > vortex_ng_nostr::MAX_RELAY_TAGS
@@ -1197,6 +1200,20 @@ mod tests {
     use vortex_ng_nostr::nip11::RelayDocument;
 
     use super::*;
+
+    #[test]
+    fn a_relay_named_twice_is_used_once() {
+        let given = [
+            "--relays",
+            "wss://a.example, wss://b.example,wss://a.example,wss://a.example",
+        ]
+        .map(String::from);
+        let args = Args::parse(&given, &["relays"], &[]).unwrap();
+        let Ok(parsed) = relays(&args) else {
+            panic!("refused")
+        };
+        assert_eq!(parsed, ["wss://a.example", "wss://b.example"]);
+    }
 
     #[test]
     fn relays_that_failed_their_check_are_dropped_and_operators_counted() {

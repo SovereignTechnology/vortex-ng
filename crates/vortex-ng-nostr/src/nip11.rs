@@ -145,47 +145,117 @@ async fn fetch(relay: &str, connector: &NickConnector) -> Result<Value, String> 
         .write_all(request.as_bytes())
         .await
         .map_err(|e| format!("NIP-11 request: {e}"))?;
+    document(&read_response(&mut stream).await?)
+}
+
+/// Read an HTTP response up to the end of its message: its `Content-Length`, its last chunk, or else the
+/// close of the connection. A relay that closes TLS without `close_notify` after a whole message makes the
+/// next read fail, so a whole message is never read past; one cut short is refused.
+async fn read_response(stream: &mut BoxedStream) -> Result<Vec<u8>, String> {
     let mut response = Vec::new();
-    stream
-        .take(MAX_RESPONSE as u64 + 1)
-        .read_to_end(&mut response)
-        .await
-        .map_err(|e| format!("NIP-11 response: {e}"))?;
-    if response.len() > MAX_RESPONSE {
-        return Err("its NIP-11 document is too large".to_string());
+    let mut buf = [0u8; 4096];
+    loop {
+        if whole(&response)? {
+            return Ok(response);
+        }
+        let read = stream
+            .read(&mut buf)
+            .await
+            .map_err(|e| format!("NIP-11 response: {e}"))?;
+        if read == 0 {
+            return Ok(response);
+        }
+        response.extend_from_slice(&buf[..read]);
+        if response.len() > MAX_RESPONSE {
+            return Err("its NIP-11 document is too large".to_string());
+        }
     }
-    document(&response)
+}
+
+fn unusable(why: &str) -> String {
+    format!("its NIP-11 document is unusable: {why}")
+}
+
+/// What this module reads of an HTTP response's head.
+struct Head<'a> {
+    /// The status line.
+    status: &'a str,
+    /// Whether the body is chunked.
+    chunked: bool,
+    /// The declared `Content-Length`, if any.
+    length: Option<usize>,
+    /// Where the body starts.
+    body: usize,
+}
+
+/// The head of `response`, once all of it has arrived.
+fn head(response: &[u8]) -> Result<Option<Head<'_>>, String> {
+    let Some(end) = find(response, b"\r\n\r\n") else {
+        return Ok(None);
+    };
+    let text =
+        std::str::from_utf8(&response[..end]).map_err(|_| unusable("headers are not text"))?;
+    let mut lines = text.split("\r\n");
+    let status = lines.next().unwrap_or_default();
+    let (mut chunked, mut length) = (false, None);
+    for (name, value) in lines.filter_map(|line| line.split_once(':')) {
+        let name = name.trim();
+        if name.eq_ignore_ascii_case("transfer-encoding") {
+            chunked |= value.to_ascii_lowercase().contains("chunked");
+        } else if name.eq_ignore_ascii_case("content-length") {
+            length = Some(
+                value
+                    .trim()
+                    .parse::<usize>()
+                    .map_err(|_| unusable("an unreadable Content-Length"))?,
+            );
+        }
+    }
+    Ok(Some(Head {
+        status,
+        chunked,
+        length,
+        body: end + 4,
+    }))
+}
+
+/// Whether `response` holds a whole message: its head and its body, to the declared length or the last chunk.
+/// A body without either ends only with the connection.
+fn whole(response: &[u8]) -> Result<bool, String> {
+    let Some(head) = head(response)? else {
+        return Ok(false);
+    };
+    let body = &response[head.body..];
+    Ok(if head.chunked {
+        dechunk(body).is_some()
+    } else {
+        head.length.is_some_and(|length| body.len() >= length)
+    })
 }
 
 /// The JSON object an HTTP response carries, if it is a 200 with one.
 fn document(response: &[u8]) -> Result<Value, String> {
-    let bad = |why: &str| format!("its NIP-11 document is unusable: {why}");
-    let end = find(response, b"\r\n\r\n").ok_or_else(|| bad("no end of headers"))?;
-    let head = std::str::from_utf8(&response[..end]).map_err(|_| bad("headers are not text"))?;
-    let mut lines = head.split("\r\n");
-    let status = lines.next().unwrap_or_default();
-    let mut parts = status.split(' ');
+    let head = head(response)?.ok_or_else(|| unusable("no end of headers"))?;
+    let mut parts = head.status.split(' ');
     if !parts.next().is_some_and(|v| v.starts_with("HTTP/1.")) || parts.next() != Some("200") {
-        return Err(bad(&format!(
+        return Err(unusable(&format!(
             "the relay answered {:?}",
-            status.chars().take(40).collect::<String>()
+            head.status.chars().take(40).collect::<String>()
         )));
     }
-    let chunked = lines.any(|line| {
-        line.split_once(':').is_some_and(|(name, value)| {
-            name.trim().eq_ignore_ascii_case("transfer-encoding")
-                && value.to_ascii_lowercase().contains("chunked")
-        })
-    });
-    let body = &response[end + 4..];
-    let body = if chunked {
-        dechunk(body).ok_or_else(|| bad("broken chunked encoding"))?
+    let body = &response[head.body..];
+    let body = if head.chunked {
+        dechunk(body).ok_or_else(|| unusable("broken chunked encoding"))?
+    } else if let Some(length) = head.length {
+        body.get(..length)
+            .ok_or_else(|| unusable("cut short of its Content-Length"))?
+            .to_vec()
     } else {
         body.to_vec()
     };
-    let doc: Value = serde_json::from_slice(&body).map_err(|_| bad("not JSON"))?;
+    let doc: Value = serde_json::from_slice(&body).map_err(|_| unusable("not JSON"))?;
     if !doc.is_object() {
-        return Err(bad("not a JSON object"));
+        return Err(unusable("not a JSON object"));
     }
     Ok(doc)
 }
@@ -282,6 +352,15 @@ mod tests {
 
     /// A one-shot HTTP server answering `response` to the first request, and the request it got.
     async fn serve(response: Vec<u8>) -> (String, tokio::task::JoinHandle<String>) {
+        serve_holding(response, false).await
+    }
+
+    /// [`serve`], keeping the connection open afterwards when `hold` (as a relay may, or one that closes TLS
+    /// without `close_notify` makes the client see).
+    async fn serve_holding(
+        response: Vec<u8>,
+        hold: bool,
+    ) -> (String, tokio::task::JoinHandle<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}/nostr", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -297,6 +376,9 @@ mod tests {
             }
             // A client that stops reading (a document too large) may close first.
             let _ = socket.write_all(&response).await;
+            if hold {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            }
             let _ = socket.shutdown().await;
             String::from_utf8(request).unwrap()
         });
@@ -334,6 +416,29 @@ mod tests {
         );
         let (url, _server) = serve(ok(&chunked, "Transfer-Encoding: chunked\r\n")).await;
         assert!(check(&url, &NickConnector::Direct, WAIT).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_whole_message_is_read_without_waiting_for_the_connection_to_close() {
+        let body = conforming().to_string();
+        let sized = ok(&body, &format!("Content-Length: {}\r\n", body.len()));
+        let chunked = ok(
+            &format!("{:x}\r\n{body}\r\n0\r\n\r\n", body.len()),
+            "Transfer-Encoding: chunked\r\n",
+        );
+        for response in [sized, chunked] {
+            let (url, _server) = serve_holding(response, true).await;
+            let quick = Duration::from_secs(5);
+            assert!(check(&url, &NickConnector::Direct, quick).await.is_ok());
+        }
+        // A body cut short of its declared length is refused when the connection closes.
+        let cut = ok(&body, &format!("Content-Length: {}\r\n", body.len() + 10));
+        let (url, _server) = serve(cut).await;
+        let refused = check(&url, &NickConnector::Direct, WAIT).await.unwrap_err();
+        assert!(refused.contains("cut short"), "{refused}");
+        let (url, _server) = serve(ok(&body, "Content-Length: many\r\n")).await;
+        let refused = check(&url, &NickConnector::Direct, WAIT).await.unwrap_err();
+        assert!(refused.contains("Content-Length"), "{refused}");
     }
 
     #[tokio::test]

@@ -91,11 +91,12 @@ vortex-ng lnd-coins --network <network> lnd [--closes-only] [--outpoints]
 
 `where` is at least one of these, and none is on by default:
 
-- `--relays <url[,url...]>`: Nostr relays. Outside regtest, each relay's NIP-11 document is read first, through
-  `--proxy` when given and on a path no nick uses. A relay is not used if it sends no document, if its
+- `--relays <url[,url...]>`: Nostr relays. Outside regtest, `orderbook`, `maker` and `coinjoin` read each relay's
+  NIP-11 document first, through `--proxy` when given and on a path no nick uses. A relay is not used if it sends no document, if its
   document does not list NIP-40, or if it states limits the channel's events do not fit. Those limits are the
   draft's relay requirements: 40,000-byte messages, 39,000-character content, 4 subscriptions, 32 tags, and
   no AUTH, payment, restricted writes or proof of work. Use at least three relays run by different operators.
+  The pool commands (joinstr, another protocol) use their relays as given. A relay named twice is used once.
 - `--directories <host:port[,...]>`: JoinMarket's onion directory nodes.
 - `--irc <host:port[,...]>`: JoinMarket's IRC pit, as joinmarket-clientserver uses it. IRC uses TLS with
   certificate checks unless the host is an onion (Tor encrypts it) or loopback. `irc://host:port` asks for plain
