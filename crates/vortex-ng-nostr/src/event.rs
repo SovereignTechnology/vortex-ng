@@ -284,7 +284,7 @@ mod tests {
     #[test]
     fn an_offer_event_is_withdrawn_by_its_coordinate_and_its_ids() {
         let k = keys(1);
-        let earlier = [EventId::all_zeros(), EventId::from_byte_array([7; 32])];
+        let earlier = [EventId::from_byte_array([0; 32]), EventId::from_byte_array([7; 32])];
         let event = offer_deletion(&k, "regtest", Pit::Tr0, &earlier, NOW).unwrap();
         event.verify().unwrap();
         assert_eq!(event.kind, Kind::EventDeletion);

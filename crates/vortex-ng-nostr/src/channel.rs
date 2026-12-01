@@ -232,7 +232,7 @@ mod tests {
                 .unwrap();
             tokio::time::sleep(Duration::from_millis(1100)).await;
         }
-        let watcher = nostr_sdk::Client::builder().build();
+        let watcher = nostr_sdk::prelude::Client::builder().build();
         watcher.add_relay(url.as_str()).await.unwrap();
         watcher.connect().and_wait(Duration::from_secs(10)).await;
         let offers = Filter::new()
