@@ -60,19 +60,20 @@ class Node(drive.Lnd):
         try:
             drive.wait_for(f"{name} active", lambda: self.cli("state").get("state") == "SERVER_ACTIVE", 180, 1)
             self.pub = drive.wait_for(f"{name} info", lambda: self.cli("getinfo").get("identity_pubkey"))
+            with open(f"{self.dir}/data/chain/bitcoin/regtest/admin.macaroon", "rb") as f:
+                self._macaroon = f.read().hex()
+            self._tls = ssl.create_default_context(cafile=f"{self.dir}/tls.cert")
+            self._tls.check_hostname = False
         except Exception:
-            # main() only stops nodes that came up: this one is stopped here.
+            # main() only stops nodes that came up: this one is stopped here, and gone before this returns.
             self.proc.terminate()
             try:
                 self.proc.wait(timeout=30)
             except subprocess.TimeoutExpired:
                 self.proc.kill()
+                self.proc.wait()
             self.log.close()
             raise
-        with open(f"{self.dir}/data/chain/bitcoin/regtest/admin.macaroon", "rb") as f:
-            self._macaroon = f.read().hex()
-        self._tls = ssl.create_default_context(cafile=f"{self.dir}/tls.cert")
-        self._tls.check_hostname = False
 
     def _request(self, path, body):
         return urllib.request.Request(f"https://127.0.0.1:{self.rest}{path}", json.dumps(body).encode(), {
@@ -364,6 +365,18 @@ def scenario_routing(lab, nodes, i_chan):
     preimage = os.urandom(32)
     digest = hashlib.sha256(preimage).hexdigest()
     hold = m.cli("addholdinvoice", digest, "--amt", "30000", "--cltv_expiry_delta", "144")["payment_request"]
+    settled = False
+    try:
+        settled = pay_hold_invoice(i, m, hold, digest, preimage, first_hop)
+    finally:
+        # Nothing may stay held on I's channel when the close probe runs. A cancel that fails raises, and
+        # main() then skips the close probe.
+        if not settled:
+            m.cli("cancelinvoice", digest)
+
+
+def pay_hold_invoice(i, m, hold, digest, preimage, first_hop):
+    """I pays M's hold invoice with the first hop pinned; True once M has settled it."""
     out = ""
     for attempt in range(1, 7):
         paying = subprocess.Popen(i.command("payinvoice", "--pay_req", hold, "--fee_limit", "60", "--outgoing_chan_id",
@@ -379,7 +392,7 @@ def scenario_routing(lab, nodes, i_chan):
             out, _ = paying.communicate(timeout=90)
             report("S2.payer-hold-invoice-pinned", "PASS" if "SUCCEEDED" in out else "FAIL",
                    f"tries={attempt} first_hop={first_hop} {out.strip()[-140:]!r}")
-            return
+            return True
         if paying.poll() is None:
             paying.kill()
         out, _ = paying.communicate()
@@ -388,16 +401,12 @@ def scenario_routing(lab, nodes, i_chan):
             m.cli("settleinvoice", preimage.hex())
             report("S2.payer-hold-invoice-pinned", "PASS",
                    f"tries={attempt} first_hop={first_hop} (accepted as the attempt was stopped)")
-            return
+            return True
         if "INSUFFICIENT_BALANCE" not in out and "NO_ROUTE" not in out:
             break
         time.sleep(5)
-    # Nothing may stay held on I's channel when the close probe runs.
-    try:
-        m.cli("cancelinvoice", digest)
-    except RuntimeError:
-        pass
     report("S2.payer-hold-invoice-pinned", "FAIL", f"first_hop={first_hop} payer said {out.strip()[-200:]!r}")
+    return False
 
 
 def scenario_close(lab, i, i_chan, m):
@@ -472,10 +481,13 @@ def main():
                 scenario_routing(lab, nodes, i_chan)
             except Exception as e:  # pylint: disable=broad-except
                 report("S2.routing", "FAIL", f"{type(e).__name__}: {str(e)[:240]}")
-            try:
-                scenario_close(lab, i, i_chan, m)
-            except Exception as e:  # pylint: disable=broad-except
-                report("S1.coop-close-taproot", "FAIL", f"{type(e).__name__}: {str(e)[:240]}")
+                # A probe HTLC may still be held on I's channel: a close now would measure that, not the close.
+                report("S1.coop-close-taproot", "SKIP", "the routing probe did not end cleanly")
+            else:
+                try:
+                    scenario_close(lab, i, i_chan, m)
+                except Exception as e:  # pylint: disable=broad-except
+                    report("S1.coop-close-taproot", "FAIL", f"{type(e).__name__}: {str(e)[:240]}")
         print("==== SPIKE SUMMARY ====", *RESULTS, sep="\n", flush=True)
         return 0
     except Exception as e:  # pylint: disable=broad-except
