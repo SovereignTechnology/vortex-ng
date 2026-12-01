@@ -57,8 +57,18 @@ class Node(drive.Lnd):
              "--protocol.simple-taproot-chans", "--protocol.option-scid-alias", "--trickledelay=50",
              f"--alias=spike-{name}"],
             stdin=subprocess.DEVNULL, stdout=self.log, stderr=self.log)
-        drive.wait_for(f"{name} active", lambda: self.cli("state").get("state") == "SERVER_ACTIVE", 180, 1)
-        self.pub = drive.wait_for(f"{name} info", lambda: self.cli("getinfo").get("identity_pubkey"))
+        try:
+            drive.wait_for(f"{name} active", lambda: self.cli("state").get("state") == "SERVER_ACTIVE", 180, 1)
+            self.pub = drive.wait_for(f"{name} info", lambda: self.cli("getinfo").get("identity_pubkey"))
+        except Exception:
+            # main() only stops nodes that came up: this one is stopped here.
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+            self.log.close()
+            raise
         with open(f"{self.dir}/data/chain/bitcoin/regtest/admin.macaroon", "rb") as f:
             self._macaroon = f.read().hex()
         self._tls = ssl.create_default_context(cafile=f"{self.dir}/tls.cert")
@@ -229,15 +239,21 @@ def scenario_cancel(lab, i, s):
     report("S1.shim-cancel-before-verify", "PASS" if not pending else "FAIL", f"{ended}; I pending={len(pending)}")
 
 
+def pending_points(node):
+    return {p["channel"]["channel_point"] for p in node.cli("pendingchannels").get("pending_open_channels", [])}
+
+
 def scenario_abandon(lab, i, s):
+    before = pending_points(i)
     stream, pid, psbt, _ = lab.open_psbt(i, s, private=True, ctype=TAPROOT, extra_outputs=0)
     lab.verify(i, pid, psbt)
     time.sleep(3)
-    pending = i.cli("pendingchannels").get("pending_open_channels", [])
-    if not pending:
-        report("S1.abandon-after-verify", "FAIL", "nothing pending after verify")
+    # Only the channel this probe opened: another scenario's may still be pending on I.
+    new = sorted(pending_points(i) - before)
+    if len(new) != 1:
+        report("S1.abandon-after-verify", "FAIL", f"{len(new)} new pending channel(s) after verify, not one")
         return
-    point = pending[-1]["channel"]["channel_point"]
+    point = new[0]
     txid, index = point.split(":")
     tried = []
     try:  # the RPC field vortex-ng's draft names; lncli has no flag for it
@@ -340,7 +356,7 @@ def scenario_routing(lab, nodes, i_chan):
                    f"tries={tries} min_final_cltv={decoded.get('cltv_expiry')} expiry={decoded.get('expiry')} "
                    f"hints={len(decoded.get('route_hints') or [])} hint_scid={hint} "
                    f"blinded={len(decoded.get('blinded_paths') or [])} fee_limit={fee_limit} out={out[-260:]!r}")
-        except RuntimeError as e:
+        except (RuntimeError, subprocess.TimeoutExpired) as e:
             report(f"S2.payout-{kind}", "FAIL", str(e)[:200])
     # The initiator pays M's hold invoice over its own private taproot channel, first hop pinned.
     i_now = [c for c in i.cli("listchannels")["channels"] if c["channel_point"] == i_chan["channel_point"]][0]
@@ -367,9 +383,20 @@ def scenario_routing(lab, nodes, i_chan):
         if paying.poll() is None:
             paying.kill()
         out, _ = paying.communicate()
+        if m.cli("lookupinvoice", digest).get("state") == "ACCEPTED":
+            # Accepted just as the attempt was stopped: settled, so that no HTLC stays on I's channel.
+            m.cli("settleinvoice", preimage.hex())
+            report("S2.payer-hold-invoice-pinned", "PASS",
+                   f"tries={attempt} first_hop={first_hop} (accepted as the attempt was stopped)")
+            return
         if "INSUFFICIENT_BALANCE" not in out and "NO_ROUTE" not in out:
             break
         time.sleep(5)
+    # Nothing may stay held on I's channel when the close probe runs.
+    try:
+        m.cli("cancelinvoice", digest)
+    except RuntimeError:
+        pass
     report("S2.payer-hold-invoice-pinned", "FAIL", f"first_hop={first_hop} payer said {out.strip()[-200:]!r}")
 
 

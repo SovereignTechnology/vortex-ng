@@ -17,7 +17,8 @@ around JoinMarket's maker/taker market instead of a central coordinator:
 - **Lightning channel opens inside the coinjoin (designed, not built yet: M4).** A taker's equal-amount output
   can be the funding output of a private taproot channel (in `tr0`) or a public regular channel (in `wsh0`);
   makers see an ordinary output of the pit's type. LND first: a spike on LND v0.21.8 funded both kinds from a
-  transaction built outside the node. Core Lightning and LDK later; any implementation can be the peer.
+  transaction built outside the node. Core Lightning and LDK later. Any implementation can be the peer of a
+  regular channel; a taproot channel's peer must support simple taproot channels (LND does).
 - **CoinJoin from a channel close.** A coin a Lightning channel close paid your wallet is recognised from
   the transaction that created it (a mutual close, a force close, or the sweep of one), and
   `coinjoin --from-closes` spends those coins and no others, so they are not merged with coins of another
