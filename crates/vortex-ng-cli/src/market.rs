@@ -32,8 +32,8 @@ use vortex_ng_onion::wire::is_v3_onion;
 use vortex_ng_onion::{Directory, OnionChannel, OnionConfig, PeerPolicy, Serve};
 use vortex_ng_taker::{
     ASSUMED_MAKER_INPUTS, Coin, DEFAULT_BONDLESS_ALLOWANCE, PODLE_MIN_CONFIRMATIONS,
-    TAKER_DUST_SAT, Taker, TakerConfig, TakerError, choose_coins, estimated_cost, podle_for,
-    verify_bond,
+    PODLE_MIN_PERCENT, TAKER_DUST_SAT, Taker, TakerConfig, TakerError, choose_coins,
+    estimated_cost, podle_for, verify_bond,
 };
 use vortex_ng_wallet::{MIXDEPTHS, PitWallet};
 
@@ -879,6 +879,13 @@ fn wallet_coins(
     } else {
         choose_coins(cfg, candidates).map_err(taker_failed)?
     };
+    // A sweep takes every coin, so nothing has checked yet that one of them can carry the commitment.
+    if !chosen.iter().any(|coin| coin.fit_to_commit(cfg.amount)) {
+        return Err(failed(format!(
+            "no coin to commit to: makers ask for one with {PODLE_MIN_CONFIRMATIONS} confirmations worth \
+             {PODLE_MIN_PERCENT} % of the amount"
+        )));
+    }
     // The first commitment of the chosen coins that was never sent: three per coin (NUMS indices 0-2).
     let mut podle = None;
     'coins: for coin in chosen.iter().filter(|coin| coin.fit_to_commit(cfg.amount)) {
