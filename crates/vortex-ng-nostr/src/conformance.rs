@@ -115,6 +115,48 @@ impl From<NotTaken> for String {
     }
 }
 
+/// Why a read gave no answer: the relay refused the reader, or the read never completed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum NotRead {
+    /// The relay closed the subscription with `restricted:` or `auth-required:`: its own refusal.
+    Refused(String),
+    /// No connection, no `EOSE` in time, or any other close.
+    Failed(String),
+}
+
+impl std::fmt::Display for NotRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NotRead::Refused(why) | NotRead::Failed(why) => write!(f, "{why}"),
+        }
+    }
+}
+
+impl From<String> for NotRead {
+    fn from(why: String) -> NotRead {
+        NotRead::Failed(why)
+    }
+}
+
+impl From<NotRead> for String {
+    fn from(not_read: NotRead) -> String {
+        not_read.to_string()
+    }
+}
+
+/// The `CLOSED` prefixes that refuse the reader rather than report a failure (NIP-01).
+const READ_REFUSALS: [&str; 2] = ["restricted:", "auth-required:"];
+
+/// What a relay's `CLOSED` with `message` says about the read: a refusal only by its machine-readable prefix.
+fn closed(message: &str) -> NotRead {
+    let why = format!("closed: {message}");
+    if READ_REFUSALS.iter().any(|p| message.starts_with(p)) {
+        NotRead::Refused(why)
+    } else {
+        NotRead::Failed(why)
+    }
+}
+
 /// The machine-readable prefixes of a relay's `OK false` message (NIP-01).
 const REFUSALS: [&str; 8] = [
     "duplicate:",
@@ -182,13 +224,13 @@ impl Connection {
 
     /// The events matching `filter` that the relay has stored: complete only at its `EOSE`, so an empty answer
     /// means none. No `EOSE` in time, a `CLOSED` or a dropped connection is an `Err`.
-    async fn query(&self, filter: Filter, wait: Duration) -> Result<Vec<Event>, String> {
+    async fn query(&self, filter: Filter, wait: Duration) -> Result<Vec<Event>, NotRead> {
         let mut notifications = self.client.notifications();
         let id = self
             .client
             .subscribe(filter)
             .await
-            .map_err(|e| e.to_string())?
+            .map_err(|e| NotRead::Failed(e.to_string()))?
             .id()
             .clone();
         let answer = tokio::time::timeout(wait, async {
@@ -216,15 +258,15 @@ impl Connection {
                     } if subscription_id.as_ref() == &id
                         && !(self.authenticates && message.starts_with("auth-required:")) =>
                     {
-                        return Err(format!("closed: {message}"));
+                        return Err(closed(message));
                     }
                     _ => {}
                 }
             }
-            Err("the connection ended".to_string())
+            Err(NotRead::Failed("the connection ended".to_string()))
         })
         .await
-        .unwrap_or_else(|_| Err("no EOSE in time".to_string()));
+        .unwrap_or_else(|_| Err(NotRead::Failed("no EOSE in time".to_string())));
         let _ = self.client.unsubscribe(&id).await;
         answer
     }
@@ -667,11 +709,12 @@ where
                 findings.push(note(
                     auth_needed,
                     match &anonymous {
-                        Err(why) if why.contains("restricted") || why.contains("auth-required") => {
+                        Err(NotRead::Failed(why)) => {
+                            format!("could not tell: the anonymous read failed ({why})")
+                        }
+                        Ok(_) | Err(NotRead::Refused(_)) => {
                             "yes: served after AUTH by the recipient".to_string()
                         }
-                        Err(why) => format!("could not tell: the anonymous read failed ({why})"),
-                        Ok(_) => "yes: served after AUTH by the recipient".to_string(),
                     },
                 ));
                 Some(Some(recipient.nostr().clone()))
@@ -698,8 +741,8 @@ where
             }
             Ok(false) => pass(kept),
             // A relay's own refusal of the read is the answer; a read that never happened is not.
-            Err(why) if why.contains("restricted") || why.contains("auth-required") => pass(kept),
-            Err(why) => fail(kept, format!("could not tell: {why}")),
+            Err(NotRead::Refused(_)) => pass(kept),
+            Err(NotRead::Failed(why)) => fail(kept, format!("could not tell: {why}")),
         });
     }
     (findings, read_with.map(|auth| (auth, filter)))
@@ -847,6 +890,27 @@ mod tests {
     use nostr_sdk::prelude::MockRelay;
 
     use super::*;
+
+    #[test]
+    fn only_a_refusal_prefix_makes_a_close_a_refusal() {
+        for refusal in ["restricted: members only", "auth-required: log in first"] {
+            assert_eq!(
+                closed(refusal),
+                NotRead::Refused(format!("closed: {refusal}"))
+            );
+        }
+        for failure in [
+            "error: unrestricted service unavailable",
+            "error: auth-required: by upstream",
+            "rate-limited: slow down",
+            "",
+        ] {
+            assert_eq!(
+                closed(failure),
+                NotRead::Failed(format!("closed: {failure}"))
+            );
+        }
+    }
 
     #[test]
     fn the_required_size_event_is_exactly_the_floor() {
