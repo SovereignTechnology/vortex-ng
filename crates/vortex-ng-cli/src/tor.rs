@@ -1,7 +1,8 @@
 //! How a command reaches relays, directory nodes and IRC servers: through Tor unless told otherwise. The Nostr
 //! draft says implementations MUST reach relays over Tor by default, with a direct connection an explicit
 //! opt-in. A command goes through a Tor daemon's SOCKS port, `--proxy <address>` or else 127.0.0.1:9050, and
-//! connects directly only with `--direct`, or on regtest when no `--proxy` is given.
+//! connects directly only with `--direct`, or on regtest when no `--proxy` is given (for a command that names
+//! its network: `pools` names none).
 
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
 use std::time::Duration;
@@ -16,8 +17,13 @@ use crate::wallet::failed;
 /// A Tor daemon's usual SOCKS port, where a command looks for Tor when not given `--proxy`.
 pub(crate) const DEFAULT_TOR: SocketAddr =
     SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9050));
-/// How long a command waits to find a Tor daemon at [`DEFAULT_TOR`].
+/// How long a command waits to find its proxy answering.
 const FIND_TOR: Duration = Duration::from_secs(3);
+
+/// Whether something accepts a TCP connection at `addr` within [`FIND_TOR`]. The connection is closed at once.
+fn answering(addr: SocketAddr) -> std::io::Result<()> {
+    TcpStream::connect_timeout(&addr, FIND_TOR).map(drop)
+}
 
 /// The way out a command's options choose.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,8 +66,9 @@ impl Way {
         matches!(self, Way::Proxy(_) | Way::DefaultTor)
     }
 
-    /// The SOCKS5 address streams go through, if any. For [`Way::DefaultTor`] a Tor daemon must be listening
-    /// there; a command never falls back to connecting directly.
+    /// The SOCKS5 address streams go through, if any, once something is found answering there: a command that
+    /// would go through a proxy never falls back to connecting directly, and finds out before it holds, commits
+    /// or asks anything.
     pub(crate) fn proxy(self) -> Result<Option<SocketAddr>, Failure> {
         match self {
             Way::Direct => {
@@ -72,9 +79,17 @@ impl Way {
                 Ok(None)
             }
             Way::Local => Ok(None),
-            Way::Proxy(addr) => Ok(Some(addr)),
+            Way::Proxy(addr) => {
+                answering(addr).map_err(|_| {
+                    failed(format!(
+                        "nothing answers at {addr}, the `--proxy` given: start that proxy (a Tor daemon's SOCKS \
+                         port) or name another"
+                    ))
+                })?;
+                Ok(Some(addr))
+            }
             Way::DefaultTor => {
-                TcpStream::connect_timeout(&DEFAULT_TOR, FIND_TOR).map_err(|_| {
+                answering(DEFAULT_TOR).map_err(|_| {
                     failed(format!(
                         "no Tor daemon answers at {DEFAULT_TOR}, which vortex-ng connects through unless told \
                          otherwise: start one, give `--proxy <address>` (its SOCKS port), or `--direct` to \
@@ -142,5 +157,22 @@ mod tests {
         ));
         assert!(Way::DefaultTor.is_proxied() && Way::Proxy(proxy).is_proxied());
         assert!(!Way::Direct.is_proxied() && !Way::Local.is_proxied());
+    }
+
+    #[test]
+    fn a_proxy_named_must_answer_before_it_is_used() {
+        let listening = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let open = listening.local_addr().unwrap();
+        assert!(matches!(Way::Proxy(open).proxy(), Ok(Some(addr)) if addr == open));
+        let closed = {
+            let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            gone.local_addr().unwrap()
+        };
+        match Way::Proxy(closed).proxy() {
+            Err(Failure::Failed(why)) => assert!(why.contains("nothing answers"), "{why}"),
+            _ => panic!("a proxy where nothing listens was taken"),
+        }
+        assert!(matches!(Way::Direct.proxy(), Ok(None)));
+        assert!(matches!(Way::Local.proxy(), Ok(None)));
     }
 }

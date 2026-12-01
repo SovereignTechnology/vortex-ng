@@ -225,7 +225,8 @@ one round the makers can link them, since every one of them sees the round's com
   are resolved by the proxy, never on this machine. A proxy that takes no credentials could not keep nicks apart
   and is refused. `--direct` connects without Tor: **every relay, directory node and IRC server named then sees
   this machine's address**, and the command says so when it starts. On regtest, where the relays and nodes are
-  local, commands connect directly unless given `--proxy`. In-process Tor (arti, feature `tor` of
+  local, commands connect directly unless given `--proxy`. `pools` names no network, so on a local setup without
+  Tor it needs `--direct`. A proxy given with `--proxy` must answer too, before anything is held or committed. In-process Tor (arti, feature `tor` of
   `vortex-ng-nostr`) is not wired into the commands yet.
 
 ## Building

@@ -139,6 +139,8 @@ fn setup(args: &Args) -> Result<Setup, Failure> {
     let wallet_path = Path::new(args.required("wallet").map_err(Failure::Usage)?);
     let file = wallet::open(args)?;
     let network = file.network();
+    // The way out is settled (and Tor found) before the node is asked anything.
+    let proxy = proxy(args, Some(network))?;
     let chain = node(args, network)?;
     let mut pit_wallet = PitWallet::new(&file.seed().map_err(failed)?, pit).map_err(failed)?;
     // Past every address a command on this wallet handed out, so that the sync watches them too.
@@ -152,7 +154,7 @@ fn setup(args: &Args) -> Result<Setup, Failure> {
         chain,
         claims,
         mixdepth,
-        proxy: proxy(args, Some(network))?,
+        proxy,
     })
 }
 

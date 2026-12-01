@@ -260,6 +260,42 @@ async fn the_legacy_channels_are_refused_outside_regtest() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `pool join` and `pool create` settle their way out before they ask the node anything: `--direct` with
+/// `--proxy` is a usage error even when no node answers.
+#[test]
+fn the_pool_commands_check_their_way_out_before_the_node() {
+    let (dir, password) = workspace("pool-way");
+    let wallet = dir.join("regtest.json").to_str().unwrap().to_string();
+    new_wallet(&wallet, "regtest", &password);
+    let common = [
+        "--wallet",
+        wallet.as_str(),
+        "--password-file",
+        password.as_str(),
+        "--relays",
+        "ws://relay.test:7777",
+        "--rpc-url",
+        "http://127.0.0.1:1",
+        "--rpc-cookie-file",
+        "/nonexistent",
+        "--direct",
+        "--proxy",
+        "127.0.0.1:9150",
+    ];
+    for command in [
+        vec!["pool", "join", "--pool", "somepool"],
+        vec!["pool", "create", "--denomination", "100000", "--peers", "3"],
+    ] {
+        let mut args = command.clone();
+        args.extend(common);
+        let out = run(&args);
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {said}");
+        assert!(said.contains("exclude each other"), "{args:?}: {said}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Off regtest a command goes through Tor unless told otherwise: with no Tor daemon at 127.0.0.1:9050 and no
 /// `--proxy`, it stops, naming both ways on, rather than connect directly; `--direct` and `--proxy` together
 /// are refused.
