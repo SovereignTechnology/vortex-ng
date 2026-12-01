@@ -81,6 +81,23 @@ pub(crate) fn relays(args: &Args) -> Result<Vec<String>, Failure> {
     Ok(relays)
 }
 
+/// How long a coinjoin's coins stay held past its round's deadline. The deadline is checked between messages, so
+/// the round may still be answering, signing or checking its last one when the deadline passes.
+const HOLD_PAST_DEADLINE: Duration = Duration::from_secs(60);
+
+/// A coinjoin round that gathers offers for `wait` seconds: when it must end (`now`, plus the gathering, plus five
+/// minutes for the round itself) and the Unix second its coins are held until. Both come from one moment, so
+/// setting up the round's channels (connections, the relays' NIP-11 documents) comes out of the round's time.
+/// The hold ends [`HOLD_PAST_DEADLINE`] after the deadline at the earliest: `now_unix` is whole seconds, rounded
+/// down, so one more second is added.
+fn round_window(wait: u32, now_unix: u64, now: Instant) -> (Instant, u64) {
+    let round_time = Duration::from_secs(u64::from(wait) + 300);
+    (
+        now + round_time,
+        now_unix + round_time.as_secs() + HOLD_PAST_DEADLINE.as_secs() + 1,
+    )
+}
+
 /// How long a relay has to hand over its NIP-11 document.
 const NIP11_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -1099,14 +1116,10 @@ pub(crate) fn coinjoin(rest: &[String]) -> Result<(), Failure> {
     if let Some(lnd) = &lnd {
         lightning::check_before_round(lnd, &inputs)?;
     }
-    // Held in `<wallet>.claims` for the round, which ends at the latest the gathering plus five minutes from
-    // now: a maker or a pool on this wallet puts none of them into another transaction. The round's deadline
-    // is taken now too, so setting up its channels (connections, the relays' NIP-11 documents) comes out of
-    // the round's time and never runs it past the hold.
-    let round_time = Duration::from_secs(u64::from(wait) + 300);
-    let round_ends = unix_now() + round_time.as_secs();
-    let round_deadline = Instant::now() + round_time;
-    if !claims.hold_until(&outpoints, round_ends).map_err(failed)? {
+    // Held in `<wallet>.claims` for the round, so that a maker or a pool on this wallet puts none of them into
+    // another transaction, until past the round's deadline (`round_window`).
+    let (round_deadline, held_until) = round_window(wait, unix_now(), Instant::now());
+    if !claims.hold_until(&outpoints, held_until).map_err(failed)? {
         return Err(failed(
             "another command on this wallet has just taken one of these coins: nothing was sent",
         ));
@@ -1204,6 +1217,19 @@ mod tests {
     use vortex_ng_nostr::nip11::RelayDocument;
 
     use super::*;
+
+    #[test]
+    fn a_coinjoins_coins_stay_held_past_its_deadline() {
+        let (now, now_unix) = (Instant::now(), 1_800_000_000);
+        for wait in [1, 15, 600] {
+            let (deadline, held_until) = round_window(wait, now_unix, now);
+            assert_eq!(deadline - now, Duration::from_secs(u64::from(wait) + 300));
+            // The real time at `now` is at most a second past `now_unix`: even then the hold, which ends when the
+            // clock reaches `held_until`, outlasts the deadline by HOLD_PAST_DEADLINE.
+            let latest_deadline_unix = now_unix + 1 + (deadline - now).as_secs();
+            assert!(held_until >= latest_deadline_unix + HOLD_PAST_DEADLINE.as_secs());
+        }
+    }
 
     #[test]
     fn a_relay_named_twice_is_used_once() {
