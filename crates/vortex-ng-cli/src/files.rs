@@ -6,10 +6,13 @@ use std::io;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
+use rustix::fs::OFlags;
+
 /// Open `path` with `options` (owner-only when it creates the file), and make sure the file opened is the plain
-/// file named `path`. A symbolic link at `path`, there before the open or put there while it ran, is refused
-/// before anything is read or written: the open's descriptor and the name must be the same file afterwards.
-/// (std offers no O_NOFOLLOW, so this compares device and inode instead.)
+/// file named `path`. A symbolic link at `path` is refused before anything is read or written: the open does not
+/// follow one (`O_NOFOLLOW`, so it creates nothing at a link's target either), and the open's descriptor and the
+/// name must be the same plain file afterwards. Someone who can rename files into the wallet's directory can still
+/// put another plain file there; that is outside what this guards against.
 pub(crate) fn open_plain(path: &Path, options: &mut OpenOptions) -> io::Result<File> {
     let refused = || io::Error::other("not a plain file (a symbolic link is not followed)");
     if let Ok(meta) = std::fs::symlink_metadata(path)
@@ -17,7 +20,8 @@ pub(crate) fn open_plain(path: &Path, options: &mut OpenOptions) -> io::Result<F
     {
         return Err(refused());
     }
-    let file = options.mode(0o600).open(path)?;
+    let nofollow = i32::try_from(OFlags::NOFOLLOW.bits()).map_err(|_| refused())?;
+    let file = options.mode(0o600).custom_flags(nofollow).open(path)?;
     let opened = file.metadata()?;
     let named = std::fs::symlink_metadata(path)?;
     if !opened.is_file()
