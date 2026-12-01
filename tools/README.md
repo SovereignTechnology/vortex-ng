@@ -93,3 +93,12 @@
   confirmed on the first attempt, each with 4 inputs and 4 outputs of 1,000,000 sat. In the third,
   joinmarket-clientserver's maker, JoinMarket-NG's maker and a vortex-ng maker all refused the announced
   commitment and still accepted a fresh one.
+- `lnd-spike/run.sh`: measurements for ADR 0004's addendum and bipnip's ADR 0012, not a test that gates
+  anything. Four LND v0.21.8 nodes on regtest (the same pinned tarballs as `lnd-itest`) answer: does a channel
+  open from a transaction the node did not build (private taproot, public anchors), what cancelling and
+  abandoning do, whether a payment crosses a private taproot channel the way a Mostro trade needs (payer pinned
+  to its channel, payout by hop hint or blinded path), and what a taproot mutual close looks like on chain.
+  Prints one `SPIKE <name>: PASS|FAIL|INFO …` line per question and exits 0 once the lab ran.
+  Run: `kata-run --net --cwd ~/Projects/vortex-ng -- bash tools/lnd-spike/run.sh`.
+  **Run 2026-12-01** (Kata, LND v0.21.8): everything passes except the blinded payout (`InvalidBlinding` at the
+  introduction node).

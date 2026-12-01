@@ -84,7 +84,7 @@ channel. Deployed simple taproot channels are unannounced.
 
 | implementation | step 1 | step 3 | cancel | taproot |
 |---|---|---|---|---|
-| LND 0.21 | `OpenChannel` with `funding_shim.psbt_shim{pending_chan_id, no_publish=true}` | `FundingStateStep.psbt_verify{funded_psbt, skip_finalize=true}` | `FundingStateStep.shim_cancel`; after step 3 `AbandonChannel{pending_funding_shim_only=true}` | `commitment_type=TAPROOT` (7), private only |
+| LND 0.21 | `OpenChannel` with `funding_shim.psbt_shim{pending_chan_id, no_publish=true}` | `FundingStateStep.psbt_verify{funded_psbt, skip_finalize=true}` | `FundingStateStep.shim_cancel`; after step 3 `AbandonChannel{i_know_what_i_am_doing=true}` (`pending_funding_shim_only` covers only the shim stage) | `commitment_type=TAPROOT` (7), private only (measured on 0.21.8) |
 | Core Lightning 26.06 | `fundchannel_start` | `fundchannel_complete{id, psbt}` (unsigned PSBT accepted) | `fundchannel_cancel` | no |
 | LDK 0.2 | `create_channel`, `Event::FundingGenerationReady` | `unsafe_manual_funding_transaction_generated` with the exact funding outpoint (LDK checks nothing and will not broadcast; the taker MUST verify the outpoint's script and amount itself) | force-close the unfunded channel | no |
 | Eclair 0.14, ldk-node 0.7 | no external funding API | — | — | Eclair as peer only |
