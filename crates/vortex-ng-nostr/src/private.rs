@@ -133,7 +133,10 @@ fn seal_and_wrap(
     Ok(EventBuilder::new(Kind::GiftWrap, wrapped)
         .tags([
             Tag::public_key(*recipient),
-            Tag::expiration(Timestamp::from_secs(now + ttl)),
+            Tag::expiration(Timestamp::from_secs(
+                now.checked_add(ttl)
+                    .ok_or(ChannelError::Invalid("expiration out of range"))?,
+            )),
         ])
         .custom_created_at(ts)
         .finalize(&one_time)?)

@@ -93,10 +93,12 @@ Who sees what:
 A maker's one nick and its key link its presence on all its channels. More: the README, 'Command line'.
 
 `relay-check` runs the Nostr draft's relay conformance check against each relay named: its NIP-11 document,
-offers (indexed by #t, #f and #d, replaced, deleted only by their author), public messages (delivered live,
-never stored), the largest gift wrap and whether reading it needs AUTH, expiry, 60 events in 10 s and 8
-connections from one address. It publishes test events from fresh keys, naming the network `relay-check` and
-gone within two minutes, over Tor unless --direct. It exits 1 when a check fails.
+offers (indexed by #t, #f and #d, replaced, deleted only by their author), public messages (delivered live; it
+notes whether a later query returns them), the largest gift wrap and whether reading it needs AUTH, the largest
+event the draft requires, expiry, 60 events in 10 s and 8 connections from one address. It publishes test
+events from fresh keys, naming the network `relay-check`; the offers and gift wraps expire within two minutes.
+It goes through Tor by default, through the SOCKS proxy --proxy names, or directly with --direct. It exits 1
+when a check fails.
 
 Pools are joinstr's (another protocol, over Nostr relays): one coin worth the denomination plus 500 to 5000 sat
 goes in, one output of the denomination less a share of the mining fee comes out, in the next mixdepth; nobody

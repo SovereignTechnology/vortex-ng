@@ -13,7 +13,7 @@ use vortex_ng_core::offer::{Offer, Pit};
 use vortex_ng_core::protocol::NOSTR_HOSTID;
 
 use crate::client::{self, NickClient, unix_now};
-use crate::event::{offer_deletion, offer_event, public_event};
+use crate::event::{offer_deletions, offer_event, public_event};
 use crate::keys::{NickKeys, nostr_public};
 
 /// Lifetime of a maker's offer event, seconds.
@@ -125,9 +125,11 @@ impl Channel for NickClient {
     async fn withdraw_offers(&self, pit: Pit) -> Result<(), ChannelError> {
         // The coordinate, and the events themselves: some relays act only on `e`.
         let live = self.live_offers(pit);
-        let event = offer_deletion(self.keys(), self.network(), pit, &live, unix_now())?;
-        self.publish(&event).await?;
-        self.forget_offers(pit);
+        for event in offer_deletions(self.keys(), self.network(), pit, &live, unix_now())? {
+            self.publish(&event).await?;
+        }
+        // Only what the deletions named: an offer announced meanwhile is still live.
+        self.forget_offers(pit, &live);
         Ok(())
     }
 

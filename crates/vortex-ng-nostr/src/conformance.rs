@@ -9,7 +9,9 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use futures::future::join_all;
-use nostr::prelude::{Event, EventBuilder, Filter, FinalizeEvent, Kind, SingleLetterTag, Tag};
+use nostr::prelude::{
+    Event, EventBuilder, Filter, FinalizeEvent, Keys, Kind, RelayMessage, SingleLetterTag, Tag,
+};
 use nostr::types::Timestamp;
 use nostr_sdk::prelude::{Client, ClientNotification, RelayStatus};
 use vortex_ng_core::offer::{Offer, Pit};
@@ -17,7 +19,7 @@ use vortex_ng_core::offer::{Offer, Pit};
 use crate::client::{relay_client, unix_now};
 use crate::event::{network_hashtag, offer_deletion, offer_event, public_event};
 use crate::keys::NickKeys;
-use crate::private::largest_wrap;
+use crate::private::{MAX_EVENT_CONTENT, MAX_EVENT_MESSAGE, largest_wrap};
 use crate::socks::{NickPath, Outbound};
 use crate::{KIND_OFFER, KIND_PUBLIC, nip11};
 
@@ -89,6 +91,41 @@ fn note(check: &'static str, what: impl Into<String>) -> Finding {
     }
 }
 
+/// Why an event was not taken: the relay said no, or no answer came that could say.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum NotTaken {
+    /// The relay refused it, with its reason.
+    Refused(String),
+    /// No connection, or no answer in time.
+    Lost(String),
+}
+
+impl std::fmt::Display for NotTaken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NotTaken::Refused(why) | NotTaken::Lost(why) => f.write_str(why),
+        }
+    }
+}
+
+impl From<NotTaken> for String {
+    fn from(not_taken: NotTaken) -> String {
+        not_taken.to_string()
+    }
+}
+
+/// The machine-readable prefixes of a relay's `OK false` message (NIP-01).
+const REFUSALS: [&str; 8] = [
+    "duplicate:",
+    "pow:",
+    "blocked:",
+    "rate-limited:",
+    "invalid:",
+    "restricted:",
+    "auth-required:",
+    "error:",
+];
+
 /// A connection to the relay on a path of its own, answering AUTH with `auth` when given.
 struct Connection {
     client: Client,
@@ -122,18 +159,19 @@ impl Connection {
         })
     }
 
-    /// Publish `event`: `Err` with the relay's reason when it is not taken.
-    async fn publish(&self, event: &Event, wait: Duration) -> Result<(), String> {
+    /// Publish `event`: `Err` with the relay's reason when it refused it, or with what went wrong when no
+    /// answer came.
+    async fn publish(&self, event: &Event, wait: Duration) -> Result<(), NotTaken> {
         let sent = tokio::time::timeout(wait, self.client.send_event(event))
             .await
-            .map_err(|_| "no answer in time".to_string())?
-            .map_err(|e| e.to_string())?;
+            .map_err(|_| NotTaken::Lost("no answer in time".into()))?
+            .map_err(|e| NotTaken::Lost(e.to_string()))?;
         if sent.success.is_empty() {
-            return Err(sent
-                .failed
-                .into_values()
-                .next()
-                .unwrap_or_else(|| "refused".to_string()));
+            return Err(match sent.failed.into_values().next() {
+                Some(why) if REFUSALS.iter().any(|p| why.starts_with(p)) => NotTaken::Refused(why),
+                Some(why) => NotTaken::Lost(why),
+                None => NotTaken::Lost("no answer".into()),
+            });
         }
         Ok(())
     }
@@ -207,13 +245,20 @@ pub async fn check_relay(url: &str, outbound: &Outbound, timing: Timing) -> Vec<
         start,
         timing.expiry,
     );
-    let mut lasting_accepted = false;
+    // Expiry is judged only for an offer the relay took and served before it expired.
+    let mut lasting_served = false;
     if let Ok(event) = &lasting_offer {
-        let check = "offer left to expire accepted";
+        let check = "offer left to expire accepted and served";
         match open(None).await {
             Ok(conn) => {
                 match conn.publish(event, timing.wait).await {
-                    Ok(()) => lasting_accepted = true,
+                    Ok(()) => match conn.query(Filter::new().id(event.id), timing.wait).await {
+                        Ok(found) if found.iter().any(|e| e.id == event.id) => {
+                            lasting_served = true
+                        }
+                        Ok(_) => findings.push(fail(check, "taken but not served")),
+                        Err(why) => findings.push(fail(check, why)),
+                    },
                     Err(why) => findings.push(fail(check, why)),
                 }
                 conn.close().await;
@@ -237,6 +282,7 @@ pub async fn check_relay(url: &str, outbound: &Outbound, timing: Timing) -> Vec<
         }
         Err(e) => findings.push(fail("largest gift wrap accepted", e.to_string())),
     }
+    findings.push(required_size(&open, start, timing).await);
 
     // 6. Bursts and many connections from one address (before waiting for expiry).
     findings.extend(burst(&open, &relays).await);
@@ -249,7 +295,7 @@ pub async fn check_relay(url: &str, outbound: &Outbound, timing: Timing) -> Vec<
         tokio::time::sleep(Duration::from_secs(after - now)).await;
     }
     // Only what the relay took can show whether it lets it go.
-    if let (Ok(event), true) = (&lasting_offer, lasting_accepted) {
+    if let (Ok(event), true) = (&lasting_offer, lasting_served) {
         let check = "expired offer not served";
         match open(None).await {
             Ok(conn) => {
@@ -309,7 +355,7 @@ where
     let author = maker.nostr().public_key();
     let mine = || Filter::new().kind(Kind::Custom(KIND_OFFER)).author(author);
     let publish = |event: Event| async move {
-        let conn = open(None).await?;
+        let conn = open(None).await.map_err(NotTaken::Lost)?;
         let sent = conn.publish(&event, timing.wait).await;
         conn.close().await;
         sent
@@ -379,11 +425,18 @@ where
     });
     let check = "another key's deletion is not applied";
     if let Some(foreign) = foreign {
-        let _ = publish(foreign).await;
-        match read(by_d()).await {
-            Ok(found) if found.iter().any(|e| e.id == second.id) => findings.push(pass(check)),
-            Ok(_) => findings.push(fail(check, "the offer was removed")),
-            Err(why) => findings.push(fail(check, why)),
+        match publish(foreign).await {
+            // Undelivered, the deletion tests nothing.
+            Err(NotTaken::Lost(why)) => findings.push(fail(
+                check,
+                format!("the deletion was not delivered: {why}"),
+            )),
+            // Taken or refused, the relay had it to judge.
+            _ => match read(by_d()).await {
+                Ok(found) if found.iter().any(|e| e.id == second.id) => findings.push(pass(check)),
+                Ok(_) => findings.push(fail(check, "the offer was removed")),
+                Err(why) => findings.push(fail(check, why)),
+            },
         }
     }
     let check = "author's deletion removes the offer";
@@ -425,10 +478,36 @@ where
         Ok(conn) => conn,
         Err(why) => return vec![fail(delivered, why)],
     };
+    use futures::StreamExt;
     let mut notifications = subscriber.client.notifications();
-    if let Err(e) = subscriber.client.subscribe(filter.clone()).await {
+    // Live only (`limit` 0): a relay that keeps public messages replays none, so what arrives was delivered live.
+    let subscription = match subscriber.client.subscribe(filter.clone().limit(0)).await {
+        Ok(output) => output.id().clone(),
+        Err(e) => {
+            subscriber.close().await;
+            return vec![fail(delivered, e.to_string())];
+        }
+    };
+    // The relay has registered the subscription once it ends its (empty) stored events.
+    let registered = tokio::time::timeout(timing.wait, async {
+        while let Some(notification) = notifications.next().await {
+            if let ClientNotification::Message { message, .. } = notification
+                && let RelayMessage::EndOfStoredEvents(id) = message.as_ref()
+                && id.as_ref() == &subscription
+            {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false);
+    if !registered {
         subscriber.close().await;
-        return vec![fail(delivered, e.to_string())];
+        return vec![fail(
+            delivered,
+            "the subscription was never confirmed (no EOSE)",
+        )];
     }
     let mut findings = Vec::new();
     let published = match open(None).await {
@@ -437,16 +516,20 @@ where
             publisher.close().await;
             sent
         }
-        Err(why) => Err(why),
+        Err(why) => Err(NotTaken::Lost(why)),
     };
     if let Err(why) = published {
         subscriber.close().await;
         return vec![fail(delivered, format!("not accepted: {why}"))];
     }
-    use futures::StreamExt;
     let got = tokio::time::timeout(timing.wait, async {
         while let Some(notification) = notifications.next().await {
-            if let ClientNotification::Event { event: seen, .. } = notification
+            if let ClientNotification::Event {
+                event: seen,
+                subscription_id,
+                ..
+            } = notification
+                && subscription_id == subscription
                 && seen.id == event.id
             {
                 return true;
@@ -467,11 +550,11 @@ where
             match conn.query(filter, timing.wait).await {
                 Ok(found) if found.is_empty() => findings.push(note(stored, "no")),
                 Ok(_) => findings.push(note(stored, "yes: a later query returned it")),
-                Err(why) => findings.push(fail(stored, why)),
+                Err(why) => findings.push(note(stored, format!("could not tell: {why}"))),
             }
             conn.close().await;
         }
-        Err(why) => findings.push(fail(stored, why)),
+        Err(why) => findings.push(note(stored, format!("could not tell: {why}"))),
     }
     findings
 }
@@ -497,7 +580,7 @@ where
             conn.close().await;
             sent
         }
-        Err(why) => Err(why),
+        Err(why) => Err(NotTaken::Lost(why)),
     };
     if let Err(why) = sent {
         return (vec![fail(accepted, why)], None);
@@ -533,12 +616,15 @@ where
                     "yes: served after AUTH by the recipient",
                 ));
                 let other = NickKeys::generate();
+                let kept = "gift wrap kept from other keys";
                 findings.push(match read(Some(other.nostr().clone())).await {
-                    Ok(true) => fail(
-                        "gift wrap kept from other keys",
-                        "served to another key after its AUTH",
-                    ),
-                    _ => pass("gift wrap kept from other keys"),
+                    Ok(true) => fail(kept, "served to another key after its AUTH"),
+                    Ok(false) => pass(kept),
+                    // A relay's own refusal of the read is the answer; a read that never happened is not.
+                    Err(why) if why.contains("restricted") || why.contains("auth-required") => {
+                        pass(kept)
+                    }
+                    Err(why) => fail(kept, format!("could not tell: {why}")),
                 });
                 Some(Some(recipient.nostr().clone()))
             }
@@ -553,6 +639,66 @@ where
         },
     };
     (findings, read_with)
+}
+
+/// The largest event the draft requires a relay to take: an `EVENT` message of exactly [`MAX_EVENT_MESSAGE`]
+/// bytes whose `content` is [`MAX_EVENT_CONTENT`] characters (a gift wrap to a fresh key, made up to size with a
+/// `padding` tag), expiring `ttl` seconds after `now`.
+fn required_size_event(now: u64, ttl: u64) -> Result<Event, String> {
+    let author = Keys::generate();
+    let recipient = Keys::generate().public_key();
+    let expires = now.checked_add(ttl).ok_or("expiration out of range")?;
+    let content = "A".repeat(MAX_EVENT_CONTENT);
+    let build = |pad: usize| -> Result<Event, String> {
+        let padding = "0".repeat(pad);
+        let tags = [
+            Tag::public_key(recipient),
+            Tag::expiration(Timestamp::from_secs(expires)),
+            Tag::parse(["padding", padding.as_str()]).map_err(|e| e.to_string())?,
+        ];
+        EventBuilder::new(Kind::GiftWrap, content.clone())
+            .tags(tags)
+            .custom_created_at(Timestamp::from_secs(now))
+            .finalize(&author)
+            .map_err(|e| e.to_string())
+    };
+    // The message grows one byte per padding byte; two passes reach the size.
+    let mut pad = 0;
+    for _ in 0..3 {
+        let event = build(pad)?;
+        let len = r#"["EVENT",]"#.len() + event.as_json().len();
+        if len == MAX_EVENT_MESSAGE {
+            return Ok(event);
+        }
+        pad = (pad + MAX_EVENT_MESSAGE)
+            .checked_sub(len)
+            .ok_or("the event is larger than required without padding")?;
+    }
+    Err("could not make the event the required size".into())
+}
+
+/// Publish [`required_size_event`].
+async fn required_size<F, Fut>(open: &F, start: u64, timing: Timing) -> Finding
+where
+    F: Fn(Option<nostr::key::Keys>) -> Fut,
+    Fut: std::future::Future<Output = Result<Connection, String>>,
+{
+    let check = "required-size event accepted (40,000-byte EVENT, 39,000-char content)";
+    let event = match required_size_event(start, timing.expiry) {
+        Ok(event) => event,
+        Err(why) => return fail(check, why),
+    };
+    match open(None).await {
+        Ok(conn) => {
+            let sent = conn.publish(&event, timing.wait).await;
+            conn.close().await;
+            match sent {
+                Ok(()) => pass(check),
+                Err(why) => fail(check, why),
+            }
+        }
+        Err(why) => fail(check, why),
+    }
 }
 
 async fn burst<F, Fut>(open: &F, relays: &[&str]) -> Vec<Finding>
@@ -577,7 +723,10 @@ where
     let results = join_all(events.iter().map(|e| conn.publish(e, BURST_WINDOW))).await;
     let took = started.elapsed();
     conn.close().await;
-    let refused: BTreeSet<String> = results.iter().filter_map(|r| r.clone().err()).collect();
+    let refused: BTreeSet<String> = results
+        .iter()
+        .filter_map(|r| r.as_ref().err().map(ToString::to_string))
+        .collect();
     let taken = results.iter().filter(|r| r.is_ok()).count();
     vec![if taken == BURST && took <= BURST_WINDOW {
         pass(check)
@@ -632,6 +781,18 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn the_required_size_event_is_exactly_the_floor() {
+        let event = required_size_event(1_800_000_000, 120).unwrap();
+        event.verify().unwrap();
+        assert_eq!(event.content.chars().count(), MAX_EVENT_CONTENT);
+        assert_eq!(
+            r#"["EVENT",]"#.len() + event.as_json().len(),
+            MAX_EVENT_MESSAGE
+        );
+        assert!(required_size_event(u64::MAX, 120).is_err());
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn the_mock_relay_passes_what_it_models() {
         let relay = MockRelay::run().await.unwrap();
@@ -663,6 +824,7 @@ mod tests {
             "author's deletion removes the offer",
             "public message reaches a live subscriber",
             "largest gift wrap accepted (38,775-byte EVENT)",
+            "required-size event accepted (40,000-byte EVENT, 39,000-char content)",
             "gift wrap served by #p and since",
             "60 events in 10 s on one connection",
             "8 connections from one address",

@@ -150,7 +150,9 @@ A maker publishes its live offers for one pit as one addressable event:
   seconds while its offers are live, and MUST republish, or delete with a NIP-09 kind 5 event, when an offer
   changes or is cancelled. The deletion names the event's `a` coordinate and, in `e` tags, every offer event of
   that `d` the maker published that may still be live. Some relays act only on `e` (nostr-rs-relay 0.10), and
-  some parsers misread an `a` whose `d` holds a `:`, as `<network>:<pit>` does (rust-nostr 0.45).
+  some parsers misread an `a` whose `d` holds a `:`, as `<network>:<pit>` does (rust-nostr 0.45). A deletion
+  names at most 30 events, so that with its `a` and `k` tags it stays within 32 tags; more take several
+  deletions, each with the `a` and `k` tags.
 - A taker MUST treat these events as a discovery cache only. The offers it acts on are those the maker sends
   privately in answer to `!orderbook`.
 
@@ -229,8 +231,9 @@ published to several relays arrives several times.
 - A maker subscribes to kind 1059 with `#p` = its key, and to kind 21402 with `#t` = `joinmarket-<network>`.
 - A taker subscribes to kind 31402 with `#t` = `joinmarket-<network>` (and `#f` for the pits it wants), and to
   kind 1059 with `#p` = its key.
-- Subscriptions for private messages SHOULD use `since` = the time the nick was created, and subscriptions to
-  kind 21402 `since` = the time of subscribing, so a relay that keeps public messages does not hand over old ones.
+- Subscriptions for private messages SHOULD use `since` = the time the nick was created. Subscriptions to kind
+  21402 SHOULD use `limit` 0, so a relay that keeps public messages replays none of them (`since` alone is
+  inclusive, so it would still let through one from the same second).
 - If a relay requires NIP-42 authentication to deliver kind 1059 events, the client authenticates with the nick
   key on that nick's connection.
 
@@ -270,7 +273,7 @@ Kinds 13 and 21403 are encrypted inside the wrap and never reach a relay. A conf
   one hour. NIP-11 has no field that advertises retention, so clients test it.
 - **Ephemeral events.** MUST forward kind 21402 to matching live subscriptions. MAY keep them and serve them to
   later queries (strfry does, for `ephemeralEventsLifetimeSeconds`, 300 by default): clients subscribe with
-  `since` and depend on neither.
+  `limit` 0 and depend on neither.
 - **Size.** MUST accept an `EVENT` message of 40,000 bytes whose `content` is 39,000 characters, and SHOULD
   advertise `max_message_length` of at least 65,536. The largest event on this channel is a gift wrap carrying a
   16,000-byte part with eight 256-byte `relay` tags. Wrapped twice with NIP-44 v2 padding and base64, its `EVENT`
@@ -321,10 +324,12 @@ connection:
    Publish a newer one with the same `d` and confirm it replaces the first. Confirm that another key's kind 5
    naming it (by `a` and `e`) does not delete it. Delete it with the author's kind 5 by `a` and `e` and confirm
    it is gone. `vortex-ng relay-check` runs these steps.
-3. Publish a kind 21402 event while a second connection is subscribed. Confirm the subscriber receives it. Note
-   whether a later query returns it (nothing on this channel depends on that).
+3. Subscribe to kind 21402 with `limit` 0 on a second connection and wait for its `EOSE`; then publish a kind
+   21402 event and confirm the subscriber receives it. Note whether a later query returns it (nothing on this
+   channel depends on that).
 4. Publish a worst-case kind 1059 wrap (the size above) with `expiration` 120 seconds ahead. Read it by `#p` and
-   `since`. Note whether reading requires AUTH, and whether another key can read it.
+   `since`. Note whether reading requires AUTH, and whether another key can read it. Publish an event whose
+   `EVENT` message is exactly 40,000 bytes with a `content` of 39,000 characters, and confirm it is accepted.
 5. After the expirations pass, confirm that neither event is served.
 6. Publish 60 events within 10 seconds on one connection and confirm all are accepted. Open several
    connections from one address and confirm none is refused.
@@ -361,7 +366,7 @@ per offer, and the `c` and `v` tags are dropped (a fidelity-bond value is only v
 - **Public offers without bonds** keep JMP-0001's rule that bond proofs are per taker; takers still ask with
   `!orderbook`, so a maker's authoritative answer and bond are private.
 - **Ephemeral public messages** match the directory model (seen by online peers). A relay that keeps them for a
-  while changes nothing, since subscriptions to them use `since`.
+  while changes nothing, since subscriptions to them use `limit` 0.
 - **The nick key as the Nostr key** makes every event attributable to a nick without new key material.
 - **Expiry instead of presence.** IRC and directories know when a nick leaves; Nostr relays don't. An offer event's
   expiry, and the maker's republishing, do what leaving the channel did, so relays only ever hold events that
