@@ -1,6 +1,6 @@
 //! Offer events (kind 31402) and public messages (kind 21402), and the checks a receiver applies.
 
-use nostr::prelude::{Event, EventBuilder, FinalizeEvent, Kind, Tag, Timestamp};
+use nostr::prelude::{Event, EventBuilder, EventId, FinalizeEvent, Kind, Tag, Timestamp};
 use vortex_ng_core::bitcoin::hex::FromHex;
 use vortex_ng_core::bitcoin::secp256k1::PublicKey;
 use vortex_ng_core::command::{Command, parse_plaintext};
@@ -90,11 +90,14 @@ pub fn offer_event(
 }
 
 /// Withdraw a maker's offer event for one pit: a NIP-09 deletion naming the event's `a` coordinate
-/// (`31402:<author>:<network>:<pit>`), as the draft requires when the offers are cancelled.
+/// (`31402:<author>:<network>:<pit>`), as the draft requires when the offers are cancelled, and the `ids` of the
+/// offer events it published that may still be live. Some relays act only on `e` (nostr-rs-relay 0.10), and
+/// rust-nostr's parser (0.45) misreads a coordinate whose `d` holds a `:`, as `<network>:<pit>` does.
 pub fn offer_deletion(
     keys: &NickKeys,
     network: &str,
     pit: Pit,
+    ids: &[EventId],
     now: u64,
 ) -> Result<Event, ChannelError> {
     let coordinate = format!(
@@ -102,11 +105,13 @@ pub fn offer_deletion(
         keys.nostr().public_key().to_hex(),
         pit.prefix()
     );
+    let mut tags = vec![
+        tag(&["a", &coordinate])?,
+        tag(&["k", &KIND_OFFER.to_string()])?,
+    ];
+    tags.extend(ids.iter().map(|id| Tag::event(*id)));
     Ok(EventBuilder::new(Kind::EventDeletion, "")
-        .tags(vec![
-            tag(&["a", &coordinate])?,
-            tag(&["k", &KIND_OFFER.to_string()])?,
-        ])
+        .tags(tags)
         .custom_created_at(Timestamp::from_secs(now))
         .finalize(keys.nostr())?)
 }
@@ -277,9 +282,10 @@ mod tests {
     }
 
     #[test]
-    fn an_offer_event_is_withdrawn_by_its_coordinate() {
+    fn an_offer_event_is_withdrawn_by_its_coordinate_and_its_ids() {
         let k = keys(1);
-        let event = offer_deletion(&k, "regtest", Pit::Tr0, NOW).unwrap();
+        let earlier = [EventId::all_zeros(), EventId::from_byte_array([7; 32])];
+        let event = offer_deletion(&k, "regtest", Pit::Tr0, &earlier, NOW).unwrap();
         event.verify().unwrap();
         assert_eq!(event.kind, Kind::EventDeletion);
         assert_eq!(event.pubkey, k.nostr().public_key());
@@ -303,6 +309,11 @@ mod tests {
             vec![format!("31402:{}:regtest:tr0", offer.pubkey.to_hex())]
         );
         assert_eq!(values(&event, "k"), vec!["31402"]);
+        // And the offer events themselves, for relays that act only on `e`.
+        assert_eq!(
+            values(&event, "e"),
+            earlier.iter().map(EventId::to_hex).collect::<Vec<_>>()
+        );
     }
 
     fn tr0_offers() -> Vec<Offer> {

@@ -85,7 +85,7 @@ pub fn wrap_line(
                     .map_err(crypto)?,
             );
         }
-        let wrap = seal_and_wrap(sender, recipient, part, tags, now)?;
+        let wrap = seal_and_wrap(sender, recipient, part, tags, now, WRAP_TTL)?;
         // JSON escaping grows a part inside the encryption (a quote or a backslash takes two bytes, a
         // control character six): a wrap past the floor would be refused by relays that keep to it.
         if wrap.content.len() > MAX_EVENT_CONTENT || event_message_len(&wrap) > MAX_EVENT_MESSAGE {
@@ -105,6 +105,7 @@ fn seal_and_wrap(
     content: &str,
     tags: Vec<Tag>,
     now: u64,
+    ttl: u64,
 ) -> Result<Event, ChannelError> {
     let ts = Timestamp::from_secs(now);
     let rumor = EventBuilder::new(Kind::Custom(KIND_PRIVATE), content)
@@ -132,10 +133,37 @@ fn seal_and_wrap(
     Ok(EventBuilder::new(Kind::GiftWrap, wrapped)
         .tags([
             Tag::public_key(*recipient),
-            Tag::expiration(Timestamp::from_secs(now + WRAP_TTL)),
+            Tag::expiration(Timestamp::from_secs(now + ttl)),
         ])
         .custom_created_at(ts)
         .finalize(&one_time)?)
+}
+
+/// The largest gift wrap this channel sends (the draft's worst case), to `recipient`, expiring `ttl` seconds after
+/// `now`: one full [`MAX_PART`]-byte part of a split line, with eight `relay` tags of [`crate::MAX_RELAY_URL`]
+/// bytes, from a fresh sender. What the relay conformance check publishes; the rumor carries no real line.
+pub fn largest_wrap(
+    recipient: &nostr::key::PublicKey,
+    now: u64,
+    ttl: u64,
+) -> Result<Event, ChannelError> {
+    let mut tags = vec![Tag::public_key(*recipient)];
+    for i in 0..MAX_REPLY_RELAYS {
+        let host = format!("wss://r{i}.relay-check.invalid/");
+        let relay = format!("{host}{}", "a".repeat(crate::MAX_RELAY_URL - host.len()));
+        tags.push(Tag::parse(["relay", relay.as_str()]).map_err(crypto)?);
+    }
+    let id = Keys::generate().public_key().to_bytes()[..16].to_lower_hex_string();
+    let total = MAX_PARTS.to_string();
+    tags.push(Tag::parse(["part", "1", total.as_str(), id.as_str()]).map_err(crypto)?);
+    seal_and_wrap(
+        &NickKeys::generate(),
+        recipient,
+        &"A".repeat(MAX_PART),
+        tags,
+        now,
+        ttl,
+    )
 }
 
 /// Which part of a split line a wrap carries.
@@ -561,14 +589,14 @@ mod tests {
         {
             tags.push(Tag::parse(["relay", relay.as_str()]).unwrap());
         }
-        let wrap = seal_and_wrap(&taker, &to, &text, tags, NOW).unwrap();
+        let wrap = seal_and_wrap(&taker, &to, &text, tags, NOW, WRAP_TTL).unwrap();
         assert_eq!(unwrap(&maker, &wrap).unwrap().relays, longest_relays());
         // With none usable the message is dropped.
         let tags = vec![
             Tag::public_key(to),
             Tag::parse(["relay", "https://relay.example"]).unwrap(),
         ];
-        let wrap = seal_and_wrap(&taker, &to, &text, tags, NOW).unwrap();
+        let wrap = seal_and_wrap(&taker, &to, &text, tags, NOW, WRAP_TTL).unwrap();
         assert_eq!(
             unwrap(&maker, &wrap),
             Err(ChannelError::Invalid("rumor names no reply relay"))
@@ -603,6 +631,29 @@ mod tests {
         let sizes = (event_message_len(first), first.content.len());
         assert_eq!(sizes, (38_775, 38_320));
         assert!(sizes.0 <= MAX_EVENT_MESSAGE && sizes.1 <= MAX_EVENT_CONTENT);
+    }
+
+    #[test]
+    fn the_conformance_checks_wrap_is_the_largest_one() {
+        let to = NickKeys::generate();
+        let wrap = largest_wrap(&to.nostr().public_key(), NOW, 120).unwrap();
+        assert_eq!(
+            (event_message_len(&wrap), wrap.content.len()),
+            (38_775, 38_320)
+        );
+        assert_eq!(
+            wrap.tags.expiration(),
+            Some(Timestamp::from_secs(NOW + 120))
+        );
+        let received = unwrap(&to, &wrap).unwrap();
+        assert_eq!(received.content.len(), MAX_PART);
+        assert_eq!(received.relays.len(), MAX_REPLY_RELAYS);
+        assert!(
+            received
+                .relays
+                .iter()
+                .all(|r| r.len() == crate::MAX_RELAY_URL)
+        );
     }
 
     #[test]

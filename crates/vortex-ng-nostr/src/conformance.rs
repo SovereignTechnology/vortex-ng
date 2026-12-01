@@ -1,0 +1,687 @@
+//! The draft's relay conformance check (`docs/jmp/jmp-draft-nostr-message-channel.md`, "Relay conformance
+//! check"): what a relay must do to carry this channel, tried against it from fresh keys, each step on a
+//! connection of its own (and, through an isolating proxy, a circuit of its own).
+//!
+//! Everything published lives at most [`Timing::expiry`] seconds and names the network
+//! [`CHECK_NETWORK`], which no client trades on. Offers are deleted again by the check itself.
+
+use std::collections::BTreeSet;
+use std::time::Duration;
+
+use futures::future::join_all;
+use nostr::prelude::{Event, EventBuilder, Filter, FinalizeEvent, Kind, SingleLetterTag, Tag};
+use nostr::types::Timestamp;
+use nostr_sdk::prelude::{Client, ClientNotification, RelayStatus};
+use vortex_ng_core::offer::{Offer, Pit};
+
+use crate::client::{relay_client, unix_now};
+use crate::event::{network_hashtag, offer_deletion, offer_event, public_event};
+use crate::keys::NickKeys;
+use crate::private::largest_wrap;
+use crate::socks::{NickPath, Outbound};
+use crate::{KIND_OFFER, KIND_PUBLIC, nip11};
+
+/// The network the check's events name: no client trades on it, so no taker or maker reads them as real.
+pub const CHECK_NETWORK: &str = "relay-check";
+/// Events published in one burst (the draft: at least 60 in 10 seconds from one connection).
+pub const BURST: usize = 60;
+/// How long the burst may take.
+pub const BURST_WINDOW: Duration = Duration::from_secs(10);
+/// Connections opened at once from one address.
+pub const CONNECTIONS: usize = 8;
+
+/// How long the check lets things take.
+#[derive(Clone, Copy, Debug)]
+pub struct Timing {
+    /// Seconds until the check's events expire (the draft: 120).
+    pub expiry: u64,
+    /// How long one connection, publication or read may take.
+    pub wait: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Timing {
+            expiry: 120,
+            wait: Duration::from_secs(20),
+        }
+    }
+}
+
+/// What one check found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// The relay does what the draft asks.
+    Pass,
+    /// It does not: the channel cannot rely on it for this.
+    Fail(String),
+    /// Something to know that the draft allows either way.
+    Note(String),
+}
+
+/// One check and its outcome.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Finding {
+    /// What was checked.
+    pub check: &'static str,
+    /// What came of it.
+    pub outcome: Outcome,
+}
+
+fn pass(check: &'static str) -> Finding {
+    Finding {
+        check,
+        outcome: Outcome::Pass,
+    }
+}
+
+fn fail(check: &'static str, why: impl Into<String>) -> Finding {
+    Finding {
+        check,
+        outcome: Outcome::Fail(why.into()),
+    }
+}
+
+fn note(check: &'static str, what: impl Into<String>) -> Finding {
+    Finding {
+        check,
+        outcome: Outcome::Note(what.into()),
+    }
+}
+
+/// A connection to the relay on a path of its own, answering AUTH with `auth` when given.
+struct Connection {
+    client: Client,
+    _path: NickPath,
+}
+
+impl Connection {
+    async fn open(
+        url: &str,
+        path: NickPath,
+        auth: Option<&nostr::key::Keys>,
+        wait: Duration,
+    ) -> Result<Connection, String> {
+        let client = relay_client(&path, auth);
+        client
+            .add_relay(url)
+            .await
+            .map_err(|e| format!("relay URL: {e}"))?;
+        client.connect().and_wait(wait).await;
+        let connected = match client.relay(url).await {
+            Ok(Some(relay)) => relay.status() == RelayStatus::Connected,
+            _ => false,
+        };
+        if !connected {
+            client.shutdown().await;
+            return Err("no connection".to_string());
+        }
+        Ok(Connection {
+            client,
+            _path: path,
+        })
+    }
+
+    /// Publish `event`: `Err` with the relay's reason when it is not taken.
+    async fn publish(&self, event: &Event, wait: Duration) -> Result<(), String> {
+        let sent = tokio::time::timeout(wait, self.client.send_event(event))
+            .await
+            .map_err(|_| "no answer in time".to_string())?
+            .map_err(|e| e.to_string())?;
+        if sent.success.is_empty() {
+            return Err(sent
+                .failed
+                .into_values()
+                .next()
+                .unwrap_or_else(|| "refused".to_string()));
+        }
+        Ok(())
+    }
+
+    /// The events matching `filter` that the relay has stored.
+    async fn query(&self, filter: Filter, wait: Duration) -> Result<Vec<Event>, String> {
+        self.client
+            .fetch_events(filter)
+            .timeout(wait)
+            .await
+            .map(|events| events.into_iter().collect())
+            .map_err(|e| e.to_string())
+    }
+
+    async fn close(self) {
+        self.client.shutdown().await;
+    }
+}
+
+/// Run every check of the draft against the relay at `url`, reaching it the way `outbound` says: a fresh
+/// path for each step. Takes a little over [`Timing::expiry`] seconds, since expiry is waited for.
+pub async fn check_relay(url: &str, outbound: &Outbound, timing: Timing) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    let open = |auth: Option<nostr::key::Keys>| async move {
+        let path = outbound.path().await.map_err(|e| e.to_string())?;
+        Connection::open(url, path, auth.as_ref(), timing.wait).await
+    };
+
+    // 1. NIP-11.
+    match nip11::check(url, &outbound.connector(), timing.wait).await {
+        Ok(_) => findings.push(pass("NIP-11 document matches the profile")),
+        Err(why) => findings.push(fail("NIP-11 document matches the profile", why)),
+    }
+
+    let start = unix_now();
+    let expires = start + timing.expiry;
+    let relays = [url];
+    let Some(offer) = Offer::parse("sw0absoffer", "0 50000 1000000 0 0") else {
+        return findings;
+    };
+
+    // 2. Offers: indexed, replaced, deleted only by their author.
+    let maker = NickKeys::generate();
+    let build = |at: u64| {
+        offer_event(
+            &maker,
+            CHECK_NETWORK,
+            Pit::Sw0,
+            std::slice::from_ref(&offer),
+            &[],
+            &relays,
+            at,
+            expires.saturating_sub(at).max(1),
+        )
+    };
+    match (build(start), build(start + 1)) {
+        (Ok(first), Ok(second)) => {
+            findings.extend(offers(&open, &maker, &first, &second, timing).await)
+        }
+        _ => findings.push(fail("offer accepted", "could not build the offer")),
+    }
+    // An offer of another maker, left to expire (step 5).
+    let lasting = NickKeys::generate();
+    let lasting_offer = offer_event(
+        &lasting,
+        CHECK_NETWORK,
+        Pit::Sw0,
+        std::slice::from_ref(&offer),
+        &[],
+        &relays,
+        start,
+        timing.expiry,
+    );
+    let mut lasting_accepted = false;
+    if let Ok(event) = &lasting_offer {
+        let check = "offer left to expire accepted";
+        match open(None).await {
+            Ok(conn) => {
+                match conn.publish(event, timing.wait).await {
+                    Ok(()) => lasting_accepted = true,
+                    Err(why) => findings.push(fail(check, why)),
+                }
+                conn.close().await;
+            }
+            Err(why) => findings.push(fail(check, why)),
+        }
+    }
+
+    // 3. Ephemeral public messages.
+    findings.extend(ephemeral(&open, &relays, timing).await);
+
+    // 4. The largest gift wrap.
+    let recipient = NickKeys::generate();
+    let wrap = largest_wrap(&recipient.nostr().public_key(), start, timing.expiry);
+    let mut wrap_read_with = None;
+    match &wrap {
+        Ok(wrap) => {
+            let (found, read_with) = gift_wrap(&open, wrap, &recipient, start, timing).await;
+            findings.extend(found);
+            wrap_read_with = read_with;
+        }
+        Err(e) => findings.push(fail("largest gift wrap accepted", e.to_string())),
+    }
+
+    // 6. Bursts and many connections from one address (before waiting for expiry).
+    findings.extend(burst(&open, &relays).await);
+    findings.extend(connections(url, outbound, timing).await);
+
+    // 5. Expiry.
+    let after = expires + 2;
+    let now = unix_now();
+    if after > now {
+        tokio::time::sleep(Duration::from_secs(after - now)).await;
+    }
+    // Only what the relay took can show whether it lets it go.
+    if let (Ok(event), true) = (&lasting_offer, lasting_accepted) {
+        let check = "expired offer not served";
+        match open(None).await {
+            Ok(conn) => {
+                match conn.query(Filter::new().id(event.id), timing.wait).await {
+                    Ok(found) if found.is_empty() => findings.push(pass(check)),
+                    Ok(_) => findings.push(fail(check, "still served after its expiration")),
+                    Err(why) => findings.push(fail(check, why)),
+                }
+                conn.close().await;
+            }
+            Err(why) => findings.push(fail(check, why)),
+        }
+    }
+    if let (Ok(wrap), Some(auth)) = (&wrap, wrap_read_with) {
+        let check = "expired gift wrap not served";
+        match open(auth).await {
+            Ok(conn) => {
+                match conn.query(Filter::new().id(wrap.id), timing.wait).await {
+                    Ok(found) if found.is_empty() => findings.push(pass(check)),
+                    Ok(_) => findings.push(fail(check, "still served after its expiration")),
+                    Err(why) => findings.push(fail(check, why)),
+                }
+                conn.close().await;
+            }
+            Err(why) => findings.push(fail(check, why)),
+        }
+    }
+    findings
+}
+
+/// [`check_relay`] for each of `relays` at once.
+pub async fn check_relays(
+    relays: &[String],
+    outbound: &Outbound,
+    timing: Timing,
+) -> Vec<Vec<Finding>> {
+    join_all(
+        relays
+            .iter()
+            .map(|relay| check_relay(relay, outbound, timing)),
+    )
+    .await
+}
+
+async fn offers<F, Fut>(
+    open: &F,
+    maker: &NickKeys,
+    first: &Event,
+    second: &Event,
+    timing: Timing,
+) -> Vec<Finding>
+where
+    F: Fn(Option<nostr::key::Keys>) -> Fut,
+    Fut: std::future::Future<Output = Result<Connection, String>>,
+{
+    let mut findings = Vec::new();
+    let author = maker.nostr().public_key();
+    let mine = || Filter::new().kind(Kind::Custom(KIND_OFFER)).author(author);
+    let publish = |event: Event| async move {
+        let conn = open(None).await?;
+        let sent = conn.publish(&event, timing.wait).await;
+        conn.close().await;
+        sent
+    };
+    let read = |filter: Filter| async move {
+        let conn = open(None).await?;
+        let found = conn.query(filter, timing.wait).await;
+        conn.close().await;
+        found
+    };
+    if let Err(why) = publish(first.clone()).await {
+        findings.push(fail("offer accepted", why));
+        return findings;
+    }
+    findings.push(pass("offer accepted"));
+    let (Ok(f), Ok(d)) = (
+        SingleLetterTag::from_char('f'),
+        SingleLetterTag::from_char('d'),
+    ) else {
+        return findings;
+    };
+    let by = [
+        (
+            "offer served by #t",
+            mine().hashtag(network_hashtag(CHECK_NETWORK)),
+        ),
+        ("offer served by #f", mine().custom_tag(f, "sw0absoffer")),
+        (
+            "offer served by #d",
+            mine().custom_tag(d, format!("{CHECK_NETWORK}:{}", Pit::Sw0.prefix())),
+        ),
+    ];
+    for (check, filter) in by {
+        match read(filter).await {
+            Ok(found) if found.iter().any(|e| e.id == first.id) => findings.push(pass(check)),
+            Ok(_) => findings.push(fail(check, "not returned")),
+            Err(why) => findings.push(fail(check, why)),
+        }
+    }
+    let by_d = || mine().custom_tag(d, format!("{CHECK_NETWORK}:{}", Pit::Sw0.prefix()));
+    match publish(second.clone()).await {
+        Ok(()) => match read(by_d()).await {
+            Ok(found) if found.len() == 1 && found[0].id == second.id => {
+                findings.push(pass("newer offer replaces the older"))
+            }
+            Ok(found) => findings.push(fail(
+                "newer offer replaces the older",
+                format!("{} event(s) returned for one d", found.len()),
+            )),
+            Err(why) => findings.push(fail("newer offer replaces the older", why)),
+        },
+        Err(why) => findings.push(fail("newer offer replaces the older", why)),
+    }
+    // Another key's deletion naming this offer, by its `a` coordinate and by its id, must not remove it.
+    let stranger = NickKeys::generate();
+    let coordinate = format!(
+        "{KIND_OFFER}:{}:{CHECK_NETWORK}:{}",
+        author.to_hex(),
+        Pit::Sw0.prefix()
+    );
+    let foreign = Tag::parse(["a", coordinate.as_str()]).ok().and_then(|a| {
+        EventBuilder::new(Kind::EventDeletion, "")
+            .tags([a, Tag::event(second.id)])
+            .custom_created_at(Timestamp::from_secs(unix_now() + 2))
+            .finalize(stranger.nostr())
+            .ok()
+    });
+    let check = "another key's deletion is not applied";
+    if let Some(foreign) = foreign {
+        let _ = publish(foreign).await;
+        match read(by_d()).await {
+            Ok(found) if found.iter().any(|e| e.id == second.id) => findings.push(pass(check)),
+            Ok(_) => findings.push(fail(check, "the offer was removed")),
+            Err(why) => findings.push(fail(check, why)),
+        }
+    }
+    let check = "author's deletion removes the offer";
+    match offer_deletion(
+        maker,
+        CHECK_NETWORK,
+        Pit::Sw0,
+        &[first.id, second.id],
+        unix_now() + 2,
+    ) {
+        Ok(deletion) => match publish(deletion).await {
+            Ok(()) => match read(by_d()).await {
+                Ok(found) if found.is_empty() => findings.push(pass(check)),
+                Ok(_) => findings.push(fail(check, "the offer is still served")),
+                Err(why) => findings.push(fail(check, why)),
+            },
+            Err(why) => findings.push(fail(check, format!("deletion refused: {why}"))),
+        },
+        Err(e) => findings.push(fail(check, e.to_string())),
+    }
+    findings
+}
+
+async fn ephemeral<F, Fut>(open: &F, relays: &[&str], timing: Timing) -> Vec<Finding>
+where
+    F: Fn(Option<nostr::key::Keys>) -> Fut,
+    Fut: std::future::Future<Output = Result<Connection, String>>,
+{
+    let delivered = "public message reaches a live subscriber";
+    let stored = "public message is not stored";
+    let author = NickKeys::generate();
+    let filter = Filter::new()
+        .kind(Kind::Custom(KIND_PUBLIC))
+        .author(author.nostr().public_key());
+    let Ok(event) = public_event(&author, CHECK_NETWORK, "!orderbook", relays, unix_now()) else {
+        return vec![fail(delivered, "could not build the message")];
+    };
+    let subscriber = match open(None).await {
+        Ok(conn) => conn,
+        Err(why) => return vec![fail(delivered, why)],
+    };
+    let mut notifications = subscriber.client.notifications();
+    if let Err(e) = subscriber.client.subscribe(filter.clone()).await {
+        subscriber.close().await;
+        return vec![fail(delivered, e.to_string())];
+    }
+    let mut findings = Vec::new();
+    let published = match open(None).await {
+        Ok(publisher) => {
+            let sent = publisher.publish(&event, timing.wait).await;
+            publisher.close().await;
+            sent
+        }
+        Err(why) => Err(why),
+    };
+    if let Err(why) = published {
+        subscriber.close().await;
+        return vec![fail(delivered, format!("not accepted: {why}"))];
+    }
+    use futures::StreamExt;
+    let got = tokio::time::timeout(timing.wait, async {
+        while let Some(notification) = notifications.next().await {
+            if let ClientNotification::Event { event: seen, .. } = notification
+                && seen.id == event.id
+            {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false);
+    subscriber.close().await;
+    findings.push(if got {
+        pass(delivered)
+    } else {
+        fail(delivered, "not delivered in time")
+    });
+    match open(None).await {
+        Ok(conn) => {
+            match conn.query(filter, timing.wait).await {
+                Ok(found) if found.is_empty() => findings.push(pass(stored)),
+                Ok(_) => findings.push(fail(stored, "a later query returned it")),
+                Err(why) => findings.push(fail(stored, why)),
+            }
+            conn.close().await;
+        }
+        Err(why) => findings.push(fail(stored, why)),
+    }
+    findings
+}
+
+/// Publish the largest wrap and read it back. Also returns the key, if any, to read it with later: `None` when
+/// it could not be read at all, `Some(None)` when no AUTH is needed.
+async fn gift_wrap<F, Fut>(
+    open: &F,
+    wrap: &Event,
+    recipient: &NickKeys,
+    start: u64,
+    timing: Timing,
+) -> (Vec<Finding>, Option<Option<nostr::key::Keys>>)
+where
+    F: Fn(Option<nostr::key::Keys>) -> Fut,
+    Fut: std::future::Future<Output = Result<Connection, String>>,
+{
+    let accepted = "largest gift wrap accepted (38,775-byte EVENT)";
+    let served = "gift wrap served by #p and since";
+    let sent = match open(None).await {
+        Ok(conn) => {
+            let sent = conn.publish(wrap, timing.wait).await;
+            conn.close().await;
+            sent
+        }
+        Err(why) => Err(why),
+    };
+    if let Err(why) = sent {
+        return (vec![fail(accepted, why)], None);
+    }
+    let mut findings = vec![pass(accepted)];
+    let filter = Filter::new()
+        .kind(Kind::GiftWrap)
+        .pubkey(recipient.nostr().public_key())
+        .since(Timestamp::from_secs(start.saturating_sub(5)));
+    let read = |auth: Option<nostr::key::Keys>| {
+        let filter = filter.clone();
+        async move {
+            let conn = open(auth).await?;
+            let found = conn.query(filter, timing.wait).await;
+            conn.close().await;
+            found.map(|events| events.iter().any(|e| e.id == wrap.id))
+        }
+    };
+    let read_with = match read(None).await {
+        Ok(true) => {
+            findings.push(pass(served));
+            findings.push(note(
+                "gift wrap reads need AUTH",
+                "no: anyone can read gift wraps by #p",
+            ));
+            Some(None)
+        }
+        _ => match read(Some(recipient.nostr().clone())).await {
+            Ok(true) => {
+                findings.push(pass(served));
+                findings.push(note(
+                    "gift wrap reads need AUTH",
+                    "yes: served after AUTH by the recipient",
+                ));
+                let other = NickKeys::generate();
+                findings.push(match read(Some(other.nostr().clone())).await {
+                    Ok(true) => fail(
+                        "gift wrap kept from other keys",
+                        "served to another key after its AUTH",
+                    ),
+                    _ => pass("gift wrap kept from other keys"),
+                });
+                Some(Some(recipient.nostr().clone()))
+            }
+            Ok(false) => {
+                findings.push(fail(served, "not returned, with or without AUTH"));
+                None
+            }
+            Err(why) => {
+                findings.push(fail(served, why));
+                None
+            }
+        },
+    };
+    (findings, read_with)
+}
+
+async fn burst<F, Fut>(open: &F, relays: &[&str]) -> Vec<Finding>
+where
+    F: Fn(Option<nostr::key::Keys>) -> Fut,
+    Fut: std::future::Future<Output = Result<Connection, String>>,
+{
+    let check = "60 events in 10 s on one connection";
+    let author = NickKeys::generate();
+    let now = unix_now();
+    // Distinct messages, so that none is a duplicate of another.
+    let events: Vec<Event> = (0..BURST)
+        .filter_map(|i| {
+            public_event(&author, CHECK_NETWORK, &format!("!cancel {i}"), relays, now).ok()
+        })
+        .collect();
+    let conn = match open(None).await {
+        Ok(conn) => conn,
+        Err(why) => return vec![fail(check, why)],
+    };
+    let started = std::time::Instant::now();
+    let results = join_all(events.iter().map(|e| conn.publish(e, BURST_WINDOW))).await;
+    let took = started.elapsed();
+    conn.close().await;
+    let refused: BTreeSet<String> = results.iter().filter_map(|r| r.clone().err()).collect();
+    let taken = results.iter().filter(|r| r.is_ok()).count();
+    vec![if taken == BURST && took <= BURST_WINDOW {
+        pass(check)
+    } else {
+        fail(
+            check,
+            format!(
+                "{taken} of {BURST} taken in {:.1} s{}",
+                took.as_secs_f64(),
+                refused
+                    .iter()
+                    .next()
+                    .map(|why| format!(" ({why})"))
+                    .unwrap_or_default()
+            ),
+        )
+    }]
+}
+
+async fn connections(url: &str, outbound: &Outbound, timing: Timing) -> Vec<Finding> {
+    let check = "8 connections from one address";
+    // One path for all of them: through Tor, one circuit, so one exit address.
+    let path = match outbound.path().await {
+        Ok(path) => path,
+        Err(e) => return vec![fail(check, e.to_string())],
+    };
+    let clients: Vec<Client> = (0..CONNECTIONS)
+        .map(|_| relay_client(&path, None))
+        .collect();
+    let opened = join_all(clients.iter().map(|client| async move {
+        if client.add_relay(url).await.is_err() {
+            return false;
+        }
+        client.connect().and_wait(timing.wait).await;
+        matches!(client.relay(url).await, Ok(Some(relay)) if relay.status() == RelayStatus::Connected)
+    }))
+    .await;
+    for client in &clients {
+        client.shutdown().await;
+    }
+    let up = opened.iter().filter(|ok| **ok).count();
+    vec![if up == CONNECTIONS {
+        pass(check)
+    } else {
+        fail(check, format!("{up} of {CONNECTIONS} connected"))
+    }]
+}
+
+#[cfg(test)]
+mod tests {
+    use nostr_sdk::prelude::MockRelay;
+
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_mock_relay_passes_what_it_models() {
+        let relay = MockRelay::run().await.unwrap();
+        let url = relay.url().await.to_string();
+        let timing = Timing {
+            expiry: 3,
+            wait: Duration::from_secs(5),
+        };
+        let findings = check_relay(&url, &Outbound::Direct, timing).await;
+        let outcome = |check: &str| {
+            findings
+                .iter()
+                .find(|f| f.check == check)
+                .map(|f| f.outcome.clone())
+                .unwrap_or_else(|| panic!("no finding for {check:?}: {findings:#?}"))
+        };
+        // The mock relay serves no NIP-11 document.
+        assert!(matches!(
+            outcome("NIP-11 document matches the profile"),
+            Outcome::Fail(_)
+        ));
+        for check in [
+            "offer accepted",
+            "offer served by #t",
+            "offer served by #f",
+            "offer served by #d",
+            "newer offer replaces the older",
+            "another key's deletion is not applied",
+            "author's deletion removes the offer",
+            "public message reaches a live subscriber",
+            "public message is not stored",
+            "largest gift wrap accepted (38,775-byte EVENT)",
+            "gift wrap served by #p and since",
+            "60 events in 10 s on one connection",
+            "8 connections from one address",
+        ] {
+            assert_eq!(outcome(check), Outcome::Pass, "{check}: {findings:#?}");
+        }
+        assert!(matches!(
+            outcome("gift wrap reads need AUTH"),
+            Outcome::Note(_)
+        ));
+        // The mock relay is built on rust-nostr, whose coordinate parser (0.45) misreads the offer's `a` (its `d`
+        // holds a `:`): the deletion goes through on the `e` tags that name the offer events.
+        // Expiry is reported either way; whether this relay honours it is what the check is for.
+        for check in ["expired offer not served", "expired gift wrap not served"] {
+            assert!(
+                matches!(outcome(check), Outcome::Pass | Outcome::Fail(_)),
+                "{check}"
+            );
+        }
+    }
+}

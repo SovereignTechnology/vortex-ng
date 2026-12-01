@@ -9,7 +9,7 @@
 //! nick's own connection answers NIP-42 AUTH, with the nick key; the one gift wraps go out on never does.
 //! [`NickClient::next`] yields only events that passed every check of the draft, deduplicated by event id.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -20,7 +20,7 @@ use nostr_sdk::prelude::{Client, ClientNotification, Proxy, SignerAuthenticator}
 use vortex_ng_channel::{MAX_UNLINKED, SideTasks};
 use vortex_ng_core::command::Command;
 use vortex_ng_core::line::PrivMsg;
-use vortex_ng_core::offer::Offer;
+use vortex_ng_core::offer::{Offer, Pit};
 
 use crate::event::{Author, network_hashtag, read_offer_event, read_public_event};
 use crate::keys::NickKeys;
@@ -73,6 +73,9 @@ pub struct NickClient {
     reassembler: Reassembler,
     /// Unlinked lines being published.
     unlinked: SideTasks,
+    /// The offer events this nick published that may still be live, per pit, with when each expires: what a
+    /// withdrawal names besides the coordinate.
+    offers: std::sync::Mutex<HashMap<Pit, Vec<(EventId, u64)>>>,
 }
 
 impl std::fmt::Debug for NickClient {
@@ -91,13 +94,13 @@ fn io<E: std::fmt::Display>(e: E) -> ChannelError {
 /// A relay client that connects by `path`. It holds no signer (every event is signed before it is sent),
 /// and it answers a NIP-42 AUTH challenge only when given `auth`, the key to answer with. Without one it
 /// never authenticates, as the connection gift wraps go out on must not: AUTH there would name the sender.
-fn relay_client(path: &NickPath, auth: Option<&NickKeys>) -> Client {
+pub(crate) fn relay_client(path: &NickPath, auth: Option<&nostr::key::Keys>) -> Client {
     let mut builder = Client::builder();
     if let Some(addr) = path.proxy() {
         builder = builder.proxy(Proxy::all(addr));
     }
     if let Some(keys) = auth {
-        builder = builder.authenticator(SignerAuthenticator::new(keys.nostr().clone()));
+        builder = builder.authenticator(SignerAuthenticator::new(keys.clone()));
     }
     builder.build()
 }
@@ -137,7 +140,7 @@ impl NickClient {
         let path = outbound.path().await.map_err(io)?;
         // The nick's own connection answers AUTH with the nick key, for relays that deliver a gift wrap only
         // to its recipient. That tells the relay nothing new: this connection's subscription names the key.
-        let client = relay_client(&path, Some(&keys));
+        let client = relay_client(&path, Some(keys.nostr()));
         // Take the notification stream before subscribing, so no event is missed.
         let notifications = client.notifications();
         for relay in relays {
@@ -160,6 +163,7 @@ impl NickClient {
             seen: HashSet::new(),
             reassembler: Reassembler::new(REASSEMBLY_CAP),
             unlinked: SideTasks::new(MAX_UNLINKED),
+            offers: std::sync::Mutex::new(HashMap::new()),
         })
     }
 
@@ -186,6 +190,40 @@ impl NickClient {
             self.outbound.clone(),
         );
         async move { NickClient::connect_via(keys, &network, &relays, &outbound, timeout).await }
+    }
+
+    /// Remember an offer event published for `pit`, live until `expires` (Unix seconds).
+    pub(crate) fn remember_offer(&self, pit: Pit, id: EventId, expires: u64) {
+        let now = unix_now();
+        if let Ok(mut offers) = self.offers.lock() {
+            let live = offers.entry(pit).or_default();
+            live.retain(|(_, until)| *until > now);
+            live.push((id, expires));
+        }
+    }
+
+    /// The offer events published for `pit` that may still be live.
+    pub(crate) fn live_offers(&self, pit: Pit) -> Vec<EventId> {
+        let now = unix_now();
+        self.offers
+            .lock()
+            .map(|offers| {
+                offers
+                    .get(&pit)
+                    .into_iter()
+                    .flatten()
+                    .filter(|(_, until)| *until > now)
+                    .map(|(id, _)| *id)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Forget the offer events of `pit`, once a deletion naming them has been published.
+    pub(crate) fn forget_offers(&self, pit: Pit) {
+        if let Ok(mut offers) = self.offers.lock() {
+            offers.remove(&pit);
+        }
     }
 
     /// The tasks publishing unlinked lines.

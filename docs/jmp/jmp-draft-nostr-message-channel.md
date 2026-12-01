@@ -147,8 +147,10 @@ A maker publishes its live offers for one pit as one addressable event:
   its draft). It MUST NOT contain `!tbond`: fidelity-bond proofs are per taker (JMP-0001 "Fidelity Bonds").
 - `d` is `<network>:<pit>`. One `f` tag is present for each offer type in `content`.
 - `expiration` MUST be at most 3600 seconds after `created_at`. A maker SHOULD republish at least every 1800
-  seconds while its offers are live, and MUST republish, or delete with a NIP-09 kind 5 event naming the
-  event's `a` coordinate, when an offer changes or is cancelled.
+  seconds while its offers are live, and MUST republish, or delete with a NIP-09 kind 5 event, when an offer
+  changes or is cancelled. The deletion names the event's `a` coordinate and, in `e` tags, every offer event of
+  that `d` the maker published that may still be live. Some relays act only on `e` (nostr-rs-relay 0.10), and
+  some parsers misread an `a` whose `d` holds a `:`, as `<network>:<pit>` does (rust-nostr 0.45).
 - A taker MUST treat these events as a discovery cache only. The offers it acts on are those the maker sends
   privately in answer to `!orderbook`.
 
@@ -256,7 +258,7 @@ requirements a relay meets to conform to this specification; the conformance che
 | 31402 (addressable) | offers | keeps the latest per `pubkey` and `d`; serves `#t`, `#f`, `#d` filters | until its `expiration` (at most 1 h) |
 | 21402 (ephemeral) | `!orderbook`, `!hp2`, `!cancel` | forwards to matching live subscriptions only | never |
 | 1059 (gift wrap) | private messages | stores; serves `#p` with `since` | until its `expiration` (10 min) |
-| 5 (deletion) | a maker withdrawing an offer event by its `a` coordinate | applies it to the author's own events (NIP-09) | as long as the offer it deletes could live |
+| 5 (deletion) | a maker withdrawing an offer event by its `a` coordinate and its `e` ids | applies it to the author's own events (NIP-09) | as long as the offer it deletes could live |
 | 22242 (AUTH) | only where the relay limits kind 1059 reads to the recipient | accepts AUTH from any key | never |
 
 Kinds 13 and 21403 are encrypted inside the wrap and never reach a relay. A conforming relay:
@@ -314,8 +316,9 @@ connection:
 
 1. Fetch NIP-11 and compare it with the profile above.
 2. Publish a kind 31402 offer event with `expiration` 120 seconds ahead. Read it back by `#t`, `#f` and `#d`.
-   Publish a newer one with the same `d` and confirm it replaces the first. Delete it with kind 5 by `a`
-   coordinate and confirm it is gone. Confirm that another key's kind 5 does not delete it.
+   Publish a newer one with the same `d` and confirm it replaces the first. Confirm that another key's kind 5
+   naming it (by `a` and `e`) does not delete it. Delete it with the author's kind 5 by `a` and `e` and confirm
+   it is gone. `vortex-ng relay-check` runs these steps.
 3. Publish a kind 21402 event while a second connection is subscribed. Confirm the subscriber receives it, and
    that a later query does not return it.
 4. Publish a worst-case kind 1059 wrap (the size above) with `expiration` 120 seconds ahead. Read it by `#p` and
