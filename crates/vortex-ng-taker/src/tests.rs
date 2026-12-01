@@ -1386,26 +1386,101 @@ fn a_sweep_that_cannot_pay_its_way_is_refused() {
     ));
 }
 
-/// A sweep round in `pit` between the taker (one coin of 600,000 sat) and two makers (1,000,000 each, fee 500,
+/// A wallet for `pit` (seed passphrase `who`) with one confirmed coin per value in `values`, all in mixdepth 0
+/// and registered in `chain`.
+fn funded_coins(pit: Pit, who: &str, values: &[u64], salt: u8, chain: &mut FakeChain) -> PitWallet {
+    let mut wallet = PitWallet::new(
+        &Seed::from_mnemonic(WORDS, who, Network::Regtest).unwrap(),
+        pit,
+    )
+    .unwrap();
+    let scripts: Vec<ScriptBuf> = values
+        .iter()
+        .map(|_| wallet.next_receive_address(0).unwrap().script_pubkey())
+        .collect();
+    let funding = Transaction {
+        version: Version::TWO,
+        lock_time: absolute::LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint {
+                txid: Txid::from_byte_array([salt; 32]),
+                vout: 0,
+            },
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::MAX,
+            witness: Witness::new(),
+        }],
+        output: values
+            .iter()
+            .zip(&scripts)
+            .map(|(value, script)| TxOut {
+                value: Amount::from_sat(*value),
+                script_pubkey: script.clone(),
+            })
+            .collect(),
+    };
+    let genesis = genesis_block(Network::Regtest);
+    let block = Block {
+        header: Header {
+            version: BlockVersion::TWO,
+            prev_blockhash: genesis.block_hash(),
+            merkle_root: TxMerkleNode::all_zeros(),
+            time: genesis.header.time + 600,
+            bits: CompactTarget::from_consensus(0x207f_ffff),
+            nonce: u32::from(salt),
+        },
+        txdata: vec![funding.clone()],
+    };
+    wallet.apply_block(&block, 1).unwrap();
+    for (vout, out) in funding.output.iter().enumerate() {
+        chain.utxos.insert(
+            OutPoint {
+                txid: funding.compute_txid(),
+                vout: vout as u32,
+            },
+            Utxo {
+                value: out.value,
+                script_pubkey: out.script_pubkey.clone(),
+                confirmations: 10,
+                coinbase: false,
+            },
+        );
+    }
+    wallet
+}
+
+/// A sweep round in `pit` between the taker (one coin of 600,000 sat) and two makers of 1,000,000 sat (fee 500,
 /// txfee 100), its amount held to at most `bound`. Returns the taker's first error, if any.
 fn sweep_round(pit: Pit, bound: u64) -> Result<Transaction, TakerError> {
+    sweep_round_with(pit, bound, &[vec![1_000_000], vec![1_000_000]], 2)
+}
+
+/// As [`sweep_round`], with one maker per entry of `maker_coins` holding those coins, and the round allowed to go
+/// on with `min_makers`.
+fn sweep_round_with(
+    pit: Pit,
+    bound: u64,
+    maker_coins: &[Vec<u64>],
+    min_makers: usize,
+) -> Result<Transaction, TakerError> {
     let mut chain = FakeChain::default();
     let mut makers: BTreeMap<String, Maker> = BTreeMap::new();
-    for (i, nick) in ["J5makerA", "J5makerB"].iter().enumerate() {
-        let wallet = funded(pit, nick, 1_000_000, 10 + i as u8, &mut chain);
+    for (i, coins) in maker_coins.iter().enumerate() {
+        let nick = format!("J5maker{i:02}");
+        let wallet = funded_coins(pit, &nick, coins, 10 + i as u8, &mut chain);
         makers.insert(
-            nick.to_string(),
+            nick,
             Maker::new(MakerConfig::new(vec![offer(pit, i as u64)]), wallet).unwrap(),
         );
     }
-    let mut taker_wallet = funded(pit, "taker", 600_000, 20, &mut chain);
+    let mut taker_wallet = funded(pit, "taker", 600_000, 200, &mut chain);
     let utxo = taker_wallet.utxos(0).unwrap().remove(0);
     let podle = podle_for(&taker_wallet, 0, &utxo, 0).unwrap();
     let cfg = TakerConfig {
         pit,
         network: Network::Regtest,
         amount: bound,
-        makers: 2,
+        makers: maker_coins.len(),
         // As much as a command line allows by default on a large coin: the ceiling must not lean on it.
         max_cjfee: 200_000,
         fee_rate_sat_per_kwu: 2_500,
@@ -1433,6 +1508,8 @@ fn sweep_round(pit: Pit, bound: u64) -> Result<Transaction, TakerError> {
         cj,
         change,
     )
+    .unwrap()
+    .allow_fewer_makers(min_makers)
     .unwrap()
     .sweep();
     let mut queue: VecDeque<(String, Outgoing)> = taker
@@ -1471,4 +1548,35 @@ fn a_sweep_held_below_its_coins_is_refused_rather_than_paid_to_the_miners() {
     // With the coin's whole value as the bound, the same round goes through.
     let tx = sweep_round(Pit::Tr0, 600_000).unwrap();
     assert_eq!(tx.output.len(), 5);
+}
+
+#[test]
+fn a_sweep_with_many_makers_pays_the_fee_it_priced() {
+    // Nineteen sw0 makers with one input each: the fee priced for three inputs apiece is more than twice what
+    // the real transaction needs, and is still what the sweep pays.
+    let makers: Vec<Vec<u64>> = (0..19).map(|_| vec![1_000_000]).collect();
+    let tx = sweep_round_with(Pit::Sw0, 600_000, &makers, 19).unwrap();
+    assert_eq!(tx.input.len(), 20);
+    assert_eq!(tx.output.len(), 1 + 2 * 19, "no change of ours");
+}
+
+#[test]
+fn a_sweep_leaves_out_a_maker_that_brings_more_inputs_than_it_allowed_for() {
+    // The second maker needs four of its coins to cover the amount: more than the three a sweep allows for. It
+    // is left out, and the round goes on with the first.
+    let tx = sweep_round_with(Pit::Tr0, 600_000, &[vec![1_000_000], vec![160_000; 5]], 1).unwrap();
+    assert_eq!(tx.input.len(), 2, "the taker's coin and the first maker's");
+    assert_eq!(
+        tx.output.len(),
+        3,
+        "two coinjoin outputs and the maker's change"
+    );
+    // Without room to lose it, the round ends and names it.
+    match sweep_round_with(Pit::Tr0, 600_000, &[vec![1_000_000], vec![160_000; 5]], 2) {
+        Err(TakerError::Maker(nick, why)) => {
+            assert_eq!(nick, "J5maker01");
+            assert!(why.contains("more inputs than a sweep allows for"), "{why}");
+        }
+        other => panic!("{other:?}"),
+    }
 }

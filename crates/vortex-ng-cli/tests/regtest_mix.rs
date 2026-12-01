@@ -22,12 +22,8 @@ use std::time::{Duration, Instant};
 use nostr_sdk::prelude::MockRelay;
 use vortex_ng_chain::{Auth, CoreRpc};
 use vortex_ng_core::bitcoin::{Address, Network};
-use vortex_ng_core::offer::Pit;
 use vortex_ng_core::tx::random_u64;
-use vortex_ng_wallet::{PitWallet, Seed};
 
-const WORDS: &str =
-    "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
 const MAKERS: usize = 3;
 
 /// The maker processes and the miner: stopped when the test ends, however it ends.
@@ -162,11 +158,10 @@ async fn a_mix_sweeps_through_the_mixdepths_with_a_new_maker_each_round() {
     new_wallet(&taker);
     rpc.generate_to_address(1, &addresses(&taker, &password, 1)[0])
         .unwrap();
-    let sink_seed = Seed::from_mnemonic(WORDS, "cli-mix-sink", Network::Regtest).unwrap();
-    let sink = PitWallet::new(&sink_seed, Pit::Tr0)
-        .unwrap()
-        .next_receive_address(0)
-        .unwrap();
+    // Where the blocks the test mines pay: a wallet file of its own, like the others.
+    let sink_wallet = file("sink.json");
+    new_wallet(&sink_wallet);
+    let sink = addresses(&sink_wallet, &password, 1)[0].clone();
     // Coinbase maturity, and five confirmations for the taker's commitment.
     rpc.generate_to_address(105, &sink).unwrap();
 

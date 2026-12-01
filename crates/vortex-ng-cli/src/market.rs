@@ -1476,6 +1476,16 @@ fn coinjoin_round(rest: &[String]) -> Result<Option<OutPoint>, Failure> {
             "the node refuses the transaction ({why}): nothing was broadcast"
         )));
     }
+    // The round's makers are kept out of later rounds before the transaction can go anywhere: once it may
+    // be out, a mix must not choose them again. Not recorded, it is not broadcast.
+    if let Some(log) = &avoid_log
+        && let Err(e) = log.record(&used, unix_now().saturating_add(AVOID_FOR_SECS))
+    {
+        let _ = claims.release(&outpoints);
+        return Err(failed(format!(
+            "the round's makers could not be recorded ({e}): nothing was broadcast"
+        )));
+    }
     // A failed call does not prove the transaction did not get out, so the coins are never simply given
     // back from here: the node could pick one and conflict with it. The hold in `<wallet>.claims` runs out
     // by itself, and the node's lease is kept (a day, or until the coins are spent).
@@ -1528,15 +1538,6 @@ fn coinjoin_round(rest: &[String]) -> Result<Option<OutPoint>, Failure> {
         "{amount} sat to {to}; {} sat in maker and mining fees; {kept} sat change.",
         total.saturating_sub(amount).saturating_sub(kept)
     );
-    if let Some(log) = avoid_log {
-        // The round is out: a mix must not go on unaware of its makers, so a failed record is a failure.
-        log.record(&used, unix_now().saturating_add(AVOID_FOR_SECS))
-            .map_err(|e| {
-                failed(format!(
-                    "{txid} went out, but its makers were not recorded: {e}"
-                ))
-            })?;
-    }
     Ok(ours.flatten())
 }
 
@@ -1558,6 +1559,9 @@ const MIX_PASSED: [&str; 11] = [
 const MIX_FLAGS: [&str; 3] = ["allow-bondless-fees", "strict-routes", "direct"];
 /// How often a mix looks at the node while it waits for a round's coin to confirm.
 const MIX_POLL: Duration = Duration::from_secs(10);
+/// The longest a mix waits for a round's coin to reach the confirmations the next round needs: a day of blocks,
+/// for a transaction with a low fee.
+const MIX_CONFIRM_LIMIT: Duration = Duration::from_secs(24 * 3600);
 
 /// `--gap <min>-<max>`: whole minutes, at most a day, the first no larger than the second.
 fn mix_gap(text: &str) -> Result<(u64, u64), Failure> {
@@ -1653,18 +1657,24 @@ pub(crate) fn mix(rest: &[String]) -> Result<(), Failure> {
                 "the round paid no coin of this wallet to sweep next",
             ));
         };
-        // The next round commits to this coin: makers want it five blocks deep.
+        // The next round commits to this coin: makers want it five blocks deep. A transaction that is not
+        // mined, or a chain with no new blocks, stops the mix after MIX_CONFIRM_LIMIT.
+        println!("Waiting for {coin} to reach {PODLE_MIN_CONFIRMATIONS} confirmations.");
         let mut waited = Duration::ZERO;
         loop {
-            match chain.utxo(&coin).map_err(failed)? {
+            let depth = match chain.utxo(&coin).map_err(failed)? {
                 Some(utxo) if utxo.confirmations >= PODLE_MIN_CONFIRMATIONS => break,
-                Some(_) => {}
-                None if waited > Duration::from_secs(3600) => {
-                    return Err(failed(format!(
-                        "{coin} is not on the node after an hour: the mix stops here"
-                    )));
-                }
-                None => {}
+                Some(utxo) => format!("{} confirmation(s)", utxo.confirmations),
+                None => "not on the node".to_string(),
+            };
+            if waited >= MIX_CONFIRM_LIMIT {
+                return Err(failed(format!(
+                    "{coin} is {depth} after {} hours: the mix stops here",
+                    MIX_CONFIRM_LIMIT.as_secs() / 3600
+                )));
+            }
+            if !waited.is_zero() && waited.as_secs().is_multiple_of(1800) {
+                println!("Still waiting for {coin}: {depth}.");
             }
             std::thread::sleep(MIX_POLL);
             waited += MIX_POLL;
