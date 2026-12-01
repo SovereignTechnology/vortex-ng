@@ -2126,3 +2126,106 @@ async fn a_strict_taker_sends_its_auth_to_first_hand_keys_only() {
     assert!(silent.round.is_err());
     assert_eq!(silent.auths, 0);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_round_leaves_out_the_makers_it_is_told_to_avoid() {
+    // Three bonded makers offer. One is avoided by its nick, another by its bond (as a maker with a new nick
+    // would show the same bond); the round must go to the third, and report it with its bond.
+    let relay = MockRelay::run().await.unwrap();
+    let url = relay.url().await.to_string();
+    let pit = Pit::Tr0;
+    let mut utxos = HashMap::new();
+    let maker_wallets: Vec<PitWallet> = (0..3)
+        .map(|i| {
+            let bond = Some(1_000_000 + u64::from(i));
+            funded(pit, &format!("maker{i}"), 500_000, bond, 10 + i, &mut utxos)
+        })
+        .collect();
+    let maker_bonds: Vec<OutPoint> = maker_wallets
+        .iter()
+        .map(|wallet| wallet.bonds()[0].outpoint)
+        .collect();
+    let mut taker_wallet = funded(pit, "taker", 600_000, None, 20, &mut utxos);
+    let chain = SharedChain(Arc::new(utxos));
+    let until = Instant::now() + Duration::from_secs(60);
+    let mut maker_nicks = Vec::new();
+    let mut handles = Vec::new();
+    for (i, wallet) in maker_wallets.into_iter().enumerate() {
+        let (chain, url) = (chain.clone(), url.clone());
+        let keys = NickKeys::generate();
+        maker_nicks.push(keys.nick().to_string());
+        handles.push(tokio::spawn(async move {
+            let offer =
+                Offer::parse("tr0absoffer", &format!("{i} 10000 10000000 100 500")).unwrap();
+            let mut maker = Maker::new(MakerConfig::new(vec![offer]), wallet).unwrap();
+            let mut client = NickClient::connect(keys, "regtest", &[url], None, CONNECT_TIMEOUT)
+                .await
+                .unwrap();
+            run_maker(&mut maker, &mut client, &chain, "regtest", until).await
+        }));
+    }
+    let utxo = taker_wallet.utxos(0).unwrap().remove(0);
+    let podle = podle_for(&taker_wallet, 0, &utxo, 0).unwrap();
+    let cfg = TakerConfig {
+        pit,
+        network: Network::Regtest,
+        amount: AMOUNT,
+        makers: 1,
+        max_cjfee: 1_000,
+        fee_rate_sat_per_kwu: 2_500,
+        max_maker_utxos: 20,
+        bondless_makers_allowance: vortex_ng_taker::DEFAULT_BONDLESS_ALLOWANCE,
+        bondless_require_zero_fee: true,
+        bond_params: Default::default(),
+    };
+    let cj = taker_wallet
+        .next_receive_address(1)
+        .unwrap()
+        .script_pubkey();
+    let change = taker_wallet.next_change_address(0).unwrap().script_pubkey();
+    let mut taker = Taker::new(
+        cfg.clone(),
+        0,
+        vec![(utxo.outpoint, utxo.txout.clone())],
+        podle,
+        cj,
+        change,
+    )
+    .unwrap();
+    let mut client = NickClient::connect(
+        NickKeys::generate(),
+        "regtest",
+        std::slice::from_ref(&url),
+        None,
+        CONNECT_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    let avoid = Avoid {
+        nicks: HashSet::from([maker_nicks[0].clone()]),
+        bonds: HashSet::from([maker_bonds[1]]),
+    };
+    let (tx, used) = run_taker_avoiding(
+        &mut taker,
+        &taker_wallet,
+        &mut client,
+        &chain,
+        &cfg,
+        Duration::from_secs(3),
+        until,
+        &avoid,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        used,
+        vec![UsedMaker {
+            nick: maker_nicks[2].clone(),
+            bond: Some(maker_bonds[2]),
+        }]
+    );
+    assert_eq!(tx.input.len(), 2, "the taker's coin and the third maker's");
+    for handle in handles {
+        handle.abort();
+    }
+}

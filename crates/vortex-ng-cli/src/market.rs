@@ -20,8 +20,8 @@ use vortex_ng_irc::codec::Hostid;
 use vortex_ng_irc::{IrcChannel, IrcConfig, IrcServer};
 use vortex_ng_maker::{Maker, MakerConfig};
 use vortex_ng_node::{
-    CONNECT_TIMEOUT, MAX_BOND_LOOKUPS, MakerReport, MakerService, NodeError, OfferFee, OfferPolicy,
-    channel_network, fetch_orderbook_for, run_taker, serve_maker,
+    Avoid, CONNECT_TIMEOUT, MAX_BOND_LOOKUPS, MakerReport, MakerService, NodeError, OfferFee,
+    OfferPolicy, channel_network, fetch_orderbook_for, run_taker_avoiding, serve_maker,
 };
 use vortex_ng_nostr::client::{NickClient, unix_now};
 use vortex_ng_nostr::keys::NickKeys;
@@ -29,12 +29,14 @@ use vortex_ng_nostr::socks::Outbound;
 use vortex_ng_onion::wire::is_v3_onion;
 use vortex_ng_onion::{Directory, OnionChannel, OnionConfig, PeerPolicy, Serve};
 use vortex_ng_taker::{
-    Coin, DEFAULT_BONDLESS_ALLOWANCE, Taker, TakerConfig, TakerError, choose_coins, podle_for,
+    ASSUMED_MAKER_INPUTS, Coin, DEFAULT_BONDLESS_ALLOWANCE, PODLE_MIN_CONFIRMATIONS,
+    TAKER_DUST_SAT, Taker, TakerConfig, TakerError, choose_coins, estimated_cost, podle_for,
     verify_bond,
 };
 use vortex_ng_wallet::{MIXDEPTHS, PitWallet};
 
 use crate::args::Args;
+use crate::avoid::{AVOID_FOR_SECS, AvoidLog};
 use crate::claims::Claims;
 use crate::podle_log::PodleLog;
 use crate::seen_log::SeenLog;
@@ -829,15 +831,15 @@ pub(crate) fn balance(rest: &[String]) -> Result<(), Failure> {
 }
 
 /// The coins of `mixdepth` for a round, and a commitment to one of them.
-fn wallet_coins(
+/// The confirmed coins of `mixdepth` a round may spend: none another command holds, and with `--from-closes`
+/// only those a channel close paid the wallet.
+fn spendable_coins(
     args: &Args,
-    cfg: &TakerConfig,
     pit_wallet: &PitWallet,
     mixdepth: u32,
     height: u32,
-    log: &PodleLog,
     held: &HashSet<OutPoint>,
-) -> Result<(Vec<(OutPoint, TxOut)>, vortex_ng_core::podle::Podle), Failure> {
+) -> Result<Vec<Coin>, Failure> {
     let mut candidates = confirmed_coins_with_origin(pit_wallet, mixdepth, height)?;
     // Coins another command on this wallet holds are not ours to spend.
     candidates.retain(|(coin, _)| !held.contains(&coin.utxo.outpoint));
@@ -852,8 +854,29 @@ fn wallet_coins(
             )));
         }
     }
-    let chosen = choose_coins(cfg, candidates.into_iter().map(|(coin, _)| coin).collect())
-        .map_err(taker_failed)?;
+    Ok(candidates.into_iter().map(|(coin, _)| coin).collect())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wallet_coins(
+    args: &Args,
+    cfg: &TakerConfig,
+    pit_wallet: &PitWallet,
+    mixdepth: u32,
+    height: u32,
+    log: &PodleLog,
+    held: &HashSet<OutPoint>,
+    sweep: bool,
+) -> Result<(Vec<(OutPoint, TxOut)>, vortex_ng_core::podle::Podle), Failure> {
+    let candidates = spendable_coins(args, pit_wallet, mixdepth, height, held)?;
+    let chosen = if sweep {
+        // Every coin: a sweep leaves nothing behind. The commitment comes from the largest that fits.
+        let mut all = candidates;
+        all.sort_by_key(|coin| Reverse(coin.utxo.txout.value));
+        all
+    } else {
+        choose_coins(cfg, candidates).map_err(taker_failed)?
+    };
     // The first commitment of the chosen coins that was never sent: three per coin (NUMS indices 0-2).
     let mut podle = None;
     'coins: for coin in chosen.iter().filter(|coin| coin.fit_to_commit(cfg.amount)) {
@@ -881,6 +904,11 @@ fn wallet_coins(
 
 /// `vortex-ng coinjoin`: one CoinJoin as the taker.
 pub(crate) fn coinjoin(rest: &[String]) -> Result<(), Failure> {
+    coinjoin_round(rest).map(|_| ())
+}
+
+/// One CoinJoin as the taker; returns our CoinJoin output when it went to this wallet (no `--destination`).
+fn coinjoin_round(rest: &[String]) -> Result<Option<OutPoint>, Failure> {
     let mut valued = vec![
         "wallet",
         "password-file",
@@ -911,8 +939,16 @@ pub(crate) fn coinjoin(rest: &[String]) -> Result<(), Failure> {
             "from-lnd",
             "merge-closes",
             "direct",
+            "sweep",
+            "avoid-used",
         ],
     )?;
+    let sweep = args.flag("sweep");
+    if sweep && args.flag("from-lnd") {
+        return Err(usage(
+            "`--sweep` spends a mixdepth of this wallet, `--from-lnd` the node's coins: one or the other",
+        ));
+    }
     if args.flag("from-closes") && args.flag("from-lnd") {
         return Err(usage(
             "`--from-closes` spends this wallet's close coins, `--from-lnd` the LND node's: one or the other",
@@ -937,9 +973,12 @@ pub(crate) fn coinjoin(rest: &[String]) -> Result<(), Failure> {
     }
     let meeting = meeting(&args)?;
     let (pit, pit_name) = wallet::pit(&args)?;
-    let amount = match args.sats("amount").map_err(Failure::Usage)? {
-        Some(amount) if amount > 0 => amount,
-        _ => return Err(usage("`--amount <sats>` is required")),
+    let given_amount = match (args.sats("amount").map_err(Failure::Usage)?, sweep) {
+        (Some(amount), false) if amount > 0 => Some(amount),
+        // Worked out from the mixdepth's coins once they are known, and again once the makers are.
+        (None, true) => None,
+        (Some(_), true) => return Err(usage("`--amount` or `--sweep`, not both")),
+        _ => return Err(usage("`--amount <sats>` or `--sweep` is required")),
     };
     let makers = args.number("makers", 3, 1..=20).map_err(Failure::Usage)? as usize;
     // Off by default: going on with fewer makers than asked for is a smaller anonymity set.
@@ -957,11 +996,7 @@ pub(crate) fn coinjoin(rest: &[String]) -> Result<(), Failure> {
         ),
         None => None,
     };
-    // Each maker's fee is bounded: 0.1 % of the amount, and no less than 2,000 sat, unless told otherwise.
-    let max_maker_fee = args
-        .sats("max-maker-fee")
-        .map_err(Failure::Usage)?
-        .unwrap_or_else(|| (amount / 1000).max(2_000));
+    let given_max_maker_fee = args.sats("max-maker-fee").map_err(Failure::Usage)?;
     if args.get("rpc-url").is_none() {
         return Err(usage("`--rpc-url` is required: a taker needs a node"));
     }
@@ -987,10 +1022,31 @@ pub(crate) fn coinjoin(rest: &[String]) -> Result<(), Failure> {
             }
         },
     };
-    let cfg = TakerConfig {
+    // Coins another command on this wallet holds (a maker's round, a joinstr pool) are not ours to spend.
+    let held = claims.held_by_others().map_err(failed)?;
+    // A sweep's coins: all of the mixdepth it may spend. The amount the offers are chosen for is what is left
+    // after the most the makers may charge and the mining fee estimate; the round itself pays that or less.
+    let swept = if sweep {
+        let coins = spendable_coins(&args, &pit_wallet, mixdepth, height, &held)?;
+        let total = coins.iter().fold(0u64, |sum, coin| {
+            sum.saturating_add(coin.utxo.txout.value.to_sat())
+        });
+        if coins.is_empty() {
+            return Err(failed(format!(
+                "nothing confirmed to sweep in mixdepth {mixdepth}"
+            )));
+        }
+        Some((coins.len(), total))
+    } else {
+        None
+    };
+    // Each maker's fee is bounded: 0.1 % of the amount, and no less than 2,000 sat, unless told otherwise.
+    let rough_amount = given_amount.or(swept.map(|(_, total)| total)).unwrap_or(0);
+    let max_maker_fee = given_max_maker_fee.unwrap_or_else(|| (rough_amount / 1000).max(2_000));
+    let mut cfg = TakerConfig {
         pit,
         network,
-        amount,
+        amount: rough_amount,
         makers,
         max_cjfee: max_maker_fee,
         fee_rate_sat_per_kwu,
@@ -1000,9 +1056,19 @@ pub(crate) fn coinjoin(rest: &[String]) -> Result<(), Failure> {
         bondless_require_zero_fee: !args.flag("allow-bondless-fees"),
         bond_params: BondValueParams::default(),
     };
-
-    // Coins another command on this wallet holds (a maker's round, a joinstr pool) are not ours to spend.
-    let held = claims.held_by_others().map_err(failed)?;
+    if let Some((count, total)) = swept {
+        // Offers are chosen for the whole of it: the round's amount is the total less the fees the chosen
+        // makers actually charge and the mining fee, worked out once they are known (`Taker::sweep`). Held
+        // down to the total less the most they may charge, the difference would go to the miners.
+        if total <= estimated_cost(&cfg, count, ASSUMED_MAKER_INPUTS) + TAKER_DUST_SAT {
+            return Err(failed(format!(
+                "mixdepth {mixdepth} holds {total} sat: too little to sweep once the makers and the mining \
+                 fee are paid"
+            )));
+        }
+        cfg.amount = total;
+    }
+    let amount = cfg.amount;
     let mut log = PodleLog::open(wallet_path).map_err(failed)?;
     let lnd = if args.flag("from-lnd") {
         Some(lightning::connect(&args, network)?)
@@ -1022,8 +1088,16 @@ pub(crate) fn coinjoin(rest: &[String]) -> Result<(), Failure> {
             )
         }
         None => {
-            let (inputs, podle) =
-                wallet_coins(&args, &cfg, &pit_wallet, mixdepth, height, &log, &held)?;
+            let (inputs, podle) = wallet_coins(
+                &args,
+                &cfg,
+                &pit_wallet,
+                mixdepth,
+                height,
+                &log,
+                &held,
+                sweep,
+            )?;
             (inputs, podle, None)
         }
     };
@@ -1049,6 +1123,7 @@ pub(crate) fn coinjoin(rest: &[String]) -> Result<(), Failure> {
             )
         }
     };
+    let cj_kept = cj_script.clone();
     let change = match &lnd {
         Some(lnd) => lnd
             .next_change_script(network, pit == Pit::Tr0)
@@ -1059,18 +1134,26 @@ pub(crate) fn coinjoin(rest: &[String]) -> Result<(), Failure> {
             .script_pubkey(),
     };
     let total: u64 = inputs.iter().map(|(_, out)| out.value.to_sat()).sum();
-    println!(
-        "CoinJoin of {amount} sat in the {pit_name} pit with {makers} makers, from {} ({} coin(s), \
+    if sweep {
+        println!(
+            "Sweep of mixdepth {mixdepth} ({} coin(s), {total} sat) in the {pit_name} pit with {makers} makers, to \
+             {to}, with no change: the amount is what is left once the chosen makers and the mining fee are paid.",
+            inputs.len()
+        );
+    } else {
+        println!(
+            "CoinJoin of {amount} sat in the {pit_name} pit with {makers} makers, from {} ({} coin(s), \
          {total} sat), to {to}.",
-        if lnd.is_some() {
-            "the LND node's channel closes".to_string()
-        } else if args.flag("from-closes") {
-            format!("mixdepth {mixdepth}, channel closes only")
-        } else {
-            format!("mixdepth {mixdepth}")
-        },
-        inputs.len(),
-    );
+            if lnd.is_some() {
+                "the LND node's channel closes".to_string()
+            } else if args.flag("from-closes") {
+                format!("mixdepth {mixdepth}, channel closes only")
+            } else {
+                format!("mixdepth {mixdepth}")
+            },
+            inputs.len(),
+        );
+    }
     if let Some(sats) = committed_sats {
         println!(
             "Change goes back to the LND node. The node cannot prove a commitment, so one comes from a \
@@ -1132,12 +1215,31 @@ pub(crate) fn coinjoin(rest: &[String]) -> Result<(), Failure> {
     if args.flag("strict-routes") {
         taker = taker.require_first_hand();
     }
+    if sweep {
+        taker = taker.sweep();
+    }
+    let avoid_log = if args.flag("avoid-used") {
+        Some(AvoidLog::open(wallet_path).map_err(failed)?)
+    } else {
+        None
+    };
+    let avoid = match &avoid_log {
+        Some(log) => log.current().map_err(failed)?,
+        None => Avoid::default(),
+    };
+    if !avoid.nicks.is_empty() || !avoid.bonds.is_empty() {
+        println!(
+            "Leaving out {} maker nick(s) and {} bond(s) used before (<wallet>.avoid).",
+            avoid.nicks.len(),
+            avoid.bonds.len()
+        );
+    }
     let channel = channel_network(network);
-    let tx = runtime()?.block_on(async {
+    let round = runtime()?.block_on(async {
         let (mut client, _) =
             channels(channel, &meeting, &outbound, Role::Taker, Serve::None).await?;
         let gather = Duration::from_secs(wait.into());
-        let round = run_taker(
+        let round = run_taker_avoiding(
             &mut taker,
             signer,
             &mut client,
@@ -1145,6 +1247,7 @@ pub(crate) fn coinjoin(rest: &[String]) -> Result<(), Failure> {
             &cfg,
             gather,
             round_deadline,
+            &avoid,
         )
         .await;
         client.shutdown().await;
@@ -1155,8 +1258,8 @@ pub(crate) fn coinjoin(rest: &[String]) -> Result<(), Failure> {
         })
     });
     // A round that did not finish lets its coins go at once.
-    let tx = match tx {
-        Ok(tx) => tx,
+    let (tx, used) = match round {
+        Ok(round) => round,
         Err(e) => {
             let _ = claims.release(&outpoints);
             return Err(e);
@@ -1180,6 +1283,16 @@ pub(crate) fn coinjoin(rest: &[String]) -> Result<(), Failure> {
         }
     }
     let txid = broadcast.map_err(failed)?;
+    let amount = taker.amount();
+    let ours = args.get("destination").is_none().then(|| {
+        tx.output
+            .iter()
+            .position(|out| out.script_pubkey == cj_kept)
+            .map(|vout| OutPoint {
+                txid,
+                vout: vout as u32,
+            })
+    });
     let kept: u64 = tx
         .output
         .iter()
@@ -1196,6 +1309,158 @@ pub(crate) fn coinjoin(rest: &[String]) -> Result<(), Failure> {
     println!(
         "{amount} sat to {to}; {} sat in maker and mining fees; {kept} sat change.",
         total.saturating_sub(amount).saturating_sub(kept)
+    );
+    if let Some(log) = avoid_log {
+        // The round is out: a mix must not go on unaware of its makers, so a failed record is a failure.
+        log.record(&used, unix_now().saturating_add(AVOID_FOR_SECS))
+            .map_err(|e| {
+                failed(format!(
+                    "{txid} went out, but its makers were not recorded: {e}"
+                ))
+            })?;
+    }
+    Ok(ours.flatten())
+}
+
+/// The options of `mix` that each of its rounds takes as they are.
+const MIX_PASSED: [&str; 11] = [
+    "wallet",
+    "password-file",
+    "relays",
+    "directories",
+    "irc",
+    "pit",
+    "makers",
+    "fee-rate",
+    "max-maker-fee",
+    "wait",
+    "proxy",
+];
+/// The flags of `mix` that each of its rounds takes as they are.
+const MIX_FLAGS: [&str; 3] = ["allow-bondless-fees", "strict-routes", "direct"];
+/// How often a mix looks at the node while it waits for a round's coin to confirm.
+const MIX_POLL: Duration = Duration::from_secs(10);
+
+/// `--gap <min>-<max>`: whole minutes, at most a day, the first no larger than the second.
+fn mix_gap(text: &str) -> Result<(u64, u64), Failure> {
+    let wrong = || usage("`--gap` is <min>-<max>, in whole minutes up to 1440");
+    let (low, high) = text.split_once('-').ok_or_else(wrong)?;
+    let minutes = |part: &str| -> Result<u64, Failure> {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(wrong());
+        }
+        part.parse::<u64>()
+            .ok()
+            .filter(|m| *m <= 1440)
+            .ok_or_else(wrong)
+    };
+    let (low, high) = (minutes(low)?, minutes(high)?);
+    if low > high {
+        return Err(wrong());
+    }
+    Ok((low, high))
+}
+
+/// `vortex-ng mix`: sweeps from mixdepth to mixdepth, each round leaving out the makers of the rounds before.
+pub(crate) fn mix(rest: &[String]) -> Result<(), Failure> {
+    let mut valued: Vec<&str> = MIX_PASSED.to_vec();
+    valued.extend(["rounds", "from-mixdepth", "gap"]);
+    valued.extend(RPC_OPTIONS);
+    let mut flags: Vec<&str> = MIX_FLAGS.to_vec();
+    flags.push("yes");
+    let args = parse(rest, &valued, &flags)?;
+    if args.get("password-file").is_none() {
+        return Err(usage(
+            "`mix` runs unattended between rounds: give the wallet password in `--password-file`",
+        ));
+    }
+    if args.get("rounds").is_none() {
+        return Err(usage("`--rounds <n>` is required"));
+    }
+    let rounds = args.number("rounds", 1, 1..=10).map_err(Failure::Usage)?;
+    let from = args
+        .number("from-mixdepth", 0, 0..=MIXDEPTHS - 1)
+        .map_err(Failure::Usage)?;
+    let (gap_low, gap_high) = mix_gap(args.get("gap").unwrap_or("5-30"))?;
+    if args.get("rpc-url").is_none() {
+        return Err(usage("`--rpc-url` is required: a taker needs a node"));
+    }
+    let network = wallet::open(&args)?.network();
+    let chain = node(&args, network)?;
+
+    let path: Vec<String> = (0..=rounds)
+        .map(|k| ((from + k) % MIXDEPTHS).to_string())
+        .collect();
+    println!(
+        "A mix of {rounds} sweep(s), mixdepth {}: each round with makers no round before it used, then a \
+         wait for {PODLE_MIN_CONFIRMATIONS} confirmations and {gap_low}-{gap_high} minutes.",
+        path.join(" -> ")
+    );
+    if !args.flag("yes") && !secret::confirm("Proceed?").map_err(failed)? {
+        return Err(failed("not confirmed: nothing was sent"));
+    }
+    let mut passed: Vec<String> = Vec::new();
+    for name in MIX_PASSED.iter().chain(RPC_OPTIONS.iter()) {
+        if let Some(value) = args.get(name) {
+            passed.extend([format!("--{name}"), value.to_string()]);
+        }
+    }
+    for name in MIX_FLAGS {
+        if args.flag(name) {
+            passed.push(format!("--{name}"));
+        }
+    }
+    for k in 0..rounds {
+        let mixdepth = (from + k) % MIXDEPTHS;
+        println!("Round {} of {rounds}: sweeping mixdepth {mixdepth}.", k + 1);
+        let mut round = passed.clone();
+        round.extend(
+            ["--sweep", "--avoid-used", "--yes", "--mixdepth"]
+                .map(String::from)
+                .into_iter()
+                .chain([mixdepth.to_string()]),
+        );
+        let ours = coinjoin_round(&round).map_err(|e| match e {
+            Failure::Failed(why) => failed(format!(
+                "round {} of {rounds} (mixdepth {mixdepth}): {why}",
+                k + 1
+            )),
+            other => other,
+        })?;
+        if k + 1 == rounds {
+            break;
+        }
+        let Some(coin) = ours else {
+            return Err(failed(
+                "the round paid no coin of this wallet to sweep next",
+            ));
+        };
+        // The next round commits to this coin: makers want it five blocks deep.
+        let mut waited = Duration::ZERO;
+        loop {
+            match chain.utxo(&coin).map_err(failed)? {
+                Some(utxo) if utxo.confirmations >= PODLE_MIN_CONFIRMATIONS => break,
+                Some(_) => {}
+                None if waited > Duration::from_secs(3600) => {
+                    return Err(failed(format!(
+                        "{coin} is not on the node after an hour: the mix stops here"
+                    )));
+                }
+                None => {}
+            }
+            std::thread::sleep(MIX_POLL);
+            waited += MIX_POLL;
+        }
+        let span = gap_high - gap_low + 1;
+        let gap = gap_low + vortex_ng_core::tx::random_u64() % span;
+        if gap > 0 {
+            println!("Waiting {gap} minute(s) before the next round.");
+            std::thread::sleep(Duration::from_secs(gap * 60));
+        }
+    }
+    println!(
+        "Mix done: the coins are in mixdepth {}.",
+        path[rounds as usize]
     );
     Ok(())
 }

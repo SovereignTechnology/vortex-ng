@@ -3,13 +3,15 @@
 //! The wallet commands create or restore a wallet file (a seed encrypted at rest, see
 //! `vortex_ng_wallet::file`) and read addresses out of it; `orderbook` asks the makers on a set of relays
 //! what they offer; `maker` offers the wallet's coins until stopped; `coinjoin` does one CoinJoin as the
-//! taker; `balance` shows what the wallet holds; `coins` lists its coins and marks the ones a Lightning
+//! taker, of an amount or sweeping a mixdepth; `mix` does several sweeps in a row, each with makers the earlier
+//! ones did not use; `balance` shows what the wallet holds; `coins` lists its coins and marks the ones a Lightning
 //! channel close paid it (`coinjoin --from-closes` spends only those); `lnd-coins` does the same for an LND node's wallet, and
 //! `coinjoin --from-lnd` spends from it with the node signing; `pools`, `pool join` and `pool create` take part
 //! in joinstr pools (ADR 0006). Exit status 0 on success, 1 when the command failed, 2 when it was not
 //! understood.
 
 mod args;
+mod avoid;
 mod claims;
 mod lightning;
 mod market;
@@ -45,11 +47,15 @@ Usage:
   vortex-ng maker     --wallet <file> where node (--fee-rel <fraction> | --fee-abs <sats>)
                       [--pit sw0|tr0|wsh0] [--txfee <sats>] [--min-size <sats>] [--max-size <sats>]
                       [--upkeep <seconds>] [--serve-onion <name>.onion:<port>]
-  vortex-ng coinjoin  --wallet <file> where node --amount <sats> [--makers <n>]
+  vortex-ng coinjoin  --wallet <file> where node (--amount <sats> | --sweep) [--makers <n>]
                       [--min-makers <n>] [--mixdepth 0-4] [--destination <address>] [--pit sw0|tr0|wsh0]
                       [--fee-rate <sat/vB>] [--max-maker-fee <sats>] [--wait <seconds>]
-                      [--allow-bondless-fees] [--strict-routes]
+                      [--allow-bondless-fees] [--strict-routes] [--avoid-used]
                       [--from-closes | --from-lnd lnd [--merge-closes]] [--yes]
+  vortex-ng mix       --wallet <file> --password-file <file> where node --rounds <n>
+                      [--from-mixdepth 0-4] [--gap <min>-<max>] [--makers <n>] [--pit sw0|tr0|wsh0]
+                      [--fee-rate <sat/vB>] [--max-maker-fee <sats>] [--wait <seconds>]
+                      [--allow-bondless-fees] [--strict-routes] [--yes]
   vortex-ng balance   --wallet <file> node [--pit sw0|tr0|wsh0]
   vortex-ng coins     --wallet <file> node [--pit sw0|tr0|wsh0] [--mixdepth 0-4] [--closes-only]
                       [--outpoints]
@@ -94,6 +100,15 @@ Pools are joinstr's (another protocol, over Nostr relays): one coin worth the de
 goes in, one output of the denomination less a share of the mining fee comes out, in the next mixdepth; nobody
 is paid. `coinjoin --amount <sats>` leaves a coin of exactly that much in the next mixdepth. Relays see who
 writes to a pool and when, and every peer can read every pool message.
+
+`coinjoin --sweep` spends every confirmed coin of the mixdepth that no other command holds, with no change: the
+amount is what is left once the chosen makers' fees and the mining fee are paid, worked out when the makers are
+known. `mix --rounds <n>` does <n> sweeps in a row, mixdepth to mixdepth from `--from-mixdepth` (0 unless
+given), each waiting until the coin it spends has the five confirmations makers ask of a commitment and then a
+random gap of `--gap` minutes (5-30 unless given). Each round leaves out every maker, and every fidelity bond,
+of the rounds before it: they are kept for a week in <wallet>.avoid, which `coinjoin --avoid-used` reads and
+adds to as well. A round that cannot find enough makers it has not used stops the mix. `mix` runs unattended
+between rounds, so it reads the wallet password from `--password-file`.
 
 Commands on one wallet share <wallet>.claims: a coin held by a maker's round, a coinjoin or a pool is never put
 into another, and no address is handed out twice, so `maker` and `pool` can run on one wallet at once.
@@ -148,6 +163,7 @@ fn run(args: &[String]) -> Result<(), Failure> {
         [command, rest @ ..] if command == "orderbook" => market::orderbook(rest),
         [command, rest @ ..] if command == "maker" => market::maker(rest),
         [command, rest @ ..] if command == "coinjoin" => market::coinjoin(rest),
+        [command, rest @ ..] if command == "mix" => market::mix(rest),
         [command, rest @ ..] if command == "balance" => market::balance(rest),
         [command, rest @ ..] if command == "coins" => market::coins(rest),
         [command, rest @ ..] if command == "lnd-coins" => lightning::lnd_coins(rest),

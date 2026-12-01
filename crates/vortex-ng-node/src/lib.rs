@@ -869,6 +869,26 @@ pub async fn fetch_orderbook_with_bonds<C: Channel>(
 /// that the makers still have time to sign.
 const MAKER_ANSWER_TIME: Duration = Duration::from_secs(60);
 
+/// Makers a round leaves out: by nick, and by the fidelity bond a maker showed, since a bond outlives the nick
+/// (a maker takes a new nick when it restarts). A mix of several rounds passes the makers of the earlier
+/// ones, so that each round has new counterparties.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Avoid {
+    /// Nicks to leave out.
+    pub nicks: HashSet<String>,
+    /// Bond outpoints to leave out, whichever nick shows them.
+    pub bonds: HashSet<vortex_ng_core::bitcoin::OutPoint>,
+}
+
+/// A maker that took part in a round: its nick, and the bond it showed (with a value above zero), if any.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UsedMaker {
+    /// The maker's nick in the round.
+    pub nick: String,
+    /// The outpoint of the bond it showed us.
+    pub bond: Option<vortex_ng_core::bitcoin::OutPoint>,
+}
+
 /// Run one CoinJoin as the taker: ask for the orderbook, gather the makers' private answers (offers and
 /// `!tbond` proofs; offer events serve only to discover makers that missed the request) for `gather`,
 /// verify the bonds, pick makers, run the round, and return the fully signed transaction (signed last,
@@ -882,6 +902,33 @@ pub async fn run_taker<C: Channel>(
     gather: Duration,
     until: Instant,
 ) -> Result<Transaction, NodeError> {
+    run_taker_avoiding(
+        taker,
+        signer,
+        client,
+        chain,
+        cfg,
+        gather,
+        until,
+        &Avoid::default(),
+    )
+    .await
+    .map(|(tx, _)| tx)
+}
+
+/// [`run_taker`], leaving out the makers in `avoid` before any is chosen; also returns the makers that took
+/// part.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_taker_avoiding<C: Channel>(
+    taker: &mut Taker,
+    signer: &(impl InputSigner + ?Sized),
+    client: &mut C,
+    chain: &impl ChainLookup,
+    cfg: &TakerConfig,
+    gather: Duration,
+    until: Instant,
+    avoid: &Avoid,
+) -> Result<(Transaction, Vec<UsedMaker>), NodeError> {
     let network = channel_network(cfg.network);
     // Only asked once a channel's places for answers run out; the tip is read the first time.
     let mut tip: Option<Option<u32>> = None;
@@ -913,6 +960,15 @@ pub async fn run_taker<C: Channel>(
         None => client.nick().to_string(),
     };
     let bonds = blocking(|| verify_bonds(&proofs, &candidates, me, chain, unix_now(), cfg));
+    let offers: Vec<(String, Offer)> = offers
+        .into_iter()
+        .filter(|(nick, _)| {
+            !avoid.nicks.contains(nick)
+                && bonds
+                    .get(nick)
+                    .is_none_or(|bond| !avoid.bonds.contains(&bond.outpoint))
+        })
+        .collect();
     let chosen = select_makers(&offers, &bonds, cfg);
     let in_round: HashSet<String> = chosen.iter().map(|(nick, _)| nick.clone()).collect();
     // Where a channel can reach a chosen maker more directly, it gets ready before the first line goes.
@@ -962,7 +1018,19 @@ pub async fn run_taker<C: Channel>(
                     // A line that could not go (a full queue, say) does not end the round: the deadline does.
                     let _ = deliver(client, &peers, chain, outgoing).await;
                     if progress == Progress::MakersSigned {
-                        return blocking(|| taker.finish(signer)).map_err(NodeError::Taker);
+                        let tx = blocking(|| taker.finish(signer)).map_err(NodeError::Taker)?;
+                        let used = taker
+                            .maker_nicks()
+                            .into_iter()
+                            .map(|nick| UsedMaker {
+                                bond: bonds
+                                    .get(&nick)
+                                    .filter(|bond| bond.value > 0)
+                                    .map(|bond| bond.outpoint),
+                                nick,
+                            })
+                            .collect();
+                        return Ok((tx, used));
                     }
                 }
             }
