@@ -117,8 +117,10 @@ impl Channel for NickClient {
             now,
             OFFER_TTL,
         )?;
-        self.publish(&event).await?;
+        // Remembered first: a relay may keep it even if its answer is lost, and naming an id a relay never took
+        // in a deletion does no harm.
         self.remember_offer(pit, event.id, now + OFFER_TTL);
+        self.publish(&event).await?;
         Ok(())
     }
 

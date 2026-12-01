@@ -8,6 +8,7 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
+use futures::StreamExt;
 use futures::future::join_all;
 use nostr::prelude::{
     Event, EventBuilder, Filter, FinalizeEvent, Keys, Kind, RelayMessage, SingleLetterTag, Tag,
@@ -17,7 +18,7 @@ use nostr_sdk::prelude::{Client, ClientNotification, RelayStatus};
 use vortex_ng_core::offer::{Offer, Pit};
 
 use crate::client::{relay_client, unix_now};
-use crate::event::{network_hashtag, offer_deletion, offer_event, public_event};
+use crate::event::{MAX_OFFER_TTL, network_hashtag, offer_deletion, offer_event, public_event};
 use crate::keys::NickKeys;
 use crate::private::{MAX_EVENT_CONTENT, MAX_EVENT_MESSAGE, largest_wrap};
 use crate::socks::{NickPath, Outbound};
@@ -130,6 +131,8 @@ const REFUSALS: [&str; 8] = [
 struct Connection {
     client: Client,
     _path: NickPath,
+    /// Whether it answers AUTH.
+    authenticates: bool,
 }
 
 impl Connection {
@@ -156,6 +159,7 @@ impl Connection {
         Ok(Connection {
             client,
             _path: path,
+            authenticates: auth.is_some(),
         })
     }
 
@@ -176,14 +180,53 @@ impl Connection {
         Ok(())
     }
 
-    /// The events matching `filter` that the relay has stored.
+    /// The events matching `filter` that the relay has stored: complete only at its `EOSE`, so an empty answer
+    /// means none. No `EOSE` in time, a `CLOSED` or a dropped connection is an `Err`.
     async fn query(&self, filter: Filter, wait: Duration) -> Result<Vec<Event>, String> {
-        self.client
-            .fetch_events(filter)
-            .timeout(wait)
+        let mut notifications = self.client.notifications();
+        let id = self
+            .client
+            .subscribe(filter)
             .await
-            .map(|events| events.into_iter().collect())
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?
+            .id()
+            .clone();
+        let answer = tokio::time::timeout(wait, async {
+            let mut events = Vec::new();
+            while let Some(notification) = notifications.next().await {
+                let ClientNotification::Message { message, .. } = notification else {
+                    if matches!(notification, ClientNotification::Shutdown) {
+                        break;
+                    }
+                    continue;
+                };
+                match message.as_ref() {
+                    RelayMessage::Event {
+                        subscription_id,
+                        event,
+                    } if subscription_id.as_ref() == &id => events.push(event.as_ref().clone()),
+                    RelayMessage::EndOfStoredEvents(sub) if sub.as_ref() == &id => {
+                        return Ok(events);
+                    }
+                    // A connection that answers AUTH gets the subscription again once it has, so an
+                    // `auth-required` close is waited past there.
+                    RelayMessage::Closed {
+                        subscription_id,
+                        message,
+                    } if subscription_id.as_ref() == &id
+                        && !(self.authenticates && message.starts_with("auth-required:")) =>
+                    {
+                        return Err(format!("closed: {message}"));
+                    }
+                    _ => {}
+                }
+            }
+            Err("the connection ended".to_string())
+        })
+        .await
+        .unwrap_or_else(|_| Err("no EOSE in time".to_string()));
+        let _ = self.client.unsubscribe(&id).await;
+        answer
     }
 
     async fn close(self) {
@@ -206,6 +249,10 @@ pub async fn check_relay(url: &str, outbound: &Outbound, timing: Timing) -> Vec<
         Err(why) => findings.push(fail("NIP-11 document matches the profile", why)),
     }
 
+    if timing.expiry == 0 || timing.expiry > MAX_OFFER_TTL {
+        findings.push(fail("timing", "expiry must be 1 to 3600 seconds"));
+        return findings;
+    }
     let start = unix_now();
     let expires = start + timing.expiry;
     let relays = [url];
@@ -233,8 +280,9 @@ pub async fn check_relay(url: &str, outbound: &Outbound, timing: Timing) -> Vec<
         }
         _ => findings.push(fail("offer accepted", "could not build the offer")),
     }
-    // An offer of another maker, left to expire (step 5).
+    // An offer of another maker, left to expire (step 5), made when it is published.
     let lasting = NickKeys::generate();
+    let lasting_at = unix_now();
     let lasting_offer = offer_event(
         &lasting,
         CHECK_NETWORK,
@@ -242,7 +290,7 @@ pub async fn check_relay(url: &str, outbound: &Outbound, timing: Timing) -> Vec<
         std::slice::from_ref(&offer),
         &[],
         &relays,
-        start,
+        lasting_at,
         timing.expiry,
     );
     // Expiry is judged only for an offer the relay took and served before it expired.
@@ -270,26 +318,27 @@ pub async fn check_relay(url: &str, outbound: &Outbound, timing: Timing) -> Vec<
     // 3. Ephemeral public messages.
     findings.extend(ephemeral(&open, &relays, timing).await);
 
-    // 4. The largest gift wrap.
+    // 4. The largest gift wrap, made when it is published.
     let recipient = NickKeys::generate();
-    let wrap = largest_wrap(&recipient.nostr().public_key(), start, timing.expiry);
+    let wrap_at = unix_now();
+    let wrap = largest_wrap(&recipient.nostr().public_key(), wrap_at, timing.expiry);
     let mut wrap_read_with = None;
     match &wrap {
         Ok(wrap) => {
-            let (found, read_with) = gift_wrap(&open, wrap, &recipient, start, timing).await;
+            let (found, read_with) = gift_wrap(&open, wrap, &recipient, wrap_at, timing).await;
             findings.extend(found);
             wrap_read_with = read_with;
         }
         Err(e) => findings.push(fail("largest gift wrap accepted", e.to_string())),
     }
-    findings.push(required_size(&open, start, timing).await);
+    findings.push(required_size(&open, timing).await);
 
     // 6. Bursts and many connections from one address (before waiting for expiry).
     findings.extend(burst(&open, &relays).await);
     findings.extend(connections(url, outbound, timing).await);
 
-    // 5. Expiry.
-    let after = expires + 2;
+    // 5. Expiry: past the last fixture's.
+    let after = lasting_at.max(wrap_at) + timing.expiry + 2;
     let now = unix_now();
     if after > now {
         tokio::time::sleep(Duration::from_secs(after - now)).await;
@@ -309,12 +358,15 @@ pub async fn check_relay(url: &str, outbound: &Outbound, timing: Timing) -> Vec<
             Err(why) => findings.push(fail(check, why)),
         }
     }
-    if let (Ok(wrap), Some(auth)) = (&wrap, wrap_read_with) {
+    if let (Ok(wrap), Some((auth, filter))) = (&wrap, wrap_read_with) {
         let check = "expired gift wrap not served";
         match open(auth).await {
             Ok(conn) => {
-                match conn.query(Filter::new().id(wrap.id), timing.wait).await {
-                    Ok(found) if found.is_empty() => findings.push(pass(check)),
+                // The read that served it before.
+                match conn.query(filter, timing.wait).await {
+                    Ok(found) if !found.iter().any(|e| e.id == wrap.id) => {
+                        findings.push(pass(check))
+                    }
                     Ok(_) => findings.push(fail(check, "still served after its expiration")),
                     Err(why) => findings.push(fail(check, why)),
                 }
@@ -478,7 +530,6 @@ where
         Ok(conn) => conn,
         Err(why) => return vec![fail(delivered, why)],
     };
-    use futures::StreamExt;
     let mut notifications = subscriber.client.notifications();
     // Live only (`limit` 0): a relay that keeps public messages replays none, so what arrives was delivered live.
     let subscription = match subscriber.client.subscribe(filter.clone().limit(0)).await {
@@ -559,21 +610,24 @@ where
     findings
 }
 
-/// Publish the largest wrap and read it back. Also returns the key, if any, to read it with later: `None` when
-/// it could not be read at all, `Some(None)` when no AUTH is needed.
+/// Publish the largest wrap and read it back. Also returns how to read it later, if it could be read at all: the
+/// key to answer AUTH with (none when no AUTH is needed) and the filter that served it.
 async fn gift_wrap<F, Fut>(
     open: &F,
     wrap: &Event,
     recipient: &NickKeys,
-    start: u64,
+    made_at: u64,
     timing: Timing,
-) -> (Vec<Finding>, Option<Option<nostr::key::Keys>>)
+) -> (Vec<Finding>, Option<(Option<nostr::key::Keys>, Filter)>)
 where
     F: Fn(Option<nostr::key::Keys>) -> Fut,
     Fut: std::future::Future<Output = Result<Connection, String>>,
 {
     let accepted = "largest gift wrap accepted (38,775-byte EVENT)";
     let served = "gift wrap served by #p and since";
+    let auth_needed = "gift wrap reads need AUTH";
+    let kept = "gift wrap kept from other keys";
+    let expires = made_at + timing.expiry;
     let sent = match open(None).await {
         Ok(conn) => {
             let sent = conn.publish(wrap, timing.wait).await;
@@ -589,7 +643,7 @@ where
     let filter = Filter::new()
         .kind(Kind::GiftWrap)
         .pubkey(recipient.nostr().public_key())
-        .since(Timestamp::from_secs(start.saturating_sub(5)));
+        .since(Timestamp::from_secs(made_at.saturating_sub(5)));
     let read = |auth: Option<nostr::key::Keys>| {
         let filter = filter.clone();
         async move {
@@ -599,33 +653,16 @@ where
             found.map(|events| events.iter().any(|e| e.id == wrap.id))
         }
     };
-    let read_with = match read(None).await {
-        Ok(true) => {
-            findings.push(pass(served));
-            findings.push(note(
-                "gift wrap reads need AUTH",
-                "no: anyone can read gift wraps by #p",
-            ));
-            Some(None)
-        }
-        _ => match read(Some(recipient.nostr().clone())).await {
+    let anyone = matches!(read(None).await, Ok(true));
+    let read_with = if anyone {
+        findings.push(pass(served));
+        findings.push(note(auth_needed, "no: anyone can read gift wraps by #p"));
+        Some(None)
+    } else {
+        match read(Some(recipient.nostr().clone())).await {
             Ok(true) => {
                 findings.push(pass(served));
-                findings.push(note(
-                    "gift wrap reads need AUTH",
-                    "yes: served after AUTH by the recipient",
-                ));
-                let other = NickKeys::generate();
-                let kept = "gift wrap kept from other keys";
-                findings.push(match read(Some(other.nostr().clone())).await {
-                    Ok(true) => fail(kept, "served to another key after its AUTH"),
-                    Ok(false) => pass(kept),
-                    // A relay's own refusal of the read is the answer; a read that never happened is not.
-                    Err(why) if why.contains("restricted") || why.contains("auth-required") => {
-                        pass(kept)
-                    }
-                    Err(why) => fail(kept, format!("could not tell: {why}")),
-                });
+                findings.push(note(auth_needed, "yes: served after AUTH by the recipient"));
                 Some(Some(recipient.nostr().clone()))
             }
             Ok(false) => {
@@ -636,9 +673,25 @@ where
                 findings.push(fail(served, why));
                 None
             }
-        },
+        }
     };
-    (findings, read_with)
+    // Another key, after its own AUTH, whatever an anonymous read showed.
+    if read_with.is_some() {
+        let other = NickKeys::generate();
+        findings.push(match read(Some(other.nostr().clone())).await {
+            // The draft says SHOULD NOT: an observation where anyone can read anyway.
+            Ok(true) if anyone => note(kept, "no: served to anyone"),
+            Ok(true) => fail(kept, "served to another key after its AUTH"),
+            Ok(false) if unix_now() >= expires => {
+                fail(kept, "could not tell: the wrap expired during the read")
+            }
+            Ok(false) => pass(kept),
+            // A relay's own refusal of the read is the answer; a read that never happened is not.
+            Err(why) if why.contains("restricted") || why.contains("auth-required") => pass(kept),
+            Err(why) => fail(kept, format!("could not tell: {why}")),
+        });
+    }
+    (findings, read_with.map(|auth| (auth, filter)))
 }
 
 /// The largest event the draft requires a relay to take: an `EVENT` message of exactly [`MAX_EVENT_MESSAGE`]
@@ -677,14 +730,14 @@ fn required_size_event(now: u64, ttl: u64) -> Result<Event, String> {
     Err("could not make the event the required size".into())
 }
 
-/// Publish [`required_size_event`].
-async fn required_size<F, Fut>(open: &F, start: u64, timing: Timing) -> Finding
+/// Publish [`required_size_event`], made when it is published.
+async fn required_size<F, Fut>(open: &F, timing: Timing) -> Finding
 where
     F: Fn(Option<nostr::key::Keys>) -> Fut,
     Fut: std::future::Future<Output = Result<Connection, String>>,
 {
     let check = "required-size event accepted (40,000-byte EVENT, 39,000-char content)";
-    let event = match required_size_event(start, timing.expiry) {
+    let event = match required_size_event(unix_now(), timing.expiry) {
         Ok(event) => event,
         Err(why) => return fail(check, why),
     };
@@ -756,18 +809,21 @@ async fn connections(url: &str, outbound: &Outbound, timing: Timing) -> Vec<Find
     let clients: Vec<Client> = (0..CONNECTIONS)
         .map(|_| relay_client(&path, None))
         .collect();
-    let opened = join_all(clients.iter().map(|client| async move {
-        if client.add_relay(url).await.is_err() {
-            return false;
+    join_all(clients.iter().map(|client| async move {
+        if client.add_relay(url).await.is_ok() {
+            client.connect().and_wait(timing.wait).await;
         }
-        client.connect().and_wait(timing.wait).await;
+    }))
+    .await;
+    // Counted once every handshake is done: all eight open at the same time, none dropped for a newer one.
+    let open_now = join_all(clients.iter().map(|client| async move {
         matches!(client.relay(url).await, Ok(Some(relay)) if relay.status() == RelayStatus::Connected)
     }))
     .await;
     for client in &clients {
         client.shutdown().await;
     }
-    let up = opened.iter().filter(|ok| **ok).count();
+    let up = open_now.iter().filter(|ok| **ok).count();
     vec![if up == CONNECTIONS {
         pass(check)
     } else {
@@ -833,6 +889,7 @@ mod tests {
         }
         for check in [
             "gift wrap reads need AUTH",
+            "gift wrap kept from other keys",
             "public message kept for later queries",
         ] {
             assert!(matches!(outcome(check), Outcome::Note(_)), "{check}");

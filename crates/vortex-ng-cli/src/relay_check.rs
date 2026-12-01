@@ -20,8 +20,9 @@ pub(crate) fn relay_check(rest: &[String]) -> Result<(), Failure> {
     let outbound = Way::of(&args, None)?.outbound()?;
     let timing = Timing::default();
     println!(
-        "Checking {} relay(s) from fresh keys, each step on a connection of its own. Events name the network \
-         `{CHECK_NETWORK}` and expire within {} s; the check waits for that, so it takes a little longer.",
+        "Checking {} relay(s) from fresh keys, each step on a connection of its own. Offers, public messages and \
+         deletions name the network `{CHECK_NETWORK}`; offers and gift wraps expire within {} s, and the check \
+         waits for that, so it takes a little longer.",
         relays.len(),
         timing.expiry
     );
