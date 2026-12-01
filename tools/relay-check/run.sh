@@ -79,8 +79,8 @@ if [ "$WHICH" != public ]; then
   "$work/strfry/strfry" --config="$work/strfry.conf" relay > "$work/strfry.log" 2>&1 &
   pids+=($!)
   wait_port 127.0.0.1 7777 30 || { tail -20 "$work/strfry.log"; exit 1; }
-  # The same strfry keeping ephemeral events one second instead of 300 (its default stores them and serves them
-  # to later queries, which the draft forbids for kind 21402).
+  # The same strfry keeping ephemeral events one second instead of 300 (it serves what it keeps to later
+  # queries; the check notes it).
   mkdir -p "$work/strfry-db-eph"
   sed -e "s|^db = .*|db = \"$work/strfry-db-eph/\"|" \
       -e 's|^\( *\)port = .*|\1port = 7779|' \

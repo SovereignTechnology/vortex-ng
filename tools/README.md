@@ -104,8 +104,8 @@
 
   | relay | result |
   |---|---|
-  | strfry 1.1.3, defaults | every check but one: a public message (kind 21402) is stored and served to later queries |
-  | strfry, `ephemeralEventsLifetimeSeconds = 1` | the same: strfry removes ephemeral events every 9 s, so one stays readable for up to about 10 s |
+  | strfry 1.1.3, defaults | every check; it keeps public messages (kind 21402) for 300 s and serves them to later queries |
+  | strfry, `ephemeralEventsLifetimeSeconds = 1` | the same, kept up to about 10 s: strfry removes ephemeral events every 9 s |
   | nostr-rs-relay 0.10.0, defaults | every check |
   | relay.snort.social | every check; its NIP-11 document does not list NIP-40, though it honours expiry |
   | relay.damus.io | its NIP-11 document only: no connection over Tor |
@@ -113,4 +113,6 @@
   | relay.primal.net | NIP-11 and connections, but it never answered a published event |
 
   An earlier run found that nostr-rs-relay ignores a deletion naming only the offer's `a` coordinate; offer
-  withdrawals now name the offer events by id as well, and both relays apply them.
+  withdrawals now name the offer events by id as well, and both relays apply them. The draft first forbade relays
+  to keep public messages; strfry keeps them at every setting, so the rule was dropped (subscriptions to them use
+  `since`), and the check notes it instead of failing.
