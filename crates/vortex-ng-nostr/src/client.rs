@@ -94,7 +94,7 @@ fn io<E: std::fmt::Display>(e: E) -> ChannelError {
 /// A relay client that connects by `path`. It holds no signer (every event is signed before it is sent),
 /// and it answers a NIP-42 AUTH challenge only when given `auth`, the key to answer with. Without one it
 /// never authenticates, as the connection gift wraps go out on must not: AUTH there would name the sender.
-pub(crate) fn relay_client(path: &NickPath, auth: Option<&nostr::key::Keys>) -> Client {
+pub fn relay_client(path: &NickPath, auth: Option<&nostr::key::Keys>) -> Client {
     let mut builder = Client::builder();
     if let Some(addr) = path.proxy() {
         builder = builder.proxy(Proxy::all(addr));

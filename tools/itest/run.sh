@@ -45,7 +45,7 @@ for _ in $(seq 1 60); do [ -s "$cookie" ] && break; sleep 1; done
 
 cd "$repo"
 # ITEST_ONLY=<test> runs that one test alone (regtest, regtest_joinstr, regtest_pools, regtest_maker,
-# regtest_channels, regtest_close): iterate on it, then run them all once.
+# regtest_channels, regtest_bridge, regtest_close): iterate on it, then run them all once.
 only=${ITEST_ONLY:-}
 ran=0
 itest() {  # crate, test names
@@ -75,6 +75,8 @@ itest vortex-ng-cli regtest_maker
 itest vortex-ng-cli regtest_channels
 # One maker on a Nostr relay, an onion directory and an IRC server at once, with a taker on each.
 itest vortex-ng-node regtest_channels
+# A taker that reaches the onion directory only through a bridge over Nostr (#48).
+itest vortex-ng-node regtest_bridge
 # Channel closes (a mutual close, a force close, the sweep of its delayed output) paying a wallet: `coins`
 # marks each and leaves a plain coinbase alone.
 itest vortex-ng-cli regtest_close

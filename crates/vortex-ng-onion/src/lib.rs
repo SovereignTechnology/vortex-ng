@@ -40,6 +40,11 @@
 //! this nick circuits of its own), does the handshake (and JoinMarket-NG's nick authentication, JMP-0005,
 //! when the directory's identity is known and it offers it), answers pings, forwards what arrives, and
 //! reconnects with back-off when the connection drops. A line delivered by several directories is seen once.
+//!
+//! A nick that cannot reach Tor can reach the directories through a [`Tunnel`] instead (a bridge over Nostr,
+//! `vortex-ng-bridge`, the onion bridge draft): the tunnel carries the same lines, so the handshake, the nick
+//! authentication and every signature are this nick's own. A tunneled nick neither serves nor connects to
+//! peers: its private lines all go through the directories.
 
 pub mod control;
 pub mod wire;
@@ -48,6 +53,8 @@ pub mod wire;
 pub mod testing;
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -177,6 +184,24 @@ pub struct OnionConfig {
     pub peers: PeerPolicy,
     /// Whether to serve, so that takers can connect directly.
     pub serve: Serve,
+    /// Reach the directories through this instead of connections of our own (then `serve` must be
+    /// [`Serve::None`] and `peers` [`PeerPolicy::Relay`]).
+    pub tunnel: Option<Arc<dyn Tunnel>>,
+}
+
+/// What [`Tunnel::open`] returns.
+pub type TunnelFuture<'a> = Pin<Box<dyn Future<Output = Result<BoxedStream, String>> + Send + 'a>>;
+
+/// Another way to a directory than a connection of our own: a stream that carries the onion channel's lines
+/// unchanged, both ways, as a connection would.
+pub trait Tunnel: Send + Sync + std::fmt::Debug + 'static {
+    /// Open a stream to `directory` for `identity`'s nick on `network`.
+    fn open<'a>(
+        &'a self,
+        directory: &'a Directory,
+        identity: &'a NickIdentity,
+        network: &'a str,
+    ) -> TunnelFuture<'a>;
 }
 
 /// Whether, and how, a maker serves.
@@ -486,18 +511,22 @@ async fn authenticate_nick(
     Ok(())
 }
 
-/// Connect to `directory` as `identity` and complete the handshake.
+/// Connect to `directory` as `identity` (through `tunnel` if there is one) and complete the handshake.
 async fn open(
     connector: &NickConnector,
+    tunnel: Option<&dyn Tunnel>,
     directory: &Directory,
     identity: &NickIdentity,
     network: &str,
     location: Option<&str>,
 ) -> Result<(Reader, Writer), String> {
-    let stream = connector
-        .connect(&directory.host, directory.port)
-        .await
-        .map_err(|e| e.to_string())?;
+    let stream = match tunnel {
+        Some(tunnel) => tunnel.open(directory, identity, network).await?,
+        None => connector
+            .connect(&directory.host, directory.port)
+            .await
+            .map_err(|e| e.to_string())?,
+    };
     let (read, mut write) = tokio::io::split(stream);
     let mut reader = BufReader::new(read);
     let mut features = vec!["ping"];
@@ -531,6 +560,7 @@ async fn session(
         shared.config.timeout,
         open(
             &shared.connector,
+            shared.config.tunnel.as_deref(),
             directory,
             &shared.identity,
             &shared.config.network,
@@ -623,6 +653,13 @@ impl OnionChannel {
         let count = config.directories.len();
         if count == 0 {
             return Err(ChannelError::Invalid("at least one directory"));
+        }
+        if config.tunnel.is_some()
+            && (config.serve != Serve::None || config.peers != PeerPolicy::Relay)
+        {
+            return Err(ChannelError::Invalid(
+                "a nick reaching the directories through a tunnel neither serves nor connects to peers",
+            ));
         }
         let (inbox_tx, inbox_rx) = mpsc::channel(INBOX);
         let timeout = config.timeout;
@@ -984,6 +1021,9 @@ impl Channel for OnionChannel {
         let connector = Arc::new(self.outbound.connector());
         let public = public_line(throwaway.nick(), line);
         let directories = self.shared.config.directories.clone();
+        // Through a tunnel, a session of its own (a new tunnel key and path); the bridge sees both sessions,
+        // as a directory sees both connections.
+        let tunnel = self.shared.config.tunnel.clone();
         let (network, timeout) = (
             self.shared.config.network.clone(),
             self.shared.config.timeout,
@@ -991,16 +1031,24 @@ impl Channel for OnionChannel {
         self.unlinked.spawn(async move {
             let mut tasks = Vec::new();
             for directory in directories {
-                let (connector, throwaway, public, network) = (
+                let (connector, tunnel, throwaway, public, network) = (
                     Arc::clone(&connector),
+                    tunnel.clone(),
                     throwaway.clone(),
                     public.clone(),
                     network.clone(),
                 );
                 tasks.push(tokio::spawn(async move {
                     let sent = async {
-                        let (_reader, mut writer) =
-                            open(&connector, &directory, &throwaway, &network, None).await?;
+                        let (_reader, mut writer) = open(
+                            &connector,
+                            tunnel.as_deref(),
+                            &directory,
+                            &throwaway,
+                            &network,
+                            None,
+                        )
+                        .await?;
                         write_line(&mut writer, PUBMSG, &public).await?;
                         let _ = writer.shutdown().await;
                         Ok::<(), String>(())

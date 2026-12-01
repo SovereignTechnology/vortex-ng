@@ -1,0 +1,603 @@
+//! The tunnel and the bridge against a relay and a directory node in memory.
+
+// Tests: a failed step should panic with its error.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::collections::{HashSet, VecDeque};
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures::StreamExt;
+use nostr::prelude::{EventId, Filter, Keys, Kind};
+use nostr_sdk::prelude::{Client, ClientNotification, MockRelay};
+use vortex_ng_channel::socks::Outbound;
+use vortex_ng_channel::{Channel, Incoming, Next};
+use vortex_ng_core::command::Command;
+use vortex_ng_core::nick::NickIdentity;
+use vortex_ng_nostr::client::unix_now;
+use vortex_ng_onion::testing::TestDirectory;
+use vortex_ng_onion::wire::{self, HANDSHAKE, PRIVMSG};
+use vortex_ng_onion::{OnionChannel, OnionConfig, PeerPolicy, Serve};
+
+use crate::Limits;
+use crate::admit::{check_proof, mine, prove, work};
+use crate::announce::{AnnouncedDirectory, announcement_event, read_announcement};
+use crate::frame::{Admission, Body, Close, Frame, MAX_PIECE_COST, pieces};
+use crate::link::{Joiner, Reorder, frame_rumor, open_frame, random_hex, wrap_frame};
+use crate::service::{Bridge, BridgeConfig, Timeouts};
+use crate::tunnel::BridgeTunnel;
+
+const WAIT: Duration = Duration::from_secs(10);
+const NETWORK: &str = "regtest";
+
+fn location(directory: &TestDirectory) -> String {
+    let d = directory.directory();
+    format!("{}:{}", d.host, d.port)
+}
+
+async fn bridge(
+    relay: &str,
+    directory: &TestDirectory,
+    admission: Admission,
+    timeouts: Timeouts,
+) -> Bridge {
+    Bridge::start(BridgeConfig {
+        keys: Keys::generate(),
+        network: NETWORK.into(),
+        relays: vec![relay.to_string()],
+        directories: vec![AnnouncedDirectory {
+            location: location(directory),
+            id: directory.directory().id,
+        }],
+        admission,
+        limits: Limits::default(),
+        relay_outbound: Outbound::Direct,
+        directory_outbound: Outbound::Direct,
+        timeouts,
+    })
+    .await
+    .unwrap()
+}
+
+fn onion_config(directory: &TestDirectory, tunnel: Option<BridgeTunnel>) -> OnionConfig {
+    OnionConfig {
+        directories: vec![directory.directory()],
+        network: NETWORK.into(),
+        timeout: Duration::from_secs(30),
+        peers: PeerPolicy::Relay,
+        serve: Serve::None,
+        tunnel: tunnel.map(|t| Arc::new(t) as Arc<dyn vortex_ng_onion::Tunnel>),
+    }
+}
+
+/// Wait until `check` holds.
+async fn until(what: &str, check: impl Fn() -> bool) {
+    for _ in 0..200 {
+        if check() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("{what}");
+}
+
+#[test]
+fn every_frame_reads_back_as_written() {
+    let session = random_hex(16);
+    let bodies = [
+        Body::Hello {
+            relays: vec!["wss://relay.example".into()],
+            directory: "abc.onion:5222".into(),
+            network: "signet".into(),
+        },
+        Body::Challenge {
+            nonce: random_hex(32),
+            admission: Admission::Pow(24),
+        },
+        Body::Open {
+            nick: "J5abcdefghijklmn".into(),
+            pubkey: "02".repeat(33),
+            proof: "c2lnbmF0dXJl".into(),
+            admission: "pow".into(),
+        },
+        Body::Opened,
+        Body::Wire {
+            kind: PRIVMSG,
+            line: "a \"quoted\" line\n".into(),
+            more: true,
+        },
+        Body::Keepalive,
+        Body::Close(Close::Directory),
+    ];
+    for (n, body) in bodies.into_iter().enumerate() {
+        let frame = Frame::new(&session, n as u64, body);
+        assert_eq!(Frame::decode(&frame.encode()), Ok(frame));
+    }
+}
+
+#[test]
+fn malformed_frames_are_invalid() {
+    let s = random_hex(16);
+    for raw in [
+        "not json".to_string(),
+        format!(r#"{{"frame":"opened","s":"{s}"}}"#),
+        format!(r#"{{"frame":"opened","s":"{}","n":0}}"#, &s[..30]),
+        format!(r#"{{"frame":"teleport","s":"{s}","n":0}}"#),
+        format!(r#"{{"frame":"close","s":"{s}","n":0,"code":"bored"}}"#),
+        format!(r#"{{"frame":"wire","s":"{s}","n":0,"type":"685","line":"x"}}"#),
+        format!(r#"{{"frame":"wire","s":"{s}","n":0,"type":685,"line":"x","more":1}}"#),
+        format!(
+            r#"{{"frame":"challenge","s":"{s}","n":0,"nonce":"{}","admission":["pow","08"]}}"#,
+            "a".repeat(64)
+        ),
+        format!(
+            r#"{{"frame":"hello","s":"{s}","n":0,"relays":["wss://a","wss://b","wss://c","wss://d","wss://e","wss://f"],"directory":"x:1","network":"regtest"}}"#
+        ),
+        format!(
+            r#"{{"frame":"hello","s":"{s}","n":0,"relays":["https://a"],"directory":"x:1","network":"regtest"}}"#
+        ),
+    ] {
+        assert_eq!(Frame::decode(&raw), Err(Close::Invalid), "{raw}");
+    }
+    // Unknown fields are ignored.
+    let raw = format!(r#"{{"frame":"opened","s":"{s}","n":3,"color":"blue"}}"#);
+    assert_eq!(Frame::decode(&raw).unwrap().body, Body::Opened);
+}
+
+#[test]
+fn a_long_line_is_split_into_frames_relays_take_and_joined_again() {
+    // The worst case: every character escaped twice on its way into a rumor.
+    let line = "\"".repeat(wire::MAX_SEND_LINE);
+    let bodies = pieces(PRIVMSG, &line);
+    assert!(bodies.len() > 1);
+    let (from, to) = (Keys::generate(), Keys::generate());
+    let mut joiner = Joiner::default();
+    let mut joined = None;
+    for (n, body) in bodies.into_iter().enumerate() {
+        let Body::Wire { kind, line, more } = body.clone() else {
+            panic!("a wire frame")
+        };
+        assert!(line.chars().map(|_| 4).sum::<usize>() <= MAX_PIECE_COST);
+        let frame = Frame::new(&random_hex(16), n as u64, body);
+        let rumor = frame_rumor(&from, &to.public_key(), &frame, unix_now());
+        // Each wrap fits the relays' floor (wrap_frame refuses one that does not).
+        let wrap = wrap_frame(&from, &to.public_key(), &rumor, unix_now()).unwrap();
+        let received = open_frame(&to, &wrap).unwrap();
+        assert_eq!(
+            (received.sender, received.frame),
+            (from.public_key(), frame)
+        );
+        if let Some(whole) = joiner.push(kind, &line, more).unwrap() {
+            joined = Some(whole);
+        }
+    }
+    assert_eq!(joined, Some((PRIVMSG, line)));
+    // A piece of another type than the line it continues ends the session.
+    let mut joiner = Joiner::default();
+    assert_eq!(joiner.push(PRIVMSG, "a", true), Ok(None));
+    assert_eq!(joiner.push(HANDSHAKE, "b", false), Err(Close::Invalid));
+}
+
+#[test]
+fn frames_come_out_in_order_once_and_a_lasting_gap_shows() {
+    let s = random_hex(16);
+    let frame = |n| Frame::new(&s, n, Body::Keepalive);
+    let mut reorder = Reorder::new(2);
+    assert!(reorder.push(frame(3)).unwrap().is_empty());
+    assert!(reorder.push(frame(3)).unwrap().is_empty());
+    let ready: Vec<u64> = reorder
+        .push(frame(2))
+        .unwrap()
+        .iter()
+        .map(|f| f.n)
+        .collect();
+    assert_eq!(ready, [2, 3]);
+    assert!(reorder.push(frame(1)).unwrap().is_empty());
+    assert!(!reorder.stalled(Duration::ZERO));
+    assert!(reorder.push(frame(5)).unwrap().is_empty());
+    std::thread::sleep(Duration::from_millis(5));
+    assert!(reorder.stalled(Duration::from_millis(1)));
+    assert_eq!(reorder.push(frame(1_000_000)), Err(Close::Gap));
+}
+
+#[test]
+fn the_nick_proof_binds_the_nonce_the_bridge_and_the_directory() {
+    let identity = NickIdentity::generate();
+    let bridge = Keys::generate().public_key();
+    let nonce = random_hex(32);
+    let (pubkey, proof) = prove(&identity, &nonce, &bridge, "dir:5222", NETWORK);
+    let check = |nonce: &str, bridge: &nostr::key::PublicKey, directory: &str, nick: &str| {
+        check_proof(nonce, bridge, directory, NETWORK, nick, &pubkey, &proof)
+    };
+    assert!(check(&nonce, &bridge, "dir:5222", identity.nick()));
+    assert!(!check(
+        &random_hex(32),
+        &bridge,
+        "dir:5222",
+        identity.nick()
+    ));
+    assert!(!check(
+        &nonce,
+        &Keys::generate().public_key(),
+        "dir:5222",
+        identity.nick()
+    ));
+    assert!(!check(&nonce, &bridge, "other:5222", identity.nick()));
+    assert!(!check(
+        &nonce,
+        &bridge,
+        "dir:5222",
+        NickIdentity::generate().nick()
+    ));
+}
+
+#[test]
+fn mined_rumors_carry_the_work_and_announcements_read_back() {
+    let keys = Keys::generate();
+    let frame = Frame::new(&random_hex(16), 1, Body::Keepalive);
+    let rumor = mine(
+        frame_rumor(&keys, &keys.public_key(), &frame, unix_now()),
+        10,
+    );
+    assert!(work(&rumor) >= 10);
+
+    let now = unix_now();
+    let announcement = crate::announce::Announcement {
+        bridge: keys.public_key(),
+        network: "signet".into(),
+        directories: vec![AnnouncedDirectory {
+            location: "abc.onion:5222".into(),
+            id: Some("abc.onion:5222".into()),
+        }],
+        relays: vec!["wss://relay.example".into()],
+        admission: Admission::Pow(20),
+        limits: Limits::default(),
+        expires: now + 3_600,
+    };
+    let event = announcement_event(&keys, &announcement, now).unwrap();
+    let mut read = read_announcement(&event, "signet", now).unwrap();
+    read.limits.pending = announcement.limits.pending;
+    assert_eq!(read, announcement);
+    assert!(read_announcement(&event, "mainnet", now).is_err());
+    assert!(read_announcement(&event, "signet", now + 3_600).is_err());
+}
+
+#[tokio::test]
+async fn a_bridged_nick_and_a_direct_one_talk_through_the_directory() {
+    let relay = MockRelay::run().await.unwrap();
+    let url = relay.url().await.to_string();
+    let directory = TestDirectory::start(NETWORK, Some("test-directory:5222")).await;
+    let bridge = bridge(&url, &directory, Admission::Pow(8), Timeouts::default()).await;
+    let tunnel = BridgeTunnel::new(bridge.announcement(), Outbound::Direct, 8, WAIT);
+    let mut bridged = OnionChannel::connect(
+        NickIdentity::generate(),
+        onion_config(&directory, Some(tunnel)),
+        &Outbound::Direct,
+    )
+    .await
+    .unwrap();
+    let mut direct = OnionChannel::connect(
+        NickIdentity::generate(),
+        onion_config(&directory, None),
+        &Outbound::Direct,
+    )
+    .await
+    .unwrap();
+    until("both nicks on the directory", || {
+        directory.nicks().len() == 2
+    })
+    .await;
+    // The bridged nick answered the directory's nick authentication itself, through the tunnel.
+    assert!(directory.verified().contains(&bridged.nick().to_string()));
+    assert_eq!(bridge.sessions(), 1);
+    bridged.listen(false, false).await.unwrap();
+    direct.listen(false, true).await.unwrap();
+
+    // A public request from the bridged nick reaches the direct one.
+    bridged.ask_orderbook().await.unwrap();
+    let Next::Message(Incoming::Public {
+        nick,
+        commands,
+        route,
+    }) = direct.receive(WAIT).await
+    else {
+        panic!("the request")
+    };
+    assert_eq!(
+        (nick.as_str(), commands),
+        (bridged.nick(), vec![Command::Orderbook])
+    );
+    // Private lines both ways, one long enough to cross in pieces.
+    let long = "A".repeat(30_000);
+    direct
+        .send_private(
+            &route,
+            bridged.nick(),
+            "sw0absoffer",
+            "0 10000 100000 0 500",
+        )
+        .await
+        .unwrap();
+    direct
+        .send_private(&route, bridged.nick(), "tx", &long)
+        .await
+        .unwrap();
+    let mut got = Vec::new();
+    while got.len() < 2 {
+        let Next::Message(Incoming::Private { msg, route }) = bridged.receive(WAIT).await else {
+            panic!("the answers")
+        };
+        assert_eq!(msg.from, direct.nick());
+        got.push((msg.command.clone(), msg.body.len(), route));
+    }
+    assert_eq!(
+        got.iter()
+            .map(|(c, l, _)| (c.as_str(), *l))
+            .collect::<Vec<_>>(),
+        [("sw0absoffer", 20), ("tx", 30_000)]
+    );
+    bridged
+        .send_private(&got[0].2, direct.nick(), "tx", &long)
+        .await
+        .unwrap();
+    let Next::Message(Incoming::Private { msg, .. }) = direct.receive(WAIT).await else {
+        panic!("the long line from the bridged nick")
+    };
+    assert_eq!(
+        (msg.from.as_str(), msg.body.len()),
+        (bridged.nick(), 30_000)
+    );
+
+    // The bridge answers the directory's pings itself.
+    let pongs = directory.pongs();
+    directory.ping_all();
+    until("both pongs", || directory.pongs() >= pongs + 2).await;
+    drop(bridged);
+    until("the session closed", || bridge.sessions() == 0).await;
+}
+
+/// A client written by hand, to send what the tunnel never would.
+struct Raw {
+    client: Client,
+    keys: Keys,
+    bridge: nostr::key::PublicKey,
+    relay: String,
+    session: String,
+    n: u64,
+    notifications: std::pin::Pin<Box<dyn futures::Stream<Item = ClientNotification> + Send>>,
+    seen: HashSet<EventId>,
+    ready: VecDeque<Frame>,
+    reorder: Reorder,
+}
+
+impl Raw {
+    async fn connect(relay: &str, bridge: nostr::key::PublicKey) -> Raw {
+        let keys = Keys::generate();
+        let client = Client::default();
+        let notifications = client.notifications();
+        client.add_relay(relay).await.unwrap();
+        client.connect().and_wait(WAIT).await;
+        client
+            .subscribe(vec![
+                Filter::new().kind(Kind::GiftWrap).pubkey(keys.public_key()),
+            ])
+            .await
+            .unwrap();
+        Raw {
+            client,
+            keys,
+            bridge,
+            relay: relay.to_string(),
+            session: random_hex(16),
+            n: 0,
+            notifications,
+            seen: HashSet::new(),
+            ready: VecDeque::new(),
+            reorder: Reorder::new(0),
+        }
+    }
+
+    /// Send `body` as the next frame, with exactly `bits` of work or, with `below`, less than that.
+    async fn send(&mut self, body: Body, bits: u8, below: bool) {
+        let frame = Frame::new(&self.session, self.n, body);
+        self.n += 1;
+        let rumor = loop {
+            let rumor = frame_rumor(&self.keys, &self.bridge, &frame, unix_now());
+            let rumor = if below { rumor } else { mine(rumor, bits) };
+            if !below || work(&rumor) < bits {
+                break rumor;
+            }
+            tokio::time::sleep(Duration::from_millis(1_100)).await;
+        };
+        let wrap = wrap_frame(&self.keys, &self.bridge, &rumor, unix_now()).unwrap();
+        self.client.send_event(&wrap).await.unwrap();
+    }
+
+    async fn hello(&mut self, directory: &str) {
+        let relays = vec![self.relay.clone()];
+        self.send(
+            Body::Hello {
+                relays,
+                directory: directory.into(),
+                network: NETWORK.into(),
+            },
+            0,
+            false,
+        )
+        .await;
+    }
+
+    async fn next(&mut self) -> Body {
+        tokio::time::timeout(WAIT, async {
+            loop {
+                if let Some(frame) = self.ready.pop_front() {
+                    return frame.body;
+                }
+                let Some(ClientNotification::Event { event, .. }) = self.notifications.next().await
+                else {
+                    continue;
+                };
+                if !self.seen.insert(event.id) {
+                    continue;
+                }
+                if let Ok(received) = open_frame(&self.keys, &event)
+                    && received.sender == self.bridge
+                    && received.frame.session == self.session
+                {
+                    self.ready
+                        .extend(self.reorder.push(received.frame).unwrap());
+                }
+            }
+        })
+        .await
+        .expect("a frame from the bridge")
+    }
+
+    /// `hello`, then `open` for `identity` with `bits` of work: what the bridge answered to `open`.
+    async fn open(
+        &mut self,
+        directory: &str,
+        identity: &NickIdentity,
+        bits: u8,
+        below: bool,
+    ) -> Body {
+        self.hello(directory).await;
+        let Body::Challenge { nonce, .. } = self.next().await else {
+            panic!("a challenge")
+        };
+        let (pubkey, proof) = prove(identity, &nonce, &self.bridge, directory, NETWORK);
+        self.send(
+            Body::Open {
+                nick: identity.nick().into(),
+                pubkey,
+                proof,
+                admission: "pow".into(),
+            },
+            bits,
+            below,
+        )
+        .await;
+        self.next().await
+    }
+
+    async fn wire(&mut self, kind: u64, line: &str) {
+        self.send(
+            Body::Wire {
+                kind,
+                line: line.into(),
+                more: false,
+            },
+            0,
+            false,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn the_bridge_refuses_what_the_draft_forbids() {
+    let relay = MockRelay::run().await.unwrap();
+    let url = relay.url().await.to_string();
+    let directory = TestDirectory::start(NETWORK, None).await;
+    let bridge = bridge(&url, &directory, Admission::Pow(12), Timeouts::default()).await;
+    let key = bridge.announcement().bridge;
+    let here = location(&directory);
+
+    // A directory it did not announce.
+    let mut raw = Raw::connect(&url, key).await;
+    raw.hello("elsewhere.onion:5222").await;
+    assert_eq!(raw.next().await, Body::Close(Close::Refused));
+
+    // Too little work.
+    let identity = NickIdentity::generate();
+    let mut raw = Raw::connect(&url, key).await;
+    assert_eq!(
+        raw.open(&here, &identity, 12, true).await,
+        Body::Close(Close::Admission)
+    );
+
+    // A proof for another nick than the one named.
+    let mut raw = Raw::connect(&url, key).await;
+    raw.hello(&here).await;
+    let Body::Challenge { nonce, .. } = raw.next().await else {
+        panic!("a challenge")
+    };
+    let (pubkey, proof) = prove(&identity, &nonce, &key, &here, NETWORK);
+    raw.send(
+        Body::Open {
+            nick: NickIdentity::generate().nick().into(),
+            pubkey,
+            proof,
+            admission: "pow".into(),
+        },
+        12,
+        false,
+    )
+    .await;
+    assert_eq!(raw.next().await, Body::Close(Close::Invalid));
+
+    // A session opens; a second one for the same nick does not.
+    let mut first = Raw::connect(&url, key).await;
+    assert_eq!(first.open(&here, &identity, 12, false).await, Body::Opened);
+    let mut second = Raw::connect(&url, key).await;
+    assert_eq!(
+        second.open(&here, &identity, 12, false).await,
+        Body::Close(Close::Refused)
+    );
+
+    // The handshake must be the client's, for its nick, serving no onion.
+    let serving =
+        wire::client_handshake(identity.nick(), NETWORK, &["ping"], Some("abc.onion:5222"));
+    first.wire(HANDSHAKE, &serving).await;
+    assert_eq!(first.next().await, Body::Close(Close::Invalid));
+    until("the refused session closed", || bridge.sessions() == 0).await;
+
+    // A line in another nick's name never reaches the directory; one in the session's own does.
+    let mut raw = Raw::connect(&url, key).await;
+    assert_eq!(raw.open(&here, &identity, 12, false).await, Body::Opened);
+    raw.wire(
+        HANDSHAKE,
+        &wire::client_handshake(identity.nick(), NETWORK, &["ping"], None),
+    )
+    .await;
+    let Body::Wire { kind, .. } = raw.next().await else {
+        panic!("the directory's handshake")
+    };
+    assert_eq!(kind, wire::DN_HANDSHAKE);
+    let other = NickIdentity::generate();
+    let forged = format!("{}!{}!orderbook", other.nick(), identity.nick());
+    let own = format!("{}!{}!orderbook", identity.nick(), other.nick());
+    raw.wire(PRIVMSG, &forged).await;
+    raw.wire(PRIVMSG, &own).await;
+    until("the session's own line", || {
+        directory.received().iter().any(|(_, _, line)| *line == own)
+    })
+    .await;
+    assert!(
+        !directory
+            .received()
+            .iter()
+            .any(|(_, _, line)| *line == forged)
+    );
+}
+
+#[tokio::test]
+async fn a_silent_client_is_closed() {
+    let relay = MockRelay::run().await.unwrap();
+    let url = relay.url().await.to_string();
+    let directory = TestDirectory::start(NETWORK, None).await;
+    let timeouts = Timeouts {
+        idle: Duration::from_secs(2),
+        ..Timeouts::default()
+    };
+    let bridge = bridge(&url, &directory, Admission::None, timeouts).await;
+    let mut raw = Raw::connect(&url, bridge.announcement().bridge).await;
+    assert_eq!(
+        raw.open(&location(&directory), &NickIdentity::generate(), 0, false)
+            .await,
+        Body::Opened
+    );
+    assert_eq!(bridge.sessions(), 1);
+    assert_eq!(raw.next().await, Body::Close(Close::Idle));
+    until("the idle session closed", || bridge.sessions() == 0).await;
+}

@@ -376,6 +376,7 @@ async fn channels(
             // for joinmarket-clientserver's regtest testing mode: JoinMarket-NG's directories refuse a
             // location that is not a v3 onion.
             serve,
+            tunnel: None,
         };
         let onion = OnionChannel::connect(identity(), config, outbound)
             .await
