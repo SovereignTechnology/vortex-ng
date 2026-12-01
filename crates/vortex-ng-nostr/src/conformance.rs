@@ -653,7 +653,8 @@ where
             found.map(|events| events.iter().any(|e| e.id == wrap.id))
         }
     };
-    let anyone = matches!(read(None).await, Ok(true));
+    let anonymous = read(None).await;
+    let anyone = matches!(anonymous, Ok(true));
     let read_with = if anyone {
         findings.push(pass(served));
         findings.push(note(auth_needed, "no: anyone can read gift wraps by #p"));
@@ -662,7 +663,17 @@ where
         match read(Some(recipient.nostr().clone())).await {
             Ok(true) => {
                 findings.push(pass(served));
-                findings.push(note(auth_needed, "yes: served after AUTH by the recipient"));
+                // Only a read that happened, or the relay's own refusal of it, says AUTH was needed.
+                findings.push(note(
+                    auth_needed,
+                    match &anonymous {
+                        Err(why) if why.contains("restricted") || why.contains("auth-required") => {
+                            "yes: served after AUTH by the recipient".to_string()
+                        }
+                        Err(why) => format!("could not tell: the anonymous read failed ({why})"),
+                        Ok(_) => "yes: served after AUTH by the recipient".to_string(),
+                    },
+                ));
                 Some(Some(recipient.nostr().clone()))
             }
             Ok(false) => {
