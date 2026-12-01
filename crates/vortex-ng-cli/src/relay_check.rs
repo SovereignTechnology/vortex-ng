@@ -38,6 +38,11 @@ pub(crate) fn relay_check(rest: &[String]) -> Result<(), Failure> {
                 }
                 Outcome::Note(what) => ("NOTE", format!(": {what}")),
             };
+            // A reason can carry a relay's own words: no control character reaches the terminal.
+            let detail: String = detail
+                .chars()
+                .map(|c| if c.is_control() { '?' } else { c })
+                .collect();
             println!("  {mark}  {}{detail}", finding.check);
         }
     }

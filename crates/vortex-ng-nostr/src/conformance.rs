@@ -413,7 +413,7 @@ where
     Fut: std::future::Future<Output = Result<Connection, String>>,
 {
     let delivered = "public message reaches a live subscriber";
-    let stored = "public message is not stored";
+    let stored = "public message kept for later queries";
     let author = NickKeys::generate();
     let filter = Filter::new()
         .kind(Kind::Custom(KIND_PUBLIC))
@@ -465,8 +465,8 @@ where
     match open(None).await {
         Ok(conn) => {
             match conn.query(filter, timing.wait).await {
-                Ok(found) if found.is_empty() => findings.push(pass(stored)),
-                Ok(_) => findings.push(fail(stored, "a later query returned it")),
+                Ok(found) if found.is_empty() => findings.push(note(stored, "no")),
+                Ok(_) => findings.push(note(stored, "yes: a later query returned it")),
                 Err(why) => findings.push(fail(stored, why)),
             }
             conn.close().await;
@@ -662,7 +662,6 @@ mod tests {
             "another key's deletion is not applied",
             "author's deletion removes the offer",
             "public message reaches a live subscriber",
-            "public message is not stored",
             "largest gift wrap accepted (38,775-byte EVENT)",
             "gift wrap served by #p and since",
             "60 events in 10 s on one connection",
@@ -670,10 +669,12 @@ mod tests {
         ] {
             assert_eq!(outcome(check), Outcome::Pass, "{check}: {findings:#?}");
         }
-        assert!(matches!(
-            outcome("gift wrap reads need AUTH"),
-            Outcome::Note(_)
-        ));
+        for check in [
+            "gift wrap reads need AUTH",
+            "public message kept for later queries",
+        ] {
+            assert!(matches!(outcome(check), Outcome::Note(_)), "{check}");
+        }
         // The mock relay is built on rust-nostr, whose coordinate parser (0.45) misreads the offer's `a` (its `d`
         // holds a `:`): the deletion goes through on the `e` tags that name the offer events.
         // Expiry is reported either way; whether this relay honours it is what the check is for.
