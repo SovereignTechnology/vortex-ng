@@ -325,6 +325,22 @@ pub fn estimated_cost(cfg: &TakerConfig, taker_inputs: usize, maker_inputs: usiz
 /// what nodes relay by default).
 pub const MIN_RELAY_SAT_PER_KWU: u64 = 250;
 
+/// The mining fee a sweep over `taker_inputs` coins with `makers` makers prices: [`ASSUMED_MAKER_INPUTS`] per
+/// maker, a coinjoin output and a change output per maker and our coinjoin output alone, at the target rate.
+fn sweep_mining_estimate(cfg: &TakerConfig, taker_inputs: usize, makers: usize) -> u64 {
+    let makers = makers as u64;
+    let inputs = makers
+        .saturating_mul(ASSUMED_MAKER_INPUTS as u64)
+        .saturating_add(taker_inputs as u64);
+    let outputs = makers.saturating_mul(2).saturating_add(1);
+    let weight = OVERHEAD_WU
+        .saturating_add(inputs.saturating_mul(input_weight(cfg.pit)))
+        .saturating_add(outputs.saturating_mul(output_weight(cfg.pit)));
+    weight
+        .saturating_mul(cfg.fee_rate_sat_per_kwu)
+        .div_ceil(1000)
+}
+
 /// The amount a sweep of `our_total` (over `taker_inputs` coins) pays to each party with the makers in `chosen`,
 /// as joinmarket's sweep works it out: whatever is left once each maker's fee at that amount and the mining fee
 /// are paid, with no change of ours. The mining fee is estimated for [`ASSUMED_MAKER_INPUTS`] per maker, a
@@ -337,17 +353,7 @@ pub fn sweep_amount(
     our_total: u64,
     chosen: &[(String, Offer)],
 ) -> Result<u64, TakerError> {
-    let makers = chosen.len() as u64;
-    let inputs = makers
-        .saturating_mul(ASSUMED_MAKER_INPUTS as u64)
-        .saturating_add(taker_inputs as u64);
-    let outputs = makers.saturating_mul(2).saturating_add(1);
-    let weight = OVERHEAD_WU
-        .saturating_add(inputs.saturating_mul(input_weight(cfg.pit)))
-        .saturating_add(outputs.saturating_mul(output_weight(cfg.pit)));
-    let mining = weight
-        .saturating_mul(cfg.fee_rate_sat_per_kwu)
-        .div_ceil(1000);
+    let mining = sweep_mining_estimate(cfg, taker_inputs, chosen.len());
     let txfees = chosen
         .iter()
         .fold(0u64, |sum, (_, offer)| sum.saturating_add(offer.txfee));
@@ -616,6 +622,9 @@ pub struct Taker {
     /// The coinjoin fees of the makers [`Taker::start`] filled: a sweep's mining fee grows by the fees of
     /// makers left out after that, and by nothing else.
     filled_cjfees: u64,
+    /// The mining fee a sweep priced in [`Taker::start`] (what it leaves for the miners when every maker
+    /// filled stays and brings at most [`ASSUMED_MAKER_INPUTS`]).
+    sweep_mining: u64,
     tx: Option<Transaction>,
     prevouts: Vec<TxOut>,
     witnesses: BTreeMap<usize, Witness>,
@@ -661,6 +670,7 @@ impl Taker {
             only_first_hand: false,
             sweep: false,
             filled_cjfees: 0,
+            sweep_mining: 0,
             cfg,
             nacl: NaclKeypair::generate(),
             podle,
@@ -701,9 +711,10 @@ impl Taker {
     /// worked out in [`Taker::start`] from the chosen makers' fees ([`sweep_amount`]), and `cfg.amount` is
     /// only the most it may be: give the inputs' total, or the amount is held down and the rest goes to the
     /// miners (refused, below). What is left over after the amount and the maker fees is the mining fee; a
-    /// transaction whose makers brought more inputs than the estimate allowed for is refused below half the
-    /// target rate (or 1 sat/vB), and one paying more than twice the target, plus the fees of makers left out
-    /// after they were filled, is refused as a bug. Makers see an ordinary round.
+    /// maker bringing more than [`ASSUMED_MAKER_INPUTS`] inputs, which the estimate allowed for, is left out like
+    /// any whose `!ioauth` does not hold up; a fee left below half the target rate (or 1 sat/vB) is refused, and so
+    /// is one above what was priced at the fill (or twice the target), plus the fees of makers left out after
+    /// they were filled, as a bug. Makers see an ordinary round.
     pub fn sweep(mut self) -> Taker {
         self.sweep = true;
         self
@@ -729,11 +740,17 @@ impl Taker {
         if chosen.len() < self.cfg.makers {
             return Err(TakerError::Funds("not enough suitable offers".into()));
         }
+        // A sweep's bound (`cfg.amount`), and the mining fee it priced for these makers.
+        let mut sweep_bound = (0, 0);
         if self.sweep {
             let total = self
                 .inputs
                 .iter()
                 .fold(0u64, |sum, (_, out)| sum.saturating_add(out.value.to_sat()));
+            sweep_bound = (
+                self.cfg.amount,
+                sweep_mining_estimate(&self.cfg, self.inputs.len(), chosen.len()),
+            );
             self.cfg.amount = sweep_amount(&self.cfg, self.inputs.len(), total, &chosen)?;
         }
         let commitment = self.podle.commitment_string();
@@ -768,6 +785,29 @@ impl Taker {
             .makers
             .values()
             .fold(0u64, |sum, slot| sum.saturating_add(slot.cjfee));
+        if self.sweep {
+            let ours = self
+                .inputs
+                .iter()
+                .fold(0u64, |sum, (_, out)| sum.saturating_add(out.value.to_sat()));
+            let txfees = self
+                .makers
+                .values()
+                .fold(0u64, |sum, slot| sum.saturating_add(slot.offer.txfee));
+            // What the miners get once the amount and the fees are paid: the estimate plus the whole satoshis
+            // the fees left over. When the bound held the amount down, the rest would go to the miners too;
+            // that was never priced, so only the estimate counts and the build refuses the excess.
+            let left = ours
+                .saturating_sub(self.cfg.amount)
+                .saturating_sub(self.filled_cjfees)
+                .saturating_add(txfees);
+            let (bound, estimate) = sweep_bound;
+            self.sweep_mining = if self.cfg.amount < bound {
+                left
+            } else {
+                left.min(estimate)
+            };
+        }
         Ok(out)
     }
 
@@ -969,6 +1009,11 @@ impl Taker {
         if io.utxos.len() > self.cfg.max_maker_utxos {
             return Err(err(from, "too many inputs"));
         }
+        // A sweep priced its mining fee for this many inputs per maker: more would leave it short, and the
+        // maker is left out like any whose !ioauth does not hold up.
+        if self.sweep && io.utxos.len() > ASSUMED_MAKER_INPUTS {
+            return Err(err(from, "more inputs than a sweep allows for"));
+        }
         // The maker's auth key must have signed the maker's own NaCl key, as hex (reference JoinMarket
         // `auth_counterparty`): the key we encrypt to belongs to whoever controls the declared UTXO.
         if !sigmsg::verify(
@@ -1152,10 +1197,15 @@ impl Taker {
                      left, at least {floor} needed"
                 )));
             }
-            // Over the estimate only by the fees of makers left out since the fill: anything more is a bug, and
+            // Never more than the fee the sweep priced at the fill (or twice the target, when the makers brought
+            // fewer inputs than allowed for), plus the fees of makers left out since: anything more is a bug, and
             // would go to the miners.
             let left_out = self.filled_cjfees.saturating_sub(fees_to_makers);
-            if paid > target.saturating_mul(2).saturating_add(left_out) {
+            let ceiling = target
+                .saturating_mul(2)
+                .max(self.sweep_mining)
+                .saturating_add(left_out);
+            if paid > ceiling {
                 return Err(TakerError::Internal(format!(
                     "the sweep would pay {paid} sat of mining fee where {target} is the target"
                 )));

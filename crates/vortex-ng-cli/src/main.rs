@@ -13,6 +13,7 @@
 mod args;
 mod avoid;
 mod claims;
+mod files;
 mod lightning;
 mod market;
 mod podle_log;

@@ -12,7 +12,7 @@
 //! used commitments see the coins again.
 
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
@@ -81,7 +81,7 @@ fn replace(fresh: &Path, path: &Path, text: &str) -> std::io::Result<File> {
     file.sync_all()?;
     std::fs::rename(fresh, path)?;
     sync_dir(path)?;
-    OpenOptions::new().append(true).open(path)
+    crate::files::open_plain(path, OpenOptions::new().append(true))
 }
 
 /// Make a new or renamed file's directory entry durable.
@@ -110,16 +110,18 @@ impl SeenLog {
             Ok(_) => true,
         };
         let text = if existed {
-            std::fs::read_to_string(&path).map_err(|e| shown(&e))?
+            let mut text = String::new();
+            crate::files::open_plain(&path, OpenOptions::new().read(true))
+                .and_then(|mut file| file.read_to_string(&mut text))
+                .map_err(|e| shown(&e))?;
+            text
         } else {
             String::new()
         };
         // A last line without its newline was cut short: drop it, on disk too, so the next line starts clean.
         let whole = text.rfind('\n').map_or(0, |at| at + 1);
         if whole < text.len() {
-            OpenOptions::new()
-                .write(true)
-                .open(&path)
+            crate::files::open_plain(&path, OpenOptions::new().write(true))
                 .and_then(|file| {
                     file.set_len(whole as u64)?;
                     file.sync_all()
@@ -132,11 +134,7 @@ impl SeenLog {
                 .ok_or_else(|| shown(&format!("line {} is not a commitment", number + 1)))?;
             remembered.push(entry);
         }
-        let file = OpenOptions::new()
-            .append(true)
-            .create(true)
-            .mode(0o600)
-            .open(&path)
+        let file = crate::files::open_plain(&path, OpenOptions::new().append(true).create(true))
             .map_err(|e| shown(&e))?;
         if !existed {
             sync_dir(&path).map_err(|e| shown(&e))?;

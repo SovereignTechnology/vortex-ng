@@ -15,7 +15,6 @@
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -41,8 +40,9 @@ struct State {
     bonds: Vec<(OutPoint, u64)>,
 }
 
+/// A nick this file can keep: printable ASCII with no space (IRC nicks may hold `_`, `-` and the like).
 fn nick_ok(nick: &str) -> bool {
-    !nick.is_empty() && nick.len() <= MAX_NICK && nick.bytes().all(|b| b.is_ascii_alphanumeric())
+    !nick.is_empty() && nick.len() <= MAX_NICK && nick.bytes().all(|b| b.is_ascii_graphic())
 }
 
 impl State {
@@ -137,14 +137,15 @@ impl AvoidLog {
             Ok(meta) if !meta.is_file() => return Err(shown(&"not a file")),
             Ok(_) => {}
         }
-        let mut file: File = OpenOptions::new()
-            .read(true)
-            .write(create)
-            .create(create)
-            .truncate(false)
-            .mode(0o600)
-            .open(&self.path)
-            .map_err(|e| shown(&e))?;
+        let mut file: File = crate::files::open_plain(
+            &self.path,
+            OpenOptions::new()
+                .read(true)
+                .write(create)
+                .create(create)
+                .truncate(false),
+        )
+        .map_err(|e| shown(&e))?;
         file.lock().map_err(|e| shown(&e))?;
         if file.metadata().map_err(|e| shown(&e))?.len() > MAX_BYTES {
             return Err(shown(&"too large to be an avoid file"));
@@ -172,22 +173,31 @@ impl AvoidLog {
         self.with_lock(false, |state, now| (state.current(now), false))
     }
 
-    /// Leave out the makers of a round, and the bonds they showed, until `until`.
+    /// Leave out the makers of a round, and the bonds they showed, until `until`. A nick this file cannot keep
+    /// does not keep the others, or any bond, out of it: they are written, then that nick is the error.
     pub(crate) fn record(&self, used: &[UsedMaker], until: u64) -> Result<(), String> {
-        if used.iter().any(|maker| !nick_ok(&maker.nick)) {
-            return Err("a maker's nick is not one this file can keep".into());
-        }
-        self.with_lock(true, |state, _| {
+        let refused = self.with_lock(true, |state, _| {
+            let mut refused = 0;
             for maker in used {
-                state.makers.retain(|(nick, _)| nick != &maker.nick);
-                state.makers.push((maker.nick.clone(), until));
+                if nick_ok(&maker.nick) {
+                    state.makers.retain(|(nick, _)| nick != &maker.nick);
+                    state.makers.push((maker.nick.clone(), until));
+                } else {
+                    refused += 1;
+                }
                 if let Some(bond) = maker.bond {
                     state.bonds.retain(|(known, _)| *known != bond);
                     state.bonds.push((bond, until));
                 }
             }
-            ((), true)
-        })
+            (refused, true)
+        })?;
+        if refused > 0 {
+            return Err(format!(
+                "{refused} maker nick(s) are not ones this file can keep; the rest are kept"
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -248,6 +258,42 @@ mod tests {
     }
 
     #[test]
+    fn an_irc_nick_is_kept_and_a_nick_the_file_cannot_hold_keeps_out_nothing_else() {
+        let (dir, wallet) = wallet_in_new_dir("nicks");
+        let log = AvoidLog::open(&wallet).unwrap();
+        let until = unix_now() + 60;
+        log.record(
+            &[UsedMaker {
+                nick: "J5maker_a-1".into(),
+                bond: None,
+            }],
+            until,
+        )
+        .unwrap();
+        let refused = log.record(
+            &[
+                UsedMaker {
+                    nick: "two words".into(),
+                    bond: Some(bond(9)),
+                },
+                UsedMaker {
+                    nick: "J5makerC".into(),
+                    bond: None,
+                },
+            ],
+            until,
+        );
+        assert!(refused.is_err());
+        let now = log.current().unwrap();
+        assert_eq!(
+            now.nicks,
+            HashSet::from(["J5maker_a-1".to_string(), "J5makerC".to_string()])
+        );
+        assert_eq!(now.bonds, HashSet::from([bond(9)]));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn an_expired_maker_is_used_again_and_dropped_from_the_file() {
         let (dir, wallet) = wallet_in_new_dir("expired");
         let log = AvoidLog::open(&wallet).unwrap();
@@ -284,7 +330,7 @@ mod tests {
         let file = dir.join("w.wallet.avoid");
         for damaged in [
             "maker J5a\n",
-            "maker J5-a 1\n",
+            "maker J5\u{7}a 1\n",
             "bond nothing 5\n",
             "makers J5a 1\n",
         ] {
