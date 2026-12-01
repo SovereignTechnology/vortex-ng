@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # A CoinJoin spending what real channel closes left in a real LND node's wallet, on regtest
-# (crates/vortex-ng-cli/tests/regtest_lnd.rs, set up by drive.py).
+# (crates/vortex-ng-cli/tests/regtest_lnd.rs, set up by drive.py), and channels opened inside CoinJoin rounds
+# (crates/vortex-ng-cli/tests/regtest_open.rs, set up by open.py).
 #
 #   kata-run --net --cwd ~/Projects/vortex-ng -- bash tools/lnd-itest/run.sh
 #
@@ -44,5 +45,13 @@ done
 
 cd "$repo"
 status=0
-PATH="$work/bin:$PATH" python3 -I tools/lnd-itest/drive.py "$work/run" || status=$?
+# LND_ITEST_ONLY=lnd|open runs one of the two: coins from LND's wallet (drive.py), or channels opened inside
+# rounds (open.py, issue #65).
+only=${LND_ITEST_ONLY:-}
+if [ -z "$only" ] || [ "$only" = lnd ]; then
+  PATH="$work/bin:$PATH" python3 -I tools/lnd-itest/drive.py "$work/run" || status=$?
+fi
+if [ -z "$only" ] || [ "$only" = open ]; then
+  PATH="$work/bin:$PATH" python3 -I tools/lnd-itest/open.py "$work/open" || status=$?
+fi
 exit "$status"

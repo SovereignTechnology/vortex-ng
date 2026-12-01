@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 use vortex_ng_chain::{Auth, CoreRpc};
 use vortex_ng_channel::Channel;
 use vortex_ng_channel::set::{ChannelSet, DynChannel};
-use vortex_ng_core::bitcoin::{Address, Network, OutPoint, TxOut};
+use vortex_ng_core::bitcoin::secp256k1::PublicKey;
+use vortex_ng_core::bitcoin::{Address, Network, OutPoint, ScriptBuf, Transaction, TxOut};
 use vortex_ng_core::bond::BondValueParams;
 use vortex_ng_core::lnclose::CloseEvidence;
 use vortex_ng_core::nick::NickIdentity;
@@ -18,10 +19,11 @@ use vortex_ng_core::protocol::{NOSTR_HOSTID, ONION_HOSTID};
 use vortex_ng_core::sig::InputSigner;
 use vortex_ng_irc::codec::Hostid;
 use vortex_ng_irc::{IrcChannel, IrcConfig, IrcServer};
+use vortex_ng_ln::funding::{ChannelFunder, ChannelKind, OpenRequest, PendingChannel};
 use vortex_ng_maker::{Maker, MakerConfig};
 use vortex_ng_node::{
-    Avoid, CONNECT_TIMEOUT, MAX_BOND_LOOKUPS, MakerReport, MakerService, NodeError, OfferFee,
-    OfferPolicy, channel_network, fetch_orderbook_for, run_taker_avoiding, serve_maker,
+    Avoid, BeforeSigning, CONNECT_TIMEOUT, MAX_BOND_LOOKUPS, MakerReport, MakerService, NodeError,
+    OfferFee, OfferPolicy, channel_network, fetch_orderbook_for, run_taker_with, serve_maker,
 };
 use vortex_ng_nostr::client::{NickClient, unix_now};
 use vortex_ng_nostr::keys::NickKeys;
@@ -902,6 +904,141 @@ fn wallet_coins(
     Ok((inputs, podle))
 }
 
+/// The channel `--open-channel <node key>[@host:port]` asks for, with `--channel-type` and `--public`, checked
+/// against the round's pit: a taproot channel is funded in `tr0`, an anchors channel in `wsh0`. The capacity is
+/// set from `--amount` later.
+fn channel_to_open(args: &Args, spec: &str, pit: Pit) -> Result<OpenRequest, Failure> {
+    let (key, address) = match spec.split_once('@') {
+        Some((key, address)) => (key, Some(address)),
+        None => (spec, None),
+    };
+    let peer = PublicKey::from_str(key)
+        .map_err(|_| usage("`--open-channel` is <node key>[@host:port]"))?;
+    if let Some(address) = address
+        && (address.is_empty()
+            || address.len() > 255
+            || !address.contains(':')
+            || address.contains(|c: char| c.is_whitespace() || c.is_control()))
+    {
+        return Err(usage("`--open-channel` is <node key>[@host:port]"));
+    }
+    let announce = args.flag("public");
+    let kind = match args.get("channel-type") {
+        None if announce => ChannelKind::Anchors,
+        None | Some("taproot") => ChannelKind::Taproot,
+        Some("anchors") => ChannelKind::Anchors,
+        Some(_) => return Err(usage("`--channel-type` is taproot or anchors")),
+    };
+    if announce && kind == ChannelKind::Taproot {
+        return Err(usage(
+            "a taproot channel cannot be announced (LND refuses): `--public` needs `--channel-type anchors`",
+        ));
+    }
+    let wanted = match kind {
+        ChannelKind::Taproot => Pit::Tr0,
+        ChannelKind::Anchors => Pit::Wsh0,
+    };
+    if pit != wanted {
+        return Err(usage(&format!(
+            "a {} channel's funding output belongs in a `{}` round: add `--pit {}`",
+            channel_kind_name(kind),
+            wanted.prefix(),
+            wanted.prefix()
+        )));
+    }
+    Ok(OpenRequest {
+        peer,
+        peer_address: address.map(str::to_string),
+        capacity_sat: 0,
+        announce,
+        kind,
+    })
+}
+
+fn channel_kind_name(kind: ChannelKind) -> &'static str {
+    match kind {
+        ChannelKind::Taproot => "taproot",
+        ChannelKind::Anchors => "anchors",
+    }
+}
+
+/// Where a round that opens a channel pays, in words.
+fn channel_words(request: Option<&OpenRequest>) -> String {
+    match request {
+        Some(request) => format!(
+            "a{} {} channel to {}",
+            if request.announce {
+                "n announced"
+            } else {
+                " private"
+            },
+            channel_kind_name(request.kind),
+            &request.peer.to_string()[..16]
+        ),
+        None => String::new(),
+    }
+}
+
+/// The open of a channel a round funds. Dropped before the peer has signed, the open is cancelled; after, the
+/// pending channel stays unless [`Opening::abandon`] is called, since the transaction may have gone out.
+struct Opening(Option<Box<dyn PendingChannel>>);
+
+/// Let an open go whose verify did not succeed (so the taker never signed), saying what became of it.
+fn let_go(open: Box<dyn PendingChannel>) {
+    match open.cancel() {
+        Ok(None) => {}
+        Ok(Some(funding)) => println!(
+            "The node went on with the open although its verify failed; the pending channel {funding} was \
+             abandoned: its transaction was never signed."
+        ),
+        Err(e) => eprintln!("vortex-ng: the channel's open could not be cancelled: {e}"),
+    }
+}
+
+impl Opening {
+    /// The transaction `tx` never went out: let the channel go, cancelled before the peer signed, abandoned
+    /// after.
+    fn abandon(&mut self, tx: &Transaction) {
+        let Some(open) = self.0.take() else {
+            return;
+        };
+        if !open.verified() {
+            let_go(open);
+            return;
+        }
+        let vout = tx
+            .output
+            .iter()
+            .position(|out| out.script_pubkey.as_script() == open.funding_script());
+        let Some(vout) = vout else {
+            eprintln!("vortex-ng: the transaction does not pay the channel: nothing to abandon");
+            return;
+        };
+        let funding = OutPoint {
+            txid: tx.compute_txid(),
+            vout: vout as u32,
+        };
+        match open.abandon(funding) {
+            Ok(()) => println!(
+                "The channel's pending open was abandoned: its transaction never went out."
+            ),
+            Err(e) => {
+                eprintln!("vortex-ng: the pending channel {funding} could not be abandoned: {e}")
+            }
+        }
+    }
+}
+
+impl Drop for Opening {
+    fn drop(&mut self) {
+        if let Some(open) = self.0.take()
+            && !open.verified()
+        {
+            let_go(open);
+        }
+    }
+}
+
 /// `vortex-ng coinjoin`: one CoinJoin as the taker.
 pub(crate) fn coinjoin(rest: &[String]) -> Result<(), Failure> {
     coinjoin_round(rest).map(|_| ())
@@ -925,6 +1062,8 @@ fn coinjoin_round(rest: &[String]) -> Result<Option<OutPoint>, Failure> {
         "max-maker-fee",
         "wait",
         "proxy",
+        "open-channel",
+        "channel-type",
     ];
     valued.extend(RPC_OPTIONS);
     valued.extend(lightning::OPTIONS);
@@ -941,9 +1080,31 @@ fn coinjoin_round(rest: &[String]) -> Result<Option<OutPoint>, Failure> {
             "direct",
             "sweep",
             "avoid-used",
+            "public",
         ],
     )?;
     let sweep = args.flag("sweep");
+    let opens_channel = args.get("open-channel").is_some();
+    if opens_channel {
+        let why = if sweep {
+            Some(
+                "`--open-channel` needs `--amount <capacity>`: a sweep's amount is not known in time",
+            )
+        } else if args.get("destination").is_some() {
+            Some("`--open-channel` pays the channel's funding output: no `--destination`")
+        } else if args.flag("from-lnd") {
+            Some("`--open-channel` funds the channel from this wallet's coins: no `--from-lnd`")
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            return Err(usage(why));
+        }
+    } else if args.get("channel-type").is_some() || args.flag("public") {
+        return Err(usage(
+            "`--channel-type` and `--public` only go with `--open-channel`",
+        ));
+    }
     if sweep && args.flag("from-lnd") {
         return Err(usage(
             "`--sweep` spends a mixdepth of this wallet, `--from-lnd` the node's coins: one or the other",
@@ -962,17 +1123,22 @@ fn coinjoin_round(rest: &[String]) -> Result<Option<OutPoint>, Failure> {
             ));
         }
     } else if args.flag("merge-closes")
-        || lightning::OPTIONS
-            .iter()
-            .any(|name| args.get(name).is_some())
+        || (!opens_channel
+            && lightning::OPTIONS
+                .iter()
+                .any(|name| args.get(name).is_some()))
     {
         // Without this, a forgotten flag would spend this wallet's coins instead of the node's.
         return Err(usage(
-            "`--lnd-*` and `--merge-closes` only go with `--from-lnd`",
+            "`--lnd-*` only go with `--from-lnd` or `--open-channel`, `--merge-closes` with `--from-lnd`",
         ));
     }
     let meeting = meeting(&args)?;
     let (pit, pit_name) = wallet::pit(&args)?;
+    let mut opening = match args.get("open-channel") {
+        Some(spec) => Some(channel_to_open(&args, spec, pit)?),
+        None => None,
+    };
     let given_amount = match (args.sats("amount").map_err(Failure::Usage)?, sweep) {
         (Some(amount), false) if amount > 0 => Some(amount),
         // Worked out from the mixdepth's coins once they are known, and again once the makers are.
@@ -1102,7 +1268,14 @@ fn coinjoin_round(rest: &[String]) -> Result<Option<OutPoint>, Failure> {
         }
     };
 
-    let (cj_script, to) = match args.get("destination") {
+    // The channel's node, asked now so that a wrong option stops the command before anything is held.
+    let channel_node = match &opening {
+        Some(_) => Some(lightning::connect(&args, network)?),
+        None => None,
+    };
+    let (mut cj_script, to) = match args.get("destination") {
+        // The funding output is known once the node has opened the channel, after the confirmation.
+        _ if opening.is_some() => (ScriptBuf::new(), channel_words(opening.as_ref())),
         Some(text) => {
             let address = Address::from_str(text)
                 .map_err(|_| usage("`--destination` is not an address"))?
@@ -1123,7 +1296,6 @@ fn coinjoin_round(rest: &[String]) -> Result<Option<OutPoint>, Failure> {
             )
         }
     };
-    let cj_kept = cj_script.clone();
     let change = match &lnd {
         Some(lnd) => lnd
             .next_change_script(network, pit == Pit::Tr0)
@@ -1175,9 +1347,30 @@ fn coinjoin_round(rest: &[String]) -> Result<Option<OutPoint>, Failure> {
             "If makers fail, the round goes on with as few as {min_makers}: a smaller anonymity set."
         );
     }
+    if let Some(request) = &opening
+        && request.announce
+    {
+        println!(
+            "The channel is announced: its funding output will be published as a channel with both nodes' \
+             keys. The round's other outputs stay hidden; this one does not."
+        );
+    }
     if !args.flag("yes") && !secret::confirm("Proceed?").map_err(failed)? {
         return Err(failed("not confirmed: nothing was sent"));
     }
+    // The channel's open: the node negotiates with its peer and names the output to pay. From here the peer
+    // waits at most FUNDING_WINDOW for its funding transaction; if the round does not get that far, the open
+    // is cancelled (`Opening`'s drop).
+    let mut pending = Opening(None);
+    if let (Some(request), Some(node)) = (opening.as_mut(), &channel_node) {
+        request.capacity_sat = amount;
+        let open = node
+            .open_pending(request, network)
+            .map_err(|e| failed(format!("the channel could not be opened: {e}")))?;
+        cj_script = open.funding_script().to_owned();
+        pending.0 = Some(open);
+    }
+    let cj_kept = cj_script.clone();
 
     // The node keeps these coins for the round; if the round fails, dropping the lease gives them back.
     let outpoints: Vec<OutPoint> = inputs.iter().map(|(outpoint, _)| *outpoint).collect();
@@ -1235,11 +1428,18 @@ fn coinjoin_round(rest: &[String]) -> Result<Option<OutPoint>, Failure> {
         );
     }
     let channel = channel_network(network);
+    // With a channel, the peer's funding_signed comes between the makers' signatures and ours.
+    let mut funding_signed = |tx: &Transaction, prevouts: &[TxOut]| -> Result<(), String> {
+        match pending.0.as_deref_mut() {
+            Some(open) => open.verify(tx, prevouts).map_err(|e| e.to_string()),
+            None => Ok(()),
+        }
+    };
     let round = runtime()?.block_on(async {
         let (mut client, _) =
             channels(channel, &meeting, &outbound, Role::Taker, Serve::None).await?;
         let gather = Duration::from_secs(wait.into());
-        let round = run_taker_avoiding(
+        let round = run_taker_with(
             &mut taker,
             signer,
             &mut client,
@@ -1248,6 +1448,7 @@ fn coinjoin_round(rest: &[String]) -> Result<Option<OutPoint>, Failure> {
             gather,
             round_deadline,
             &avoid,
+            opens_channel.then_some(&mut funding_signed as &mut BeforeSigning<'_>),
         )
         .await;
         client.shutdown().await;
@@ -1257,16 +1458,20 @@ fn coinjoin_round(rest: &[String]) -> Result<Option<OutPoint>, Failure> {
             other => failed(other),
         })
     });
-    // A round that did not finish lets its coins go at once.
+    // A round that did not finish lets its coins go at once, and its channel: nothing was broadcast.
     let (tx, used) = match round {
         Ok(round) => round,
         Err(e) => {
             let _ = claims.release(&outpoints);
+            if let Some(unsigned) = taker.unsigned_tx() {
+                pending.abandon(unsigned);
+            }
             return Err(e);
         }
     };
     if let Err(why) = chain.test_accept(&tx).map_err(failed)? {
         let _ = claims.release(&outpoints);
+        pending.abandon(&tx);
         return Err(failed(format!(
             "the node refuses the transaction ({why}): nothing was broadcast"
         )));
@@ -1300,6 +1505,19 @@ fn coinjoin_round(rest: &[String]) -> Result<Option<OutPoint>, Failure> {
         .map(|out| out.value.to_sat())
         .sum();
     println!("Broadcast {txid}");
+    if let Some(open) = pending.0.take() {
+        // Funded: the channel's node waits for the confirmations; nothing is to be cancelled any more.
+        if let Some(vout) = tx
+            .output
+            .iter()
+            .position(|out| out.script_pubkey.as_script() == open.funding_script())
+        {
+            println!(
+                "Channel funded: {txid}:{vout}, {} sat. The node opens it once the transaction confirms.",
+                open.capacity_sat()
+            );
+        }
+    }
     if taker.makers_in_round() < makers {
         println!(
             "{} of the {makers} makers asked for took part.",

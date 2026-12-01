@@ -2229,3 +2229,132 @@ async fn a_round_leaves_out_the_makers_it_is_told_to_avoid() {
         handle.abort();
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_taker_signs_only_after_the_step_before_signing_has_passed() {
+    // The step a channel's funding_signed waits in. First it fails: the round ends with nothing of the
+    // taker's signed. Then, with a fresh commitment, it passes: it saw the whole unsigned transaction paying
+    // the taker's output, before any signature of the taker's.
+    let relay = MockRelay::run().await.unwrap();
+    let url = relay.url().await.to_string();
+    let pit = Pit::Tr0;
+    let mut utxos = HashMap::new();
+    let maker_wallets: Vec<PitWallet> = (0..2)
+        .map(|i| {
+            let bond = Some(1_000_000 + u64::from(i));
+            funded(pit, &format!("maker{i}"), 500_000, bond, 10 + i, &mut utxos)
+        })
+        .collect();
+    let mut taker_wallet = funded(pit, "taker", 600_000, None, 20, &mut utxos);
+    let chain = SharedChain(Arc::new(utxos));
+    let until = Instant::now() + Duration::from_secs(120);
+    let mut handles = Vec::new();
+    for (i, wallet) in maker_wallets.into_iter().enumerate() {
+        let (chain, url) = (chain.clone(), url.clone());
+        let keys = NickKeys::generate();
+        handles.push(tokio::spawn(async move {
+            let offer =
+                Offer::parse("tr0absoffer", &format!("{i} 10000 10000000 100 500")).unwrap();
+            let mut maker = Maker::new(MakerConfig::new(vec![offer]), wallet).unwrap();
+            let mut client = NickClient::connect(keys, "regtest", &[url], None, CONNECT_TIMEOUT)
+                .await
+                .unwrap();
+            run_maker(&mut maker, &mut client, &chain, "regtest", until).await
+        }));
+    }
+    let cfg = TakerConfig {
+        pit,
+        network: Network::Regtest,
+        amount: AMOUNT,
+        makers: 2,
+        max_cjfee: 1_000,
+        fee_rate_sat_per_kwu: 2_500,
+        max_maker_utxos: 20,
+        bondless_makers_allowance: vortex_ng_taker::DEFAULT_BONDLESS_ALLOWANCE,
+        bondless_require_zero_fee: true,
+        bond_params: Default::default(),
+    };
+    let utxo = taker_wallet.utxos(0).unwrap().remove(0);
+    let cj = taker_wallet
+        .next_receive_address(1)
+        .unwrap()
+        .script_pubkey();
+    let change = taker_wallet.next_change_address(0).unwrap().script_pubkey();
+    for (round, podle_index) in [("failing", 0u8), ("passing", 1)] {
+        let podle = podle_for(&taker_wallet, 0, &utxo, podle_index).unwrap();
+        let mut taker = Taker::new(
+            cfg.clone(),
+            0,
+            vec![(utxo.outpoint, utxo.txout.clone())],
+            podle,
+            cj.clone(),
+            change.clone(),
+        )
+        .unwrap();
+        let mut client = NickClient::connect(
+            NickKeys::generate(),
+            "regtest",
+            std::slice::from_ref(&url),
+            None,
+            CONNECT_TIMEOUT,
+        )
+        .await
+        .unwrap();
+        let mut seen: Vec<Transaction> = Vec::new();
+        let mut step = |tx: &Transaction, prevouts: &[TxOut]| {
+            assert_eq!(prevouts.len(), tx.input.len());
+            assert!(
+                tx.input.iter().all(|i| i.witness.is_empty()),
+                "nothing signed yet"
+            );
+            seen.push(tx.clone());
+            if round == "failing" {
+                Err("the peer never signed".to_string())
+            } else {
+                Ok(())
+            }
+        };
+        let result = run_taker_with(
+            &mut taker,
+            &taker_wallet,
+            &mut client,
+            &chain,
+            &cfg,
+            Duration::from_secs(3),
+            until,
+            &Avoid::default(),
+            Some(&mut step),
+        )
+        .await;
+        client.shutdown().await;
+        assert_eq!(seen.len(), 1, "{round}: the step ran once");
+        assert!(
+            seen[0]
+                .output
+                .iter()
+                .any(|o| o.script_pubkey == cj && o.value.to_sat() == AMOUNT),
+            "{round}: the step saw the taker's output"
+        );
+        match round {
+            "failing" => assert!(
+                matches!(result, Err(NodeError::BeforeSigning(ref why)) if why == "the peer never signed"),
+                "{result:?}"
+            ),
+            _ => {
+                let (tx, _) = result.unwrap();
+                assert_eq!(
+                    tx.compute_txid(),
+                    seen[0].compute_txid(),
+                    "the txid the step saw"
+                );
+                assert!(
+                    tx.input.iter().all(|i| !i.witness.is_empty()),
+                    "every input signed"
+                );
+            }
+        }
+    }
+    for handle in handles {
+        handle.abort();
+    }
+}

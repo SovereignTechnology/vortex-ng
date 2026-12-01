@@ -95,7 +95,7 @@ class Core:
 
 
 class Lnd:
-    def __init__(self, root, name, core, offset):
+    def __init__(self, root, name, core, offset, extra=()):
         self.name = name
         self.dir = f"{root}/lnd-{name}"
         self.p2p = 19735 + offset
@@ -110,7 +110,8 @@ class Lnd:
              "--bitcoind.rpcpolling", "--bitcoind.blockpollinginterval=1s", "--bitcoind.txpollinginterval=1s",
              "--noseedbackup", "--nobootstrap", f"--listen=127.0.0.1:{self.p2p}",
              f"--rpclisten=127.0.0.1:{self.rpc}", f"--restlisten=127.0.0.1:{self.rest}", "--tlsdisableautofill",
-             f"--fee.url=http://127.0.0.1:{FEE_PORT}/fee.json", "--debuglevel=info", "--maxpendingchannels=5"],
+             f"--fee.url=http://127.0.0.1:{FEE_PORT}/fee.json", "--debuglevel=info", "--maxpendingchannels=5",
+             *extra],
             stdin=subprocess.DEVNULL, stdout=self.log, stderr=self.log)
         wait_for(f"{name} active", lambda: self.cli("state").get("state") == "SERVER_ACTIVE", 180, 1)
         self.pub = wait_for(f"{name} info", lambda: self.cli("getinfo").get("identity_pubkey"))
