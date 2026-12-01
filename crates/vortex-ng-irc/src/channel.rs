@@ -225,7 +225,7 @@ async fn register(shared: &Shared) -> Result<(Reader, Writer), String> {
         .map_err(|e| e.to_string())?;
     // Nothing is said to the server before its certificate has checked out.
     let stream = match &shared.tls {
-        Some(tls) => crate::tls::secure(stream, &server.host, tls).await?,
+        Some(tls) => vortex_ng_channel::tls::secure(stream, &server.host, tls).await?,
         None => stream,
     };
     let (read, mut write) = tokio::io::split(stream);
@@ -426,7 +426,13 @@ impl IrcChannel {
         config: IrcConfig,
         outbound: &Outbound,
     ) -> Result<IrcChannel, ChannelError> {
-        Self::connect_trusting(identity, config, outbound, crate::tls::web_roots()).await
+        Self::connect_trusting(
+            identity,
+            config,
+            outbound,
+            vortex_ng_channel::tls::web_roots(),
+        )
+        .await
     }
 
     /// [`IrcChannel::connect`], trusting only the certificate authorities in `roots`.
@@ -452,7 +458,7 @@ impl IrcChannel {
             ));
         }
         let tls = match config.server.tls {
-            true => Some(crate::tls::client_config(roots.clone()).map_err(transport)?),
+            true => Some(vortex_ng_channel::tls::client_config(roots.clone()).map_err(transport)?),
             false => None,
         };
         let (inbox_tx, inbox_rx) = mpsc::channel(INBOX);

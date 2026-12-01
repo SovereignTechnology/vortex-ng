@@ -5744,8 +5744,10 @@ version = "0.0.1"
 dependencies = [
  "arti-client",
  "tokio",
+ "tokio-rustls",
  "tor-rtcompat",
  "vortex-ng-core",
+ "webpki-roots 1.0.11",
 ]
 
 [[package]]
@@ -5786,7 +5788,6 @@ dependencies = [
  "tokio-rustls",
  "vortex-ng-channel",
  "vortex-ng-core",
- "webpki-roots 1.0.11",
 ]
 
 [[package]]
@@ -5856,6 +5857,7 @@ dependencies = [
  "futures",
  "nostr",
  "nostr-sdk",
+ "serde_json",
  "tokio",
  "vortex-ng-channel",
  "vortex-ng-core",

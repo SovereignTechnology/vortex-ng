@@ -16,7 +16,6 @@ vortex-ng-core = { workspace = true }
 vortex-ng-channel = { workspace = true }
 tokio = { workspace = true }
 tokio-rustls = { workspace = true }
-webpki-roots = { workspace = true }
 
 [features]
 # Test helpers for other crates' tests (`vortex_ng_irc::testing`): an IRC server in memory.

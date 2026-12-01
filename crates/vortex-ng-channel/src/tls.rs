@@ -1,22 +1,24 @@
-//! TLS to an IRC server: the certificate is checked against the server's host name, with no way to turn that
-//! off, and no fallback to plain text when it fails.
+//! TLS over a stream from a [`crate::socks::NickConnector`] (an IRC server, a relay's NIP-11 document): the
+//! certificate is checked against the host name, with no way to turn that off, and no fallback to plain text
+//! when it fails.
 
 use std::sync::Arc;
 
+use crate::socks::BoxedStream;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::crypto::ring;
 use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
-use vortex_ng_channel::socks::BoxedStream;
 
 /// The Mozilla root store.
-pub(crate) fn web_roots() -> RootCertStore {
+#[must_use]
+pub fn web_roots() -> RootCertStore {
     RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned())
 }
 
 /// Client settings trusting `roots`. The provider is named here, so nothing depends on which crypto provider
 /// another crate in the process installed.
-pub(crate) fn client_config(roots: RootCertStore) -> Result<Arc<ClientConfig>, String> {
+pub fn client_config(roots: RootCertStore) -> Result<Arc<ClientConfig>, String> {
     let config = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
         .with_safe_default_protocol_versions()
         .map_err(|e| e.to_string())?
@@ -26,7 +28,7 @@ pub(crate) fn client_config(roots: RootCertStore) -> Result<Arc<ClientConfig>, S
 }
 
 /// Run the TLS handshake over `stream`, which fails unless the server proves it is `host`.
-pub(crate) async fn secure(
+pub async fn secure(
     stream: BoxedStream,
     host: &str,
     config: &Arc<ClientConfig>,
