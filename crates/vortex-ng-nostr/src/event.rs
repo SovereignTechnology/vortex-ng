@@ -82,17 +82,25 @@ pub fn offer_event(
     }
     tags.extend(common_tags(keys, network, relays)?);
     tags.push(tag(&["F", &features.join("+")])?);
-    tags.push(Tag::expiration(Timestamp::from_secs(now + ttl)));
+    let expires = now
+        .checked_add(ttl)
+        .ok_or(ChannelError::Invalid("expiration out of range"))?;
+    tags.push(Tag::expiration(Timestamp::from_secs(expires)));
     Ok(EventBuilder::new(Kind::Custom(KIND_OFFER), content)
         .tags(tags)
         .custom_created_at(Timestamp::from_secs(now))
         .finalize(keys.nostr())?)
 }
 
+/// Most offer events one deletion names: with its `a` and `k` tags it then stays within the 32 tags the draft
+/// requires relays to allow.
+pub const MAX_DELETION_IDS: usize = 30;
+
 /// Withdraw a maker's offer event for one pit: a NIP-09 deletion naming the event's `a` coordinate
-/// (`31402:<author>:<network>:<pit>`), as the draft requires when the offers are cancelled, and the `ids` of the
-/// offer events it published that may still be live. Some relays act only on `e` (nostr-rs-relay 0.10), and
-/// rust-nostr's parser (0.45) misreads a coordinate whose `d` holds a `:`, as `<network>:<pit>` does.
+/// (`31402:<author>:<network>:<pit>`), as the draft requires when the offers are cancelled, and the `ids` (at most
+/// [`MAX_DELETION_IDS`]) of the offer events it published that may still be live. Some relays act only on `e`
+/// (nostr-rs-relay 0.10), and rust-nostr's parser (0.45) misreads a coordinate whose `d` holds a `:`, as
+/// `<network>:<pit>` does. [`offer_deletions`] splits more ids over several deletions.
 pub fn offer_deletion(
     keys: &NickKeys,
     network: &str,
@@ -105,6 +113,9 @@ pub fn offer_deletion(
         keys.nostr().public_key().to_hex(),
         pit.prefix()
     );
+    if ids.len() > MAX_DELETION_IDS {
+        return Err(ChannelError::Invalid("too many ids for one deletion"));
+    }
     let mut tags = vec![
         tag(&["a", &coordinate])?,
         tag(&["k", &KIND_OFFER.to_string()])?,
@@ -114,6 +125,23 @@ pub fn offer_deletion(
         .tags(tags)
         .custom_created_at(Timestamp::from_secs(now))
         .finalize(keys.nostr())?)
+}
+
+/// [`offer_deletion`] for any number of `ids`: one deletion per [`MAX_DELETION_IDS`] of them, each naming the
+/// coordinate too (one deletion when there are none).
+pub fn offer_deletions(
+    keys: &NickKeys,
+    network: &str,
+    pit: Pit,
+    ids: &[EventId],
+    now: u64,
+) -> Result<Vec<Event>, ChannelError> {
+    if ids.is_empty() {
+        return Ok(vec![offer_deletion(keys, network, pit, ids, now)?]);
+    }
+    ids.chunks(MAX_DELETION_IDS)
+        .map(|batch| offer_deletion(keys, network, pit, batch, now))
+        .collect()
 }
 
 /// Build a public message (`!orderbook`, `!hp2 <c>`, `!cancel <oid>`).
@@ -317,6 +345,29 @@ mod tests {
             values(&event, "e"),
             earlier.iter().map(EventId::to_hex).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn many_offer_ids_are_withdrawn_in_deletions_of_at_most_32_tags() {
+        let k = keys(1);
+        let ids: Vec<EventId> = (0..61u8)
+            .map(|i| EventId::from_byte_array([i; 32]))
+            .collect();
+        assert!(offer_deletion(&k, "regtest", Pit::Sw0, &ids, NOW).is_err());
+        let events = offer_deletions(&k, "regtest", Pit::Sw0, &ids, NOW).unwrap();
+        assert_eq!(events.len(), 3);
+        let mut named = Vec::new();
+        for event in &events {
+            assert!(event.tags.len() <= 32);
+            assert_eq!(values(event, "a").len(), 1);
+            assert_eq!(values(event, "k"), vec!["31402"]);
+            named.extend(values(event, "e"));
+        }
+        assert_eq!(named, ids.iter().map(EventId::to_hex).collect::<Vec<_>>());
+        // With no id known, the coordinate alone.
+        let events = offer_deletions(&k, "regtest", Pit::Sw0, &[], NOW).unwrap();
+        assert_eq!(events.len(), 1);
+        assert!(values(&events[0], "e").is_empty());
     }
 
     fn tr0_offers() -> Vec<Offer> {

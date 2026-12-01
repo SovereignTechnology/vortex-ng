@@ -219,10 +219,15 @@ impl NickClient {
             .unwrap_or_default()
     }
 
-    /// Forget the offer events of `pit`, once a deletion naming them has been published.
-    pub(crate) fn forget_offers(&self, pit: Pit) {
-        if let Ok(mut offers) = self.offers.lock() {
-            offers.remove(&pit);
+    /// Forget the offer events `ids` of `pit`, once deletions naming them have been published.
+    pub(crate) fn forget_offers(&self, pit: Pit, ids: &[EventId]) {
+        if let Ok(mut offers) = self.offers.lock()
+            && let Some(live) = offers.get_mut(&pit)
+        {
+            live.retain(|(id, _)| !ids.contains(id));
+            if live.is_empty() {
+                offers.remove(&pit);
+            }
         }
     }
 
@@ -270,10 +275,13 @@ impl NickClient {
         }
         if public {
             filters.push(
+                // Live only: `limit` 0 keeps a relay that stores public messages from replaying old ones
+                // (`since` is inclusive, so it alone lets through one from the same second).
                 Filter::new()
                     .kind(Kind::Custom(KIND_PUBLIC))
                     .hashtag(tag)
-                    .since(since),
+                    .since(since)
+                    .limit(0),
             );
         }
         self.client.subscribe(filters).await.map_err(io)?;
@@ -417,6 +425,26 @@ mod tests {
         maker.subscribe(since, false, true).await.unwrap();
         taker.subscribe(since, true, false).await.unwrap();
         (maker, taker)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_withdrawal_forgets_only_the_offers_it_named() {
+        let relay = MockRelay::run().await.unwrap();
+        let url = relay.url().await.to_string();
+        let (maker, _) = pair(&url).await;
+        let (a, b) = (
+            EventId::from_byte_array([1; 32]),
+            EventId::from_byte_array([2; 32]),
+        );
+        let until = unix_now() + 600;
+        maker.remember_offer(Pit::Sw0, a, until);
+        let named = maker.live_offers(Pit::Sw0);
+        // An offer announced while the withdrawal of `named` was being published.
+        maker.remember_offer(Pit::Sw0, b, until);
+        maker.forget_offers(Pit::Sw0, &named);
+        assert_eq!(maker.live_offers(Pit::Sw0), vec![b]);
+        maker.forget_offers(Pit::Sw0, &[b]);
+        assert!(maker.live_offers(Pit::Sw0).is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread")]
