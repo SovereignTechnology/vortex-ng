@@ -8,6 +8,7 @@
 
 pub mod channel;
 pub mod client;
+pub mod conformance;
 pub mod event;
 pub mod keys;
 pub mod nip11;

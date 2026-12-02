@@ -93,3 +93,26 @@
   confirmed on the first attempt, each with 4 inputs and 4 outputs of 1,000,000 sat. In the third,
   joinmarket-clientserver's maker, JoinMarket-NG's maker and a vortex-ng maker all refused the announced
   commitment and still accepted a fresh one.
+- `relay-check/run.sh`: the Nostr draft's relay conformance check (`vortex-ng relay-check`, issue #12) against
+  real relay software and public relays, in a throwaway VM. It builds strfry and nostr-rs-relay from pinned
+  commits and runs them on loopback with their shipped defaults (a second strfry keeps ephemeral events one
+  second instead of 300), checks them directly, then starts a Tor daemon and checks the relays in
+  `PUBLIC_RELAYS` through it. Every check uses fresh keys and events that name the network `relay-check` and
+  expire within two minutes. `WHICH=local` or `WHICH=public` runs one half.
+  Run: `kata-run --net --cwd ~/Projects/vortex-ng -- bash tools/relay-check/run.sh`.
+  **Run 2026-12-01** (Kata, agentrun; strfry 1.1.3, nostr-rs-relay 0.10.0; public relays over Tor):
+
+  | relay | result |
+  |---|---|
+  | strfry 1.1.3, defaults | every check; it keeps public messages (kind 21402) for 300 s and serves them to later queries |
+  | strfry, `ephemeralEventsLifetimeSeconds = 1` | the same, kept up to about 10 s: strfry removes ephemeral events every 9 s |
+  | nostr-rs-relay 0.10.0, defaults | every check |
+  | relay.snort.social | every check; its NIP-11 document does not list NIP-40, though it honours expiry |
+  | relay.damus.io | its NIP-11 document only: no connection over Tor |
+  | nos.lol | nothing: unreachable over Tor |
+  | relay.primal.net | NIP-11 and connections, but it never answered a published event |
+
+  An earlier run found that nostr-rs-relay ignores a deletion naming only the offer's `a` coordinate; offer
+  withdrawals now name the offer events by id as well, and both relays apply them. The draft first forbade relays
+  to keep public messages; strfry keeps them at every setting, so the rule was dropped (subscriptions to them use
+  `since`), and the check notes it instead of failing.
