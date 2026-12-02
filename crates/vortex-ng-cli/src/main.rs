@@ -113,7 +113,8 @@ goes in, one output of the denomination less a share of the mining fee comes out
 is paid. `coinjoin --amount <sats>` leaves a coin of exactly that much in the next mixdepth. Relays see who
 writes to a pool and when, and every peer can read every pool message.
 
-`coinjoin --sweep` spends every confirmed coin of the mixdepth that no other command holds, with no change: the
+`coinjoin --sweep` spends every spendable confirmed coin of the mixdepth that no other command holds, with no
+change (a coinbase output is spendable once 100 blocks deep, so a younger mining reward stays behind): the
 amount is what is left once the chosen makers' fees and the mining fee are paid, worked out when the makers are
 known. `mix --rounds <n>` does <n> sweeps in a row, mixdepth to mixdepth from `--from-mixdepth` (0 unless
 given), each waiting until the coin it spends has the five confirmations makers ask of a commitment and then a
