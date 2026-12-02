@@ -221,7 +221,7 @@ one round the makers can link them, since every one of them sees the round's com
   known. `mix --rounds <n>` does `<n>` sweeps in a row, mixdepth to mixdepth, each (the first included) waiting
   for the five confirmations makers ask of a commitment, and the later ones a random gap (`--gap`, minutes) too.
   A round spends no coin shallower than that (`coinjoin --min-confirmations 5`), so a payment that reaches the
-  mixdepth during the mix stays behind. Each round leaves out the makers, and the fidelity bonds, of the rounds before it, however long the mix runs:
+  mixdepth during the mix stays behind until it is five deep. Each round leaves out the makers, and the fidelity bonds, of the rounds before it, however long the mix runs:
   they are kept in `<wallet>.avoid` for a week past the mix's last round, which `coinjoin --avoid-used` reads and
   adds to too. Makers see ordinary rounds (issue #63; phase 1 of
   bipnip's CoinJoin channel cycle).
