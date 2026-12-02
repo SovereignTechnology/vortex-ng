@@ -78,7 +78,7 @@ vortex-ng maker     --wallet <file> where node (--fee-rel <fraction> | --fee-abs
 vortex-ng coinjoin  --wallet <file> where node (--amount <sats> | --sweep) [--makers <n>]
                     [--min-makers <n>] [--mixdepth 0-4] [--destination <address>] [--pit sw0|tr0|wsh0]
                     [--fee-rate <sat/vB>] [--max-maker-fee <sats>] [--wait <seconds>]
-                    [--allow-bondless-fees] [--strict-routes] [--avoid-used]
+                    [--allow-bondless-fees] [--strict-routes] [--avoid-used] [--min-confirmations <n>]
                     [--from-closes | --from-lnd lnd [--merge-closes]] [--yes]
 vortex-ng mix       --wallet <file> --password-file <file> where node --rounds <n>
                     [--from-mixdepth 0-4] [--gap <min>-<max>] [--makers <n>] [--pit sw0|tr0|wsh0]
@@ -220,7 +220,8 @@ one round the makers can link them, since every one of them sees the round's com
   is what is left once the chosen makers' fees and the mining fee are paid, worked out when the makers are
   known. `mix --rounds <n>` does `<n>` sweeps in a row, mixdepth to mixdepth, each (the first included) waiting
   for the five confirmations makers ask of a commitment, and the later ones a random gap (`--gap`, minutes) too.
-  Each round leaves out the makers, and the fidelity bonds, of the rounds before it, however long the mix runs:
+  A round spends no coin shallower than that (`coinjoin --min-confirmations 5`), so a payment that reaches the
+  mixdepth during the mix stays behind. Each round leaves out the makers, and the fidelity bonds, of the rounds before it, however long the mix runs:
   they are kept in `<wallet>.avoid` for a week past the mix's last round, which `coinjoin --avoid-used` reads and
   adds to too. Makers see ordinary rounds (issue #63; phase 1 of
   bipnip's CoinJoin channel cycle).
