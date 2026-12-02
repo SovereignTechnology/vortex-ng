@@ -100,8 +100,9 @@
   to its channel, payout by hop hint or blinded path), and what a taproot mutual close looks like on chain.
   Prints one `SPIKE <name>: PASS|FAIL|INFO …` line per question and exits 0 once the lab ran.
   Run: `kata-run --net --cwd ~/Projects/vortex-ng -- bash tools/lnd-spike/run.sh`.
-  **Run 2026-12-01** (Kata, LND v0.21.8): everything passes except the blinded payout (`InvalidBlinding` at the
-  introduction node).
+  **Runs 2026-12-01 and 2026-12-02** (Kata, LND v0.21.8; the second after each probe was made to judge only its
+  own open, shim and channel): everything passes except the blinded payout (`InvalidBlinding` at the introduction
+  node).
 - `relay-check/run.sh`: the Nostr draft's relay conformance check (`vortex-ng relay-check`, issue #12) against
   real relay software and public relays, in a throwaway VM. It builds strfry and nostr-rs-relay from pinned
   commits and runs them on loopback with their shipped defaults (a second strfry keeps ephemeral events one
