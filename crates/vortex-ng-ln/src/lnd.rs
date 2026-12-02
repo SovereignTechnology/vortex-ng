@@ -160,6 +160,7 @@ fn read_limited(file: std::fs::File, path: &Path, limit: u64) -> Result<Vec<u8>,
 }
 
 /// A connection to one LND node's REST API. Each call is a connection of its own.
+#[derive(Clone)]
 pub struct Lnd {
     address: String,
     tls: Arc<ClientConfig>,
@@ -217,7 +218,16 @@ impl Lnd {
         })
     }
 
-    fn call(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value, LndError> {
+    /// A TLS connection to the node with `request` sent on it, and a second handle to its socket, so that
+    /// whoever holds that can end a connection another thread reads from. `read_timeout` none: the reader
+    /// waits as long as the node stays silent (a stream of updates).
+    pub(crate) fn send(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        read_timeout: Option<Duration>,
+    ) -> Result<(StreamOwned<ClientConnection, TcpStream>, TcpStream), LndError> {
         let to = self
             .address
             .to_socket_addrs()
@@ -226,8 +236,9 @@ impl Lnd {
             .ok_or_else(|| fail(format!("{}: no address", self.address)))?;
         let tcp = TcpStream::connect_timeout(&to, CONNECT_TIMEOUT)
             .map_err(|e| fail(format!("{}: {e}", self.address)))?;
-        tcp.set_read_timeout(Some(IO_TIMEOUT)).map_err(fail)?;
+        tcp.set_read_timeout(read_timeout).map_err(fail)?;
         tcp.set_write_timeout(Some(IO_TIMEOUT)).map_err(fail)?;
+        let handle = tcp.try_clone().map_err(fail)?;
         // The name is not what is checked (the certificate is), and this one tells a watcher nothing.
         let name = ServerName::try_from("localhost").map_err(fail)?;
         let connection = ClientConnection::new(self.tls.clone(), name).map_err(fail)?;
@@ -245,6 +256,16 @@ impl Lnd {
             .and_then(|()| stream.write_all(body.as_bytes()))
             .and_then(|()| stream.flush())
             .map_err(|e| fail(format!("{}: {e}", self.address)))?;
+        Ok((stream, handle))
+    }
+
+    pub(crate) fn call(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Value, LndError> {
+        let (mut stream, _) = self.send(method, path, body, Some(IO_TIMEOUT))?;
 
         let mut raw = Vec::new();
         let mut chunk = [0u8; 16 * 1024];
@@ -645,7 +666,7 @@ fn swept_by_us(resolution: &Value) -> bool {
 }
 
 /// A protobuf integer in JSON: a number, or for 64-bit fields a string.
-fn int(value: Option<&Value>) -> Option<u64> {
+pub(crate) fn int(value: Option<&Value>) -> Option<u64> {
     let value = value?;
     value
         .as_u64()

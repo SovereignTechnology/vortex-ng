@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 
 use vortex_ng_chain::ChainLookup;
 pub use vortex_ng_channel::{Channel, ChannelError, Incoming, Next};
-use vortex_ng_core::bitcoin::Transaction;
 use vortex_ng_core::bitcoin::secp256k1::Secp256k1;
+use vortex_ng_core::bitcoin::{Transaction, TxOut};
 use vortex_ng_core::bond::BondProof;
 use vortex_ng_core::command::{Command, ENCRYPTED, Outgoing, parse_plaintext};
 use vortex_ng_core::line::PrivMsg;
@@ -106,6 +106,8 @@ pub enum NodeError {
     Maker(String),
     /// A joinstr pool round failed.
     Pool(String),
+    /// The step before the taker signs failed (a channel's `funding_signed` did not come): nothing is signed.
+    BeforeSigning(String),
 }
 
 impl std::fmt::Display for NodeError {
@@ -116,6 +118,7 @@ impl std::fmt::Display for NodeError {
             NodeError::Timeout => f.write_str("deadline passed"),
             NodeError::Maker(e) => write!(f, "maker: {e}"),
             NodeError::Pool(e) => write!(f, "pool: {e}"),
+            NodeError::BeforeSigning(e) => write!(f, "before signing: {e}"),
         }
     }
 }
@@ -929,6 +932,30 @@ pub async fn run_taker_avoiding<C: Channel>(
     until: Instant,
     avoid: &Avoid,
 ) -> Result<(Transaction, Vec<UsedMaker>), NodeError> {
+    run_taker_with(
+        taker, signer, client, chain, cfg, gather, until, avoid, None,
+    )
+    .await
+}
+
+/// Called with the unsigned transaction and the outputs its inputs spend, once every maker has signed and
+/// before the taker does: where a channel funded by the taker's output waits for the peer's `funding_signed`
+/// (ADR 0004). An error ends the round with nothing of the taker's signed.
+pub type BeforeSigning<'a> = dyn FnMut(&Transaction, &[TxOut]) -> Result<(), String> + 'a;
+
+/// [`run_taker_avoiding`], with `before_signing` run between the makers' signatures and the taker's.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_taker_with<C: Channel>(
+    taker: &mut Taker,
+    signer: &(impl InputSigner + ?Sized),
+    client: &mut C,
+    chain: &impl ChainLookup,
+    cfg: &TakerConfig,
+    gather: Duration,
+    until: Instant,
+    avoid: &Avoid,
+    mut before_signing: Option<&mut BeforeSigning<'_>>,
+) -> Result<(Transaction, Vec<UsedMaker>), NodeError> {
     let network = channel_network(cfg.network);
     // Only asked once a channel's places for answers run out; the tip is read the first time.
     let mut tip: Option<Option<u32>> = None;
@@ -1018,6 +1045,14 @@ pub async fn run_taker_avoiding<C: Channel>(
                     // A line that could not go (a full queue, say) does not end the round: the deadline does.
                     let _ = deliver(client, &peers, chain, outgoing).await;
                     if progress == Progress::MakersSigned {
+                        if let Some(hook) = before_signing.as_deref_mut() {
+                            let unsigned = taker.unsigned_tx().cloned().ok_or_else(|| {
+                                NodeError::BeforeSigning("no transaction to hand over".into())
+                            })?;
+                            let prevouts = taker.prevouts().to_vec();
+                            blocking(|| hook(&unsigned, &prevouts))
+                                .map_err(NodeError::BeforeSigning)?;
+                        }
                         let tx = blocking(|| taker.finish(signer)).map_err(NodeError::Taker)?;
                         let used = taker
                             .maker_nicks()

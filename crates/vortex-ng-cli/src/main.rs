@@ -53,7 +53,9 @@ Usage:
                       [--min-makers <n>] [--mixdepth 0-4] [--destination <address>] [--pit sw0|tr0|wsh0]
                       [--fee-rate <sat/vB>] [--max-maker-fee <sats>] [--wait <seconds>]
                       [--allow-bondless-fees] [--strict-routes] [--avoid-used]
-                      [--from-closes | --from-lnd lnd [--merge-closes]] [--yes]
+                      [--from-closes | --from-lnd lnd [--merge-closes]
+                       | --open-channel <node key>[@host:port] [--channel-type taproot|anchors] [--public] lnd]
+                      [--yes]
   vortex-ng mix       --wallet <file> --password-file <file> where node --rounds <n>
                       [--from-mixdepth 0-4] [--gap <min>-<max>] [--makers <n>] [--pit sw0|tr0|wsh0]
                       [--fee-rate <sat/vB>] [--max-maker-fee <sats>] [--wait <seconds>]
@@ -141,6 +143,22 @@ merged with coins that have another history. Only the transaction that created a
 that the node sweeps into its own wallet, and the coin sent on from there, look like an ordinary payment and
 are not recognised here. The recognition is evidence, not proof, and a mutual close of a taproot channel is
 not recognised.
+
+A channel inside the round: `coinjoin --amount <capacity> --open-channel <node key>[@host:port]` with the lnd
+options makes the taker's own CoinJoin output the funding output of a channel from that LND node to the peer,
+paid with this wallet's coins (ADR 0004). The node opens the channel and names the output; the round runs;
+after every maker has signed, the node gets the unsigned transaction, and only once the peer has signed the
+channel's first commitment does the taker sign. A round that fails before that cancels the open; one that fails
+after it abandons the pending channel, unless the transaction may have gone out. A private taproot channel
+(the default) is funded in a `--pit tr0` round, where its output looks like every other; `--public` channels
+are anchors channels (LND announces no taproot channel), in a `--pit wsh0` round, and announcing one publishes
+that output as a channel. LND keeps 10,000 sat in the node's own wallet per announced anchors channel (at most
+100,000) to fee-bump their closes, so a `--public` open is refused before the round when the wallet holds less
+than that with this channel counted; a private channel needs none. The macaroon needs
+`uri:/lnrpc.Lightning/OpenChannel`, `.../FundingStateStep`, `.../AbandonChannel` and `.../ConnectPeer`, and
+`.../WalletBalance` for `--public`. Both nodes need `protocol.simple-taproot-chans` for a taproot channel,
+and `protocol.option-scid-alias`: a private channel is named by an alias in invoices, never by the short channel
+id that gives away its funding output.
 
 From an LND node's own wallet, force closes included: `lnd-coins` marks the coins by the node's close records,
 and `coinjoin --from-lnd --mixdepth <n>` spends one of them, the node signing. The amount goes to this wallet
