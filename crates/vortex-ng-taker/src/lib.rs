@@ -299,7 +299,17 @@ impl Coin {
         self.confirmations >= PODLE_MIN_CONFIRMATIONS
             && u128::from(self.value()) * 100 >= u128::from(amount) * u128::from(PODLE_MIN_PERCENT)
     }
+
+    /// Whether the coin can go into a transaction now: any coin but a `coinbase` output fewer than
+    /// [`COINBASE_MATURITY`] blocks deep, which would make the whole transaction invalid.
+    pub fn spendable_now(&self, coinbase: bool) -> bool {
+        !coinbase || self.confirmations >= COINBASE_MATURITY
+    }
 }
+
+/// How deep a coinbase output must be before it can be spent: a transaction in the next block may spend it once
+/// it has this many confirmations (consensus).
+pub const COINBASE_MATURITY: u32 = 100;
 
 /// What a round is estimated to cost the taker beyond its amount, for choosing coins before any maker is
 /// known: the highest fee each maker may charge, plus the mining fee of a transaction with `taker_inputs`
@@ -319,6 +329,92 @@ pub fn estimated_cost(cfg: &TakerConfig, taker_inputs: usize, maker_inputs: usiz
     (cfg.makers as u64)
         .saturating_mul(cfg.max_cjfee)
         .saturating_add(mining)
+}
+
+/// The lowest mining fee rate a sweep's transaction may end up at, satoshis per 1000 weight units (1 sat/vB,
+/// what nodes relay by default).
+pub const MIN_RELAY_SAT_PER_KWU: u64 = 250;
+
+/// The mining fee a sweep over `taker_inputs` coins with `makers` makers prices: [`ASSUMED_MAKER_INPUTS`] per
+/// maker, a coinjoin output and a change output per maker and our coinjoin output alone, at the target rate.
+fn sweep_mining_estimate(cfg: &TakerConfig, taker_inputs: usize, makers: usize) -> u64 {
+    let makers = makers as u64;
+    let inputs = makers
+        .saturating_mul(ASSUMED_MAKER_INPUTS as u64)
+        .saturating_add(taker_inputs as u64);
+    let outputs = makers.saturating_mul(2).saturating_add(1);
+    let weight = OVERHEAD_WU
+        .saturating_add(inputs.saturating_mul(input_weight(cfg.pit)))
+        .saturating_add(outputs.saturating_mul(output_weight(cfg.pit)));
+    weight
+        .saturating_mul(cfg.fee_rate_sat_per_kwu)
+        .div_ceil(1000)
+}
+
+/// The amount a sweep of `our_total` (over `taker_inputs` coins) pays to each party with the makers in `chosen`,
+/// as joinmarket's sweep works it out: whatever is left once each maker's fee at that amount and the mining fee
+/// are paid, with no change of ours. The mining fee is estimated for [`ASSUMED_MAKER_INPUTS`] per maker, a
+/// coinjoin output and a change output per maker and our coinjoin output alone; the makers' `txfee`
+/// contributions count toward it, as in every round. The amount is never above `cfg.amount`, the bound the
+/// offers were chosen for.
+pub fn sweep_amount(
+    cfg: &TakerConfig,
+    taker_inputs: usize,
+    our_total: u64,
+    chosen: &[(String, Offer)],
+) -> Result<u64, TakerError> {
+    let mining = sweep_mining_estimate(cfg, taker_inputs, chosen.len());
+    let txfees = chosen
+        .iter()
+        .fold(0u64, |sum, (_, offer)| sum.saturating_add(offer.txfee));
+    let budget = our_total
+        .saturating_add(txfees)
+        .checked_sub(mining)
+        .ok_or_else(|| TakerError::Funds("the coins do not cover the mining fee".into()))?;
+    let fees = |amount: u64| -> Result<u64, TakerError> {
+        chosen.iter().try_fold(0u64, |sum, (nick, offer)| {
+            offer
+                .fee_for(amount)
+                .map(|fee| sum.saturating_add(fee))
+                .ok_or_else(|| err(nick, "the sweep's amount is outside its offer"))
+        })
+    };
+    let too_little = || TakerError::Funds("too little to sweep once fees are paid".into());
+    // Fees grow with the amount: step down until the amount and its fees fit the budget, then up while a
+    // larger amount still fits (fees in whole satoshis can leave room).
+    let mut amount = budget.min(cfg.amount);
+    for _ in 0..64 {
+        let fee = fees(amount)?;
+        if amount.saturating_add(fee) <= budget {
+            break;
+        }
+        amount = budget.checked_sub(fee).ok_or_else(too_little)?;
+    }
+    if amount.saturating_add(fees(amount)?) > budget {
+        return Err(TakerError::Internal(
+            "no sweep amount fits the makers' fees".into(),
+        ));
+    }
+    for _ in 0..64 {
+        let next = budget.saturating_sub(fees(amount)?).min(cfg.amount);
+        if next <= amount || next.saturating_add(fees(next)?) > budget {
+            break;
+        }
+        amount = next;
+    }
+    if amount <= TAKER_DUST_SAT {
+        return Err(too_little());
+    }
+    Ok(amount)
+}
+
+/// The least a sweep of `cfg.amount` over `taker_inputs` coins can send once its makers are chosen: the total
+/// less [`estimated_cost`], the most `cfg.makers` makers may charge plus a mining fee at least the one
+/// [`sweep_amount`] prices. Makers check the committed coin against the amount they are sent, so before the
+/// makers are known a coin is ruled out only when it cannot fit even this.
+pub fn least_sweep_amount(cfg: &TakerConfig, taker_inputs: usize) -> u64 {
+    cfg.amount
+        .saturating_sub(estimated_cost(cfg, taker_inputs, ASSUMED_MAKER_INPUTS))
 }
 
 /// Choose the coins of one mixdepth for a round: the largest coin makers will accept a commitment to
@@ -540,6 +636,14 @@ pub struct Taker {
     /// Whether a `!pubkey` that did not come first-hand is ignored altogether
     /// ([`Taker::require_first_hand`]).
     only_first_hand: bool,
+    /// Whether every input is spent with no change of ours ([`Taker::sweep`]).
+    sweep: bool,
+    /// The coinjoin fees of the makers [`Taker::start`] filled: a sweep's mining fee grows by the fees of
+    /// makers left out after that, and by nothing else.
+    filled_cjfees: u64,
+    /// The mining fee a sweep priced in [`Taker::start`] (what it leaves for the miners when every maker
+    /// filled stays and brings at most [`ASSUMED_MAKER_INPUTS`]).
+    sweep_mining: u64,
     tx: Option<Transaction>,
     prevouts: Vec<TxOut>,
     witnesses: BTreeMap<usize, Witness>,
@@ -583,6 +687,9 @@ impl Taker {
         Ok(Taker {
             min_makers: cfg.makers,
             only_first_hand: false,
+            sweep: false,
+            filled_cjfees: 0,
+            sweep_mining: 0,
             cfg,
             nacl: NaclKeypair::generate(),
             podle,
@@ -619,15 +726,69 @@ impl Taker {
         self
     }
 
+    /// Spend every input with no change output of ours, as joinmarket's sweep does: the round's amount is
+    /// worked out in [`Taker::start`] from the chosen makers' fees ([`sweep_amount`]), and `cfg.amount` is
+    /// only the most it may be: give the inputs' total, or the amount is held down and the rest goes to the
+    /// miners (refused, below). What is left over after the amount and the maker fees is the mining fee; a
+    /// maker bringing more than [`ASSUMED_MAKER_INPUTS`] inputs, which the estimate allowed for, is left out like
+    /// any whose `!ioauth` does not hold up; a fee left below half the target rate (or 1 sat/vB) is refused, and so
+    /// is one above what was priced at the fill (or twice the target), plus the fees of makers left out after
+    /// they were filled, as a bug. Makers see an ordinary round.
+    pub fn sweep(mut self) -> Taker {
+        self.sweep = true;
+        self
+    }
+
+    /// The round's amount: `cfg.amount`, or for a sweep, once [`Taker::start`] has run, what it worked out.
+    pub fn amount(&self) -> u64 {
+        self.cfg.amount
+    }
+
     /// How many makers are still in the round.
     pub fn makers_in_round(&self) -> usize {
         self.makers.len()
+    }
+
+    /// The nicks of the makers still in the round.
+    pub fn maker_nicks(&self) -> Vec<String> {
+        self.makers.keys().cloned().collect()
     }
 
     /// Send `!fill` to the chosen makers.
     pub fn start(&mut self, chosen: Vec<(String, Offer)>) -> Result<Vec<Outgoing>, TakerError> {
         if chosen.len() < self.cfg.makers {
             return Err(TakerError::Funds("not enough suitable offers".into()));
+        }
+        // A sweep's bound (`cfg.amount`), and the mining fee it priced for these makers.
+        let mut sweep_bound = (0, 0);
+        if self.sweep {
+            let total = self
+                .inputs
+                .iter()
+                .fold(0u64, |sum, (_, out)| sum.saturating_add(out.value.to_sat()));
+            sweep_bound = (
+                self.cfg.amount,
+                sweep_mining_estimate(&self.cfg, self.inputs.len(), chosen.len()),
+            );
+            self.cfg.amount = sweep_amount(&self.cfg, self.inputs.len(), total, &chosen)?;
+            // Makers check the committed coin against the amount they are sent, known only now: a coin worth
+            // less than they accept is refused here, before any `!fill` goes out.
+            let committed = self.podle.outpoint().ok().and_then(|committed| {
+                self.inputs
+                    .iter()
+                    .find(|(outpoint, _)| *outpoint == committed)
+            });
+            if let Some((_, coin)) = committed
+                && u128::from(coin.value.to_sat()) * 100
+                    < u128::from(self.cfg.amount) * u128::from(PODLE_MIN_PERCENT)
+            {
+                return Err(TakerError::Funds(format!(
+                    "no coin to commit to: makers ask for one worth {PODLE_MIN_PERCENT} % of the amount, and \
+                     the committed coin holds {} sat of the sweep's {} sat once fees are paid",
+                    coin.value.to_sat(),
+                    self.cfg.amount
+                )));
+            }
         }
         let commitment = self.podle.commitment_string();
         let mut out = Vec::new();
@@ -656,6 +817,34 @@ impl Taker {
                     io: None,
                 },
             );
+        }
+        self.filled_cjfees = self
+            .makers
+            .values()
+            .fold(0u64, |sum, slot| sum.saturating_add(slot.cjfee));
+        if self.sweep {
+            let ours = self
+                .inputs
+                .iter()
+                .fold(0u64, |sum, (_, out)| sum.saturating_add(out.value.to_sat()));
+            let txfees = self
+                .makers
+                .values()
+                .fold(0u64, |sum, slot| sum.saturating_add(slot.offer.txfee));
+            // What the miners get once the amount and the fees are paid: the estimate plus the whole satoshis
+            // the fees left over. When the bound held the amount down, the rest would go to the miners too;
+            // that was never priced, so only the estimate counts and the build refuses the excess.
+            // The contributions first: the amount and the fees can be more than our coins alone.
+            let left = ours
+                .saturating_add(txfees)
+                .saturating_sub(self.cfg.amount)
+                .saturating_sub(self.filled_cjfees);
+            let (bound, estimate) = sweep_bound;
+            self.sweep_mining = if self.cfg.amount < bound {
+                left
+            } else {
+                left.min(estimate)
+            };
         }
         Ok(out)
     }
@@ -858,6 +1047,11 @@ impl Taker {
         if io.utxos.len() > self.cfg.max_maker_utxos {
             return Err(err(from, "too many inputs"));
         }
+        // A sweep priced its mining fee for this many inputs per maker: more would leave it short, and the
+        // maker is left out like any whose !ioauth does not hold up.
+        if self.sweep && io.utxos.len() > ASSUMED_MAKER_INPUTS {
+            return Err(err(from, "more inputs than a sweep allows for"));
+        }
         // The maker's auth key must have signed the maker's own NaCl key, as hex (reference JoinMarket
         // `auth_counterparty`): the key we encrypt to belongs to whoever controls the declared UTXO.
         if !sigmsg::verify(
@@ -1020,7 +1214,42 @@ impl Taker {
         let with_change = fee_for(weight(outputs.len() + 1)).saturating_sub(maker_txfees);
         let spent = amount + fees_to_makers;
         let taker_change = our_total.saturating_sub(spent + with_change);
-        if taker_change > TAKER_DUST_SAT {
+        if self.sweep {
+            // No change: everything left after the amount and the maker fees is the mining fee. The makers' txfee
+            // contributions count before the subtraction, as `sweep_amount` counted them: when they are more than
+            // the mining fee, the amount and the fees are more than our coins alone.
+            let paid = our_total
+                .saturating_add(maker_txfees)
+                .checked_sub(spent)
+                .ok_or_else(|| {
+                    TakerError::Funds(
+                        "inputs do not cover the sweep's amount and maker fees".into(),
+                    )
+                })?;
+            let w = weight(outputs.len());
+            let target = fee_for(w);
+            let floor =
+                (w * (self.cfg.fee_rate_sat_per_kwu / 2).max(MIN_RELAY_SAT_PER_KWU)).div_ceil(1000);
+            if paid < floor {
+                return Err(TakerError::Funds(format!(
+                    "the makers brought more inputs than the sweep allowed for: {paid} sat of mining fee \
+                     left, at least {floor} needed"
+                )));
+            }
+            // Never more than the fee the sweep priced at the fill (or twice the target, when the makers brought
+            // fewer inputs than allowed for), plus the fees of makers left out since: anything more is a bug, and
+            // would go to the miners.
+            let left_out = self.filled_cjfees.saturating_sub(fees_to_makers);
+            let ceiling = target
+                .saturating_mul(2)
+                .max(self.sweep_mining)
+                .saturating_add(left_out);
+            if paid > ceiling {
+                return Err(TakerError::Internal(format!(
+                    "the sweep would pay {paid} sat of mining fee where {target} is the target"
+                )));
+            }
+        } else if taker_change > TAKER_DUST_SAT {
             outputs.push(TxOut {
                 value: Amount::from_sat(taker_change),
                 script_pubkey: self.change_script.clone(),
