@@ -18,6 +18,7 @@ mod lightning;
 mod market;
 mod podle_log;
 mod pool;
+mod relay_check;
 mod secret;
 mod seen_log;
 mod tor;
@@ -67,6 +68,7 @@ Usage:
   vortex-ng pool create --wallet <file> --relays <url> --denomination <sats> --peers <n> node
                         [--pit sw0|tr0] [--mixdepth 0-4] [--fee-rate <sat/vB>] [--expires <seconds>]
                         [--proxy <address> | --direct] [--yes]
+  vortex-ng relay-check --relays <url[,url...]> [--proxy <address> | --direct]
   vortex-ng --version
 
 where: at least one of these. None is on by default.
@@ -96,6 +98,15 @@ Who sees what:
                      it anyway.
   an IRC server      the same as a relaying directory node, in its own logs.
 A maker's one nick and its key link its presence on all its channels. More: the README, 'Command line'.
+
+`relay-check` runs the Nostr draft's relay conformance check against each relay named: its NIP-11 document,
+offers (indexed by #t, #f and #d, replaced, deleted only by their author), public messages (delivered live; it
+notes whether a later query returns them), the largest gift wrap and whether reading it needs AUTH, the largest
+event the draft requires, expiry, 60 events in 10 s and 8 connections from one address. It publishes test
+events from fresh keys: offers, public messages and deletions name the network `relay-check`; the offers and gift
+wraps expire within two minutes.
+It goes through Tor by default, through the SOCKS proxy --proxy names, or directly with --direct. It exits 1
+when a check fails.
 
 Pools are joinstr's (another protocol, over Nostr relays): one coin worth the denomination plus 500 to 5000 sat
 goes in, one output of the denomination less a share of the mining fee comes out, in the next mixdepth; nobody
@@ -169,6 +180,7 @@ fn run(args: &[String]) -> Result<(), Failure> {
         [command, rest @ ..] if command == "coins" => market::coins(rest),
         [command, rest @ ..] if command == "lnd-coins" => lightning::lnd_coins(rest),
         [command, rest @ ..] if command == "pools" => pool::pools(rest),
+        [command, rest @ ..] if command == "relay-check" => relay_check::relay_check(rest),
         [group, command, rest @ ..] if group == "pool" && command == "join" => pool::join(rest),
         [group, command, rest @ ..] if group == "pool" && command == "create" => pool::create(rest),
         [group, ..] if group == "pool" => Err(Failure::Usage("pool: join or create?".into())),
