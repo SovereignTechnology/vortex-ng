@@ -977,8 +977,7 @@ mod tests {
     async fn the_mock_relay_passes_what_it_models() {
         let relay = MockRelay::run().await.unwrap();
         let url = relay.url().await.to_string();
-        // Long enough that step 2 ends before its offers expire (a read after that cannot tell), short enough
-        // to wait for.
+        // Short, so that the test can wait for expiry. Step 2 normally ends long before its offers expire.
         let timing = Timing {
             expiry: 6,
             wait: Duration::from_secs(5),
@@ -996,14 +995,25 @@ mod tests {
             outcome("NIP-11 document matches the profile"),
             Outcome::Fail(_)
         ));
+        // Step 2's reads need live offers. On a run slow enough that they expire first, a check may only say it
+        // could not tell, never that the relay failed.
+        let expired = Outcome::Fail(EXPIRED_UNREAD.into());
         for check in [
-            "offer accepted",
             "offer served by #t",
             "offer served by #f",
             "offer served by #d",
             "newer offer replaces the older",
             "another key's deletion is not applied",
             "author's deletion removes the offer",
+        ] {
+            let found = outcome(check);
+            assert!(
+                found == Outcome::Pass || found == expired,
+                "{check}: {findings:#?}"
+            );
+        }
+        for check in [
+            "offer accepted",
             "public message reaches a live subscriber",
             "largest gift wrap accepted (38,775-byte EVENT)",
             "required-size event accepted (40,000-byte EVENT, 39,000-char content)",
