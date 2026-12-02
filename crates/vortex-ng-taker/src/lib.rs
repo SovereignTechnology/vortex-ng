@@ -398,6 +398,15 @@ pub fn sweep_amount(
     Ok(amount)
 }
 
+/// The least a sweep of `cfg.amount` over `taker_inputs` coins can send once its makers are chosen: the total
+/// less [`estimated_cost`], the most `cfg.makers` makers may charge plus a mining fee at least the one
+/// [`sweep_amount`] prices. Makers check the committed coin against the amount they are sent, so before the
+/// makers are known a coin is ruled out only when it cannot fit even this.
+pub fn least_sweep_amount(cfg: &TakerConfig, taker_inputs: usize) -> u64 {
+    cfg.amount
+        .saturating_sub(estimated_cost(cfg, taker_inputs, ASSUMED_MAKER_INPUTS))
+}
+
 /// Choose the coins of one mixdepth for a round: the largest coin makers will accept a commitment to
 /// first, then the largest of the rest until they cover the amount and [`estimated_cost`] (with
 /// [`ASSUMED_MAKER_INPUTS`] per maker). No more coins are merged than that needs.
@@ -752,6 +761,24 @@ impl Taker {
                 sweep_mining_estimate(&self.cfg, self.inputs.len(), chosen.len()),
             );
             self.cfg.amount = sweep_amount(&self.cfg, self.inputs.len(), total, &chosen)?;
+            // Makers check the committed coin against the amount they are sent, known only now: a coin worth
+            // less than they accept is refused here, before any `!fill` goes out.
+            let committed = self.podle.outpoint().ok().and_then(|committed| {
+                self.inputs
+                    .iter()
+                    .find(|(outpoint, _)| *outpoint == committed)
+            });
+            if let Some((_, coin)) = committed
+                && u128::from(coin.value.to_sat()) * 100
+                    < u128::from(self.cfg.amount) * u128::from(PODLE_MIN_PERCENT)
+            {
+                return Err(TakerError::Funds(format!(
+                    "no coin to commit to: makers ask for one worth {PODLE_MIN_PERCENT} % of the amount, and \
+                     the committed coin holds {} sat of the sweep's {} sat once fees are paid",
+                    coin.value.to_sat(),
+                    self.cfg.amount
+                )));
+            }
         }
         let commitment = self.podle.commitment_string();
         let mut out = Vec::new();
