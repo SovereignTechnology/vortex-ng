@@ -325,6 +325,7 @@ async fn meet(harness: &Harness, url: &str, maker_index: Option<usize>) -> Chann
                     timeout: Duration::from_secs(60),
                     peers,
                     serve: maker_index.map_or(Serve::None, |index| harness.serve.serve(index)),
+                    tunnel: None,
                 },
                 &outbound,
             )

@@ -5730,6 +5730,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "vortex-ng-bridge"
+version = "0.0.1"
+dependencies = [
+ "futures",
+ "nostr",
+ "nostr-sdk",
+ "serde_json",
+ "tokio",
+ "vortex-ng-channel",
+ "vortex-ng-core",
+ "vortex-ng-nostr",
+ "vortex-ng-onion",
+]
+
+[[package]]
 name = "vortex-ng-chain"
 version = "0.0.1"
 dependencies = [
@@ -5838,6 +5853,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "vortex-ng-autct",
+ "vortex-ng-bridge",
  "vortex-ng-chain",
  "vortex-ng-channel",
  "vortex-ng-core",

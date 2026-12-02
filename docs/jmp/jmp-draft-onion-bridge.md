@@ -57,7 +57,7 @@ A bridge publishes one addressable event per network it serves, signed by the br
     ["directory", "<v3 onion>:5222", "<directory id for JMP-0005, if the node uses one>"],
     ["relay", "wss://relay.example"],
     ["admission", "pow", "24"],
-    ["limits", "sessions=200", "per_client=4", "lines_per_min=120", "bytes_per_min=200000"],
+    ["limits", "sessions=200", "per_directory=100", "lines_per_min=120", "bytes_per_min=200000"],
     ["expiration", "<unix time, at most 7 days ahead>"]
   ]
 }
@@ -66,56 +66,76 @@ A bridge publishes one addressable event per network it serves, signed by the br
 - `d` is the network name as the directories expect it in the handshake.
 - Each `directory` tag names one directory node by its location string, exactly as the client will name it, and
   the identity it uses for nick authentication, if any. A bridge MUST NOT connect anywhere else.
-- `relay` tags name where the bridge reads gift wraps addressed to it (at least one, at most five).
+- `relay` tags name where the bridge reads gift wraps addressed to it (at least one, at most five). It sends
+  its own frames there too, and nowhere else.
 - `admission` gives the cost of opening a session (see Admission). `limits` states the limits the bridge
   enforces, so a client can stay inside them.
 - The kind numbers in this document are provisional, in the 21402/31402 range of the Nostr message channel.
 
 ### Tunnel frames
 
-Every frame is a JSON object in the `content` of an unsigned rumor of kind 21404, sealed and gift-wrapped as in
-NIP-59: the seal (kind 13) is signed by the sender's tunnel key and NIP-44 v2 encrypted for the recipient, and
-the wrap (kind 1059) is signed by a one-time key, carries a `p` tag for the recipient and a NIP-40 `expiration`
-at most 10 minutes ahead.
+Every frame is a JSON object in the `content` of an unsigned rumor of kind 21404 with one `p` tag naming the
+recipient, sealed and gift-wrapped as in NIP-59: the seal (kind 13) is signed by the sender's key (the tunnel
+key or the bridge key) and NIP-44 v2 encrypted for the recipient, and the wrap (kind 1059) is signed by a
+one-time key, carries a `p` tag for the recipient and a NIP-40 `expiration` at most 10 minutes ahead. The rumor,
+the seal and the wrap carry the current time (no NIP-59 backdating: the receiver subscribes with `since`). A
+receiver drops a rumor of another kind, or whose `p` tag is not its own key.
 
 - The client's **tunnel key** is a fresh Nostr key per session. It MUST NOT be the nick key, and MUST NOT be
   reused for another session, so relays and the bridge cannot link a client's sessions through it.
 - Frames from the client go to the bridge key on the bridge's relays; frames from the bridge go to the tunnel
-  key on the relays the client named in `hello`.
-- Each frame carries `"s"`, the session id (16 random bytes, hex, chosen by the client), and `"n"`, a sequence
-  number per session and direction starting at 0. A receiver MUST drop a frame whose seal is not signed by the
-  session's tunnel key (after `hello`) or by the bridge key, MUST drop duplicates (a gift wrap may arrive from
-  several relays), SHOULD put frames back in order holding at most 64 or 30 seconds' worth, and MUST close the
-  session if a gap outlasts that.
+  key on the relays the client named in `open`, which MUST be among the bridge's announced relays: a bridge
+  never connects where a client points it.
+- Each frame carries `"frame"`, its name from the table below, `"s"`, the session id (16 random bytes, lower-case
+  hex, chosen by the client), and `"n"`, a sequence number per session and direction starting at 0: the
+  client's `open` is 0, and so is the bridge's answer to it (`opened` or `close`); every later frame,
+  `keepalive` included, takes the next number. A receiver MUST drop a frame whose seal is not signed by the
+  session's tunnel key (after `open`) or by the bridge key, MUST drop duplicates (a gift wrap may arrive from
+  several relays), SHOULD put frames back in order holding at most 64, none more than 64 ahead, and MUST close
+  the session when a frame has been held for 30 seconds (a gap outlasted that, whatever came in order meanwhile).
 
 | frame | direction | fields | meaning |
 |---|---|---|---|
-| `hello` | client → bridge | `relays` (1 to 5 URLs), `directory` (one location string from the announcement), `network` | ask for a session |
-| `challenge` | bridge → client | `nonce` (32 random bytes, hex), `admission` (as announced) | the price and the nonce to prove the nick against |
-| `open` | client → bridge | `nick`, `pubkey`, `proof`, `admission` | prove the nick, pay, and start |
+| `open` | client → bridge | `relays` (1 to 5 URLs), `directory` (one location string from the announcement), `network`, `nick`, `pubkey`, `proof`, `admission` | ask for a session, prove the nick and pay |
 | `opened` | bridge → client | | the bridge has connected to the directory |
-| `wire` | both | `type` (integer), `line` (string) | one onion-channel message, unchanged |
+| `wire` | both | `type` (integer), `line` (string), `more` (boolean, optional) | one onion-channel message, unchanged, or a piece of one |
 | `keepalive` | client → bridge | | the session is alive |
-| `close` | both | `code` | the session ends; `code` is one of `done`, `refused`, `limit`, `admission`, `idle`, `gap`, `directory`, `invalid` |
+| `close` | both | `code` | the session ends; `code` is one of `done`, `refused`, `limit`, `idle`, `gap`, `directory`, `invalid` |
 
-A frame that is not JSON, has unknown fields of the wrong type, or arrives in the wrong state closes the session
-with `invalid`.
+A frame that is not JSON, has a field this table names with the wrong type or form, or arrives in the wrong
+state closes the session with `invalid`; fields the table does not name are ignored. A frame is at most 20,000
+bytes of JSON.
+
+A line too large for one gift wrap is split: each `wire` frame carries a piece of it, every piece but the last
+with `"more": true`, all with the same `type`, in consecutive frames. A sender keeps each piece small enough that
+its wrap's `EVENT` message stays within the Nostr message channel's 40,000-byte floor: counting each character
+as it is escaped twice on its way into a rumor (`"` and `\` as 4 bytes, `\n`, `\r`, `\t`, backspace and form feed
+as 3, other control characters as 7, anything else as its UTF-8 length), a piece costs at most 16,000. A receiver
+joins the pieces and closes the session with `invalid` if a piece changes `type` or a joined line passes 65,536
+bytes.
 
 ### Opening a session
 
-1. The client sends `hello`. The bridge answers `challenge`, or `close` with `refused` (unknown directory, other
-   network, the bridge is full).
-2. The client proves it holds the nick key: `proof` is a Bitcoin signed-message signature (as JMP-0005 uses) by
-   the nick key over `jm-bridge-open-v1|<nonce>|<bridge key hex>|<directory>|<network>|<nick>|<pubkey>`. The
-   bridge MUST check the signature and that `nick` is the nick JMP-0001 derives from `pubkey`, and MUST refuse a
-   nick that already has a session to that directory through it.
-3. The bridge checks the admission (below), connects to the directory, and answers `opened`.
-4. The client then sends its handshake as the first `wire` frame, written by the client itself. The bridge MUST
-   check, without changing a byte of it, that it is a client handshake (`directory` false) for `nick` on the
-   announced network with `location-string` equal to `NOT-SERVING-ONION`, and otherwise close the session with
-   `invalid`. It forwards it, and forwards the directory's answer. If the directory asks for nick
-   authentication (JMP-0005), the challenge goes to the client and the client's proof to the directory; the
-   transcript hashes the handshake line the client wrote, so it verifies unchanged.
+1. The client sends `open`, paid as the announcement says (see Admission). The bridge MUST NOT answer, or keep
+   anything for, an `open` that is not paid, whose rumor is dated more than 5 minutes from the bridge's clock,
+   that names a relay the bridge did not announce, or whose rumor it has taken before (it remembers the rumor ids
+   of paid `open`s for as long as their date is within the window). Answering for free would let anyone make the
+   bridge work, publish and hold state at no cost; with no state between messages there is nothing to fill.
+2. `proof` is a Bitcoin signed-message signature (as JMP-0005 uses) by the nick key over
+   `jm-bridge-open-v2|<tunnel key hex>|<session id>|<rumor created_at>|<bridge key hex>|<directory>|<network>|<nick>|<pubkey>`,
+   so it is good only for this session, from this tunnel key, at this time. The bridge answers `close` with
+   `refused` for an unknown directory, another network, a bridge that is full, or a nick that already has a
+   session to that directory through it, and with `invalid` when the signature does not check or `nick` is not
+   the nick JMP-0001 derives from `pubkey`.
+3. Otherwise the bridge connects to the directory and answers `opened`.
+4. The client then sends its handshake as the first `wire` frame, written by the client itself, within 30
+   seconds (the bridge closes the session with `invalid` otherwise). The bridge MUST check, without changing a
+   byte of it, that it is a client handshake (`directory` false) for `nick` on the announced network with
+   `location-string` equal to `NOT-SERVING-ONION` and no field but `app-name`, `directory`, `location-string`,
+   `proto-ver`, `features` (booleans), `nick` and `network`, and otherwise close the session with `invalid`. It
+   forwards it, and forwards the directory's answer. If the directory asks for nick authentication (JMP-0005),
+   the challenge goes to the client and the client's proof to the directory; the transcript hashes the handshake
+   line the client wrote, so it verifies unchanged.
 
 ### Passing messages through
 
@@ -131,39 +151,60 @@ The bridge forwards only these wire messages, and drops any other:
   and a peer list would only tell it where others are.
 - The bridge answers the directory's `PING` (798) with `PONG` (799) itself while the session is alive, so pings
   never cross Nostr.
-- A line longer than 40,000 bytes is dropped in either direction.
+- A line whose wire encoding, JSON included, is longer than 40,000 bytes is dropped in either direction; the
+  session goes on.
 - When the directory connection closes, the bridge sends `close` with `directory`; when the client sends `close`
   or stays silent, the bridge closes the directory connection.
 
 ### Keeping a session alive
 
 The client MUST send a frame at least every 60 seconds (`keepalive` if it has nothing else) and the bridge MUST
-close a session that has been silent for 180 seconds (`idle`). A session lasts at most 24 hours; a client that
-wants to stay longer opens a new one, with a new tunnel key.
+close a session that has been silent for 180 seconds (`idle`). A session lasts at most 6 hours, so that holding
+one keeps costing; a client that wants to stay longer opens a new one, with a new tunnel key, and pays again.
+The bridge bounds each write to the directory and to its relays in time, so a peer that stops reading cannot
+hold a session past these limits.
 
 ### Limits
 
 A bridge MUST enforce, and state in its announcement:
 
-- a total number of sessions, and a number of sessions per client relay set and per directory;
+- a total number of sessions, and a number per directory (a client cannot be told apart from another: its
+  tunnel key is new each session and it names the bridge's own relays, so the admission cost is what limits
+  one client);
 - per session, a token bucket on lines and on bytes from the client (suggested: 120 lines and 200,000 bytes per
   minute, a burst of twice that), closing the session with `limit` when it is exceeded;
+- per session, the same budget on what it passes from the directory to the client, dropping (not closing) what
+  goes over it, public lines first, and checking every budget a line falls under before spending any: a public
+  line goes to every session on the directory, so without this one peer's public messages would be multiplied
+  by the number of sessions on the bridge's relays. The directory's handshake and the nick authentication pass
+  once each, outside the budget, so the smallest budget still lets a session start;
 - one session per nick per directory.
 
-It SHOULD keep its connections to one directory few enough that the directory does not see it as abuse, and
-spread sessions over the directories it announces.
+It SHOULD also bound the public lines it passes to all its sessions together, counting each copy (each is a
+gift wrap on the relays), and the answers to `open` it publishes at once, dropping what goes over; a public line
+may then reach some sessions and not others. It SHOULD keep its connections to one directory few enough that the
+directory does not see it as abuse, and spread sessions over the directories it announces.
 
 ### Admission
 
-A bridge charges for a session so that opening sessions costs the opener more than it costs the bridge.
-`admission` in the announcement and the `challenge` names the method:
+A bridge charges for a session so that opening sessions costs the opener more than it costs the bridge, and it
+charges before it does anything: the first frame of a session pays. `admission` in the announcement names the
+method, and the client pays it in `open`:
 
-- `pow <bits>`: the `open` rumor's id MUST have at least `<bits>` leading zero bits (NIP-13). Its content holds
-  the nick proof, which signs the challenge nonce, so the work cannot be reused for another session. Every
-  bridge MUST support it.
+- `pow <bits>`: the `open` rumor's id MUST have at least `<bits>` leading zero bits (NIP-13), and `admission` in
+  `open` is `pow`. The rumor's content holds the nick proof, which signs the tunnel key, the session id and the
+  rumor's date, so the work cannot be reused for another session or after the 5-minute window. Every bridge MUST
+  support it. A bridge MAY ask for more bits as it fills (announcing them), since what one session costs is
+  what limits how many one opener can hold.
 - `token`: `admission` in `open` carries a bearer token the operator issued out of band (for example a Cashu
   token). A bridge MAY offer it, alone or as an alternative to proof of work.
 - `none`: only for a private bridge whose relays and key are not published.
+
+### Unlinked messages
+
+A peer that publishes a line from a throwaway nick so that it is not linked to its own (a maker's `!hp2`) does
+so through a session of its own: a new tunnel key, session id and relay connection. The bridge sees both
+sessions and their timing, as a directory sees both connections.
 
 ### Choosing bridges
 
@@ -198,6 +239,11 @@ are signed for `nostr-network` (see Motivation).
   client is there.
 - **Proof of work as the baseline.** It needs no account and no payment system, and every implementation can
   check it.
+- **Payment first, one message.** An earlier version of this draft had the bridge answer a free `hello` with a
+  nonce and keep it until a paid `open`. Anyone could then fill its table of waiting sessions, and make it
+  publish an answer to each `hello`, for the price of a gift wrap. Binding the nick proof to the client's own
+  tunnel key, session id and date instead of a bridge nonce lets the first message carry the payment, and the
+  bridge keep nothing for one that does not.
 
 ## Security Considerations
 
@@ -227,15 +273,19 @@ its address.
 the fixed directory list, the fixed message types, the sender check, `NOT-SERVING-ONION` in every handshake,
 the limits and the admission cost are each required.
 
-**Directories** see many nicks from the bridge's Tor exit points. A directory that limits connections per source
-cannot tell bridged peers apart; bridge operators SHOULD stay well inside what directories tolerate.
+**Directories** see many nicks arriving through the bridge. The bridge MUST reach each directory on a path of the
+session's own (an isolated Tor circuit), or the directory could link all the nicks the bridge carries by their
+shared circuit, including a maker's throwaway `!hp2` nick with its own. A directory that limits connections per
+source cannot tell bridged peers apart; bridge operators SHOULD stay well inside what directories tolerate.
 
 ## Test Vectors
 
-To be added with the reference implementation: a `hello`/`challenge`/`open` exchange with keys and the expected
-proof, and the frames of a handshake with nick authentication.
+To be added with the reference implementation: an `open` with keys, its date and the expected proof, and the
+frames of a handshake with nick authentication.
 
 ## Reference Implementation
 
-vortex-ng, issue #48 (not yet written): the tunnel as one more way for its onion channel to reach a directory,
-and a `vortex-ng-bridge` service.
+vortex-ng, issue #48: `crates/vortex-ng-bridge` (the client's tunnel, which the onion channel uses as its way to
+the directories, and the bridge service) and `crates/vortex-ng-node/tests/regtest_bridge.rs`, a CoinJoin on
+regtest between a taker that reaches the directory only through a bridge and a maker connected to it directly.
+Tokens are not accepted yet.

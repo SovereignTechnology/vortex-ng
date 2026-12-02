@@ -47,6 +47,7 @@ unaudited: mainnet wallets are refused. Do not use it with real funds.**
 | `vortex-ng-nostr` | The Nostr message channel |
 | `vortex-ng-onion` | JoinMarket's onion directory channel |
 | `vortex-ng-irc` | JoinMarket's IRC channel |
+| `vortex-ng-bridge` | The onion channel carried over Nostr to a bridge: the client's tunnel and the bridge service (draft, regtest only) |
 | `vortex-ng-wallet` | JoinMarket-compatible wallet (mixdepths per pit, fidelity bonds) |
 | `vortex-ng-chain` | Chain backend over Core-compatible JSON-RPC (Bitcoin Core or rbitcoin) |
 | `vortex-ng-ln` | Lightning channel funding (LND, Core Lightning, LDK) |

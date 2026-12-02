@@ -115,6 +115,7 @@ async fn one_maker_on_three_channels_confirms_a_round_on_each() {
         timeout: Duration::from_secs(5),
         peers: PeerPolicy::Relay,
         serve: Serve::None,
+        tunnel: None,
     };
     let irc_config = IrcConfig {
         server: irc.server(),

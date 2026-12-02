@@ -16,6 +16,7 @@ fn config(directories: &[&TestDirectory], network: &str) -> OnionConfig {
         timeout: Duration::from_secs(5),
         peers: PeerPolicy::Relay,
         serve: Serve::None,
+        tunnel: None,
     }
 }
 
