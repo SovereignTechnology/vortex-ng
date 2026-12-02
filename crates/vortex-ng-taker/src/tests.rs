@@ -105,9 +105,14 @@ fn to_command(command: &str, body: &str) -> Command {
 }
 
 fn offer(pit: Pit, oid: u64) -> Offer {
+    offer_with(pit, oid, 100)
+}
+
+/// A maker's offer charging 500 sat and giving `txfee` toward the mining fee.
+fn offer_with(pit: Pit, oid: u64, txfee: u64) -> Offer {
     Offer::parse(
         &format!("{}absoffer", pit.prefix()),
-        &format!("{oid} 10000 10000000 100 500"),
+        &format!("{oid} 10000 10000000 {txfee} 500"),
     )
     .unwrap()
 }
@@ -1474,6 +1479,19 @@ fn sweep_round_from(
     maker_coins: &[Vec<u64>],
     min_makers: usize,
 ) -> Result<Transaction, TakerError> {
+    sweep_round_priced(pit, taker_coins, bound, maker_coins, min_makers, 2_500, 100)
+}
+
+/// As [`sweep_round_from`], at `fee_rate` sat/kwu, each maker giving `txfee` toward the mining fee.
+fn sweep_round_priced(
+    pit: Pit,
+    taker_coins: &[u64],
+    bound: u64,
+    maker_coins: &[Vec<u64>],
+    min_makers: usize,
+    fee_rate: u64,
+    txfee: u64,
+) -> Result<Transaction, TakerError> {
     let mut chain = FakeChain::default();
     let mut makers: BTreeMap<String, Maker> = BTreeMap::new();
     for (i, coins) in maker_coins.iter().enumerate() {
@@ -1481,7 +1499,11 @@ fn sweep_round_from(
         let wallet = funded_coins(pit, &nick, coins, 10 + i as u8, &mut chain);
         makers.insert(
             nick,
-            Maker::new(MakerConfig::new(vec![offer(pit, i as u64)]), wallet).unwrap(),
+            Maker::new(
+                MakerConfig::new(vec![offer_with(pit, i as u64, txfee)]),
+                wallet,
+            )
+            .unwrap(),
         );
     }
     let mut taker_wallet = funded_coins(pit, "taker", taker_coins, 200, &mut chain);
@@ -1499,7 +1521,7 @@ fn sweep_round_from(
         makers: maker_coins.len(),
         // As much as a command line allows by default on a large coin: the ceiling must not lean on it.
         max_cjfee: 200_000,
-        fee_rate_sat_per_kwu: 2_500,
+        fee_rate_sat_per_kwu: fee_rate,
         max_maker_utxos: 20,
         bondless_makers_allowance: DEFAULT_BONDLESS_ALLOWANCE,
         bondless_require_zero_fee: false,
@@ -1508,7 +1530,7 @@ fn sweep_round_from(
     let offers: Vec<(String, Offer)> = makers
         .keys()
         .enumerate()
-        .map(|(i, n)| (n.clone(), offer(pit, i as u64)))
+        .map(|(i, n)| (n.clone(), offer_with(pit, i as u64, txfee)))
         .collect();
     let chosen = select_makers(&offers, &HashMap::new(), &cfg);
     let cj = taker_wallet
@@ -1601,6 +1623,34 @@ fn the_least_a_sweep_can_come_to_is_never_above_what_it_sends() {
     // A coin of 100,000 sat fits the least the sweep can send, though not its total.
     assert!(coin(1, 100_000, 10).fit_to_commit(least));
     assert!(!coin(1, 100_000, 10).fit_to_commit(504_000));
+}
+
+#[test]
+fn a_sweep_whose_makers_give_more_than_the_mining_fee_goes_through() {
+    // At 250 sat/kwu the fee priced for our one coin and two makers is 628 sat (42 + 7 * 230 + 5 * 172 = 2,512
+    // wu), and the makers give 500 sat each toward it. The sweep sends 600,000 + 1,000 - 628 - 1,000 = 599,372
+    // sat: with the makers' 1,000 sat of fees that is more than our coin, the rest paid by their contributions.
+    let makers = [vec![1_000_000], vec![1_000_000]];
+    let tx = sweep_round_priced(Pit::Tr0, &[600_000], 600_000, &makers, 2, 250, 500).unwrap();
+    assert_eq!(
+        tx.output
+            .iter()
+            .filter(|o| o.value.to_sat() == 599_372)
+            .count(),
+        3
+    );
+    // The miners get what was priced: 628 sat, though the transaction needs only 398.
+    let total_in = 600_000 + 2 * 1_000_000u64;
+    let total_out: u64 = tx.output.iter().map(|o| o.value.to_sat()).sum();
+    assert_eq!(total_in - total_out, 628);
+}
+
+#[test]
+fn a_coinbase_coin_is_spendable_only_once_a_hundred_blocks_deep() {
+    assert!(coin(1, 100_000, 1).spendable_now(false));
+    assert!(!coin(1, 100_000, 1).spendable_now(true));
+    assert!(!coin(1, 100_000, COINBASE_MATURITY - 1).spendable_now(true));
+    assert!(coin(1, 100_000, COINBASE_MATURITY).spendable_now(true));
 }
 
 #[test]
