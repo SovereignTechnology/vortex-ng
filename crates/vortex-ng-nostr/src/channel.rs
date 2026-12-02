@@ -13,7 +13,7 @@ use vortex_ng_core::offer::{Offer, Pit};
 use vortex_ng_core::protocol::NOSTR_HOSTID;
 
 use crate::client::{self, NickClient, unix_now};
-use crate::event::{offer_deletion, offer_event, public_event};
+use crate::event::{offer_deletions, offer_event, public_event};
 use crate::keys::{NickKeys, nostr_public};
 
 /// Lifetime of a maker's offer event, seconds.
@@ -106,6 +106,7 @@ impl Channel for NickClient {
     }
 
     async fn announce_offers(&self, pit: Pit, offers: &[Offer]) -> Result<(), ChannelError> {
+        let now = unix_now();
         let event = offer_event(
             self.keys(),
             self.network(),
@@ -113,16 +114,29 @@ impl Channel for NickClient {
             offers,
             &[],
             &self.relay_refs(),
-            unix_now(),
+            now,
             OFFER_TTL,
         )?;
+        // Remembered first: a relay may keep it even if its answer is lost, and naming an id a relay never took
+        // in a deletion does no harm.
+        self.remember_offer(pit, event.id, now + OFFER_TTL);
         self.publish(&event).await?;
         Ok(())
     }
 
     async fn withdraw_offers(&self, pit: Pit) -> Result<(), ChannelError> {
-        let event = offer_deletion(self.keys(), self.network(), pit, unix_now())?;
-        self.publish(&event).await?;
+        // The coordinate, and the events themselves: some relays act only on `e`.
+        let live = self.live_offers(pit);
+        let mut everywhere = true;
+        for event in offer_deletions(self.keys(), self.network(), pit, &live, unix_now())? {
+            everywhere &= self.publish_everywhere(&event).await?;
+        }
+        // Only what the deletions named (an offer announced meanwhile is still live), and only once every relay
+        // took them: one that missed a deletion may still serve the offer, so the next withdrawal names it again
+        // until it expires.
+        if everywhere {
+            self.forget_offers(pit, &live);
+        }
         Ok(())
     }
 
@@ -198,6 +212,140 @@ mod tests {
     use crate::event::public_event;
     use crate::keys::NickKeys;
     use crate::socks::{DirectConnector, Outbound, SocksShim};
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_withdrawn_offer_is_gone_from_a_relay_that_cannot_read_its_coordinate() {
+        use nostr::prelude::{Filter, Kind};
+        use vortex_ng_channel::Channel;
+        use vortex_ng_core::offer::{Offer, Pit};
+
+        // nostr-sdk's mock relay misreads the `a` coordinate of an offer (its `d` holds a `:`), as some relays
+        // do; the deletion names the offer events too, so the offers go all the same.
+        let relay = MockRelay::run().await.unwrap();
+        let url = relay.url().await.to_string();
+        let maker = NickClient::connect(
+            NickKeys::generate(),
+            "regtest",
+            std::slice::from_ref(&url),
+            None,
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+        let offer = Offer::parse("sw0absoffer", "0 50000 1000000 0 0").unwrap();
+        // Two announcements, as a maker that republishes makes: both events are named.
+        for _ in 0..2 {
+            maker
+                .announce_offers(Pit::Sw0, std::slice::from_ref(&offer))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+        }
+        let watcher = nostr_sdk::prelude::Client::builder().build();
+        watcher.add_relay(url.as_str()).await.unwrap();
+        watcher.connect().and_wait(Duration::from_secs(10)).await;
+        let offers = Filter::new()
+            .kind(Kind::Custom(crate::KIND_OFFER))
+            .author(maker.keys().nostr().public_key());
+        let served = |filter: Filter| {
+            let watcher = &watcher;
+            async move {
+                watcher
+                    .fetch_events(filter)
+                    .timeout(Duration::from_secs(5))
+                    .await
+                    .unwrap()
+                    .len()
+            }
+        };
+        assert_eq!(
+            served(offers.clone()).await,
+            1,
+            "the newer offer replaced the older"
+        );
+        maker.withdraw_offers(Pit::Sw0).await.unwrap();
+        assert_eq!(
+            served(offers).await,
+            0,
+            "the withdrawn offer is still served"
+        );
+        maker.shutdown().await;
+        watcher.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn offers_stay_named_until_every_relay_took_their_deletion() {
+        use std::future::Future;
+        use std::net::SocketAddr;
+        use std::pin::Pin;
+
+        use nostr::prelude::{Event, Kind, MachineReadablePrefix};
+        use nostr_sdk::prelude::{LocalRelayBuilder, WritePolicy, WritePolicyResult};
+        use vortex_ng_channel::Channel;
+        use vortex_ng_core::offer::{Offer, Pit};
+
+        #[derive(Debug)]
+        struct NoDeletions;
+        impl WritePolicy for NoDeletions {
+            fn admit_event<'a>(
+                &'a self,
+                event: &'a Event,
+                _: &'a SocketAddr,
+            ) -> Pin<Box<dyn Future<Output = WritePolicyResult> + Send + 'a>> {
+                Box::pin(async move {
+                    if event.kind == Kind::EventDeletion {
+                        WritePolicyResult::reject(MachineReadablePrefix::Blocked, "no deletions")
+                    } else {
+                        WritePolicyResult::Accept
+                    }
+                })
+            }
+        }
+
+        let taking = MockRelay::run().await.unwrap();
+        let refusing = LocalRelayBuilder::default()
+            .write_policy(NoDeletions)
+            .build();
+        refusing.run().await.unwrap();
+        let both = [
+            taking.url().await.to_string(),
+            refusing.url().await.to_string(),
+        ];
+        let offer = Offer::parse("sw0absoffer", "0 50000 1000000 0 0").unwrap();
+        let maker = |relays: Vec<String>| async move {
+            NickClient::connect(
+                NickKeys::generate(),
+                "regtest",
+                &relays,
+                None,
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap()
+        };
+
+        // One relay missed the deletion: the offer is named again next time.
+        let partly = maker(both.to_vec()).await;
+        partly
+            .announce_offers(Pit::Sw0, std::slice::from_ref(&offer))
+            .await
+            .unwrap();
+        let named = partly.live_offers(Pit::Sw0);
+        assert_eq!(named.len(), 1);
+        partly.withdraw_offers(Pit::Sw0).await.unwrap();
+        assert_eq!(partly.live_offers(Pit::Sw0), named);
+        partly.shutdown().await;
+
+        // Every relay took it: forgotten.
+        let fully = maker(vec![both[0].clone()]).await;
+        fully
+            .announce_offers(Pit::Sw0, std::slice::from_ref(&offer))
+            .await
+            .unwrap();
+        fully.withdraw_offers(Pit::Sw0).await.unwrap();
+        assert!(fully.live_offers(Pit::Sw0).is_empty());
+        fully.shutdown().await;
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn every_nick_and_its_sibling_has_a_path_of_its_own() {
