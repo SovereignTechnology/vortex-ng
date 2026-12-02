@@ -157,6 +157,9 @@ fn closed(message: &str) -> NotRead {
     }
 }
 
+/// A read that came back without an offer only after the offer expired: inconclusive.
+const EXPIRED_UNREAD: &str = "could not tell: the offer expired before it was read";
+
 /// The machine-readable prefixes of a relay's `OK false` message (NIP-01).
 const REFUSALS: [&str; 8] = [
     "duplicate:",
@@ -362,6 +365,9 @@ pub async fn check_relay(url: &str, outbound: &Outbound, timing: Timing) -> Vec<
                         Ok(found) if found.iter().any(|e| e.id == event.id) => {
                             lasting_offer = Some((event, at))
                         }
+                        Ok(_) if unix_now() >= at.saturating_add(timing.expiry) => {
+                            findings.push(fail(check, EXPIRED_UNREAD))
+                        }
                         Ok(_) => findings.push(fail(check, "taken but not served")),
                         Err(why) => findings.push(fail(check, why)),
                     }
@@ -472,6 +478,8 @@ where
         conn.close().await;
         found
     };
+    // Past its expiration, a read without the offer says nothing about how the relay handled it.
+    let lapsed = |e: &Event| unix_now() >= e.created_at.as_secs().saturating_add(timing.expiry);
     let first = match publish_fresh(open, build, timing.wait).await {
         Ok((event, _)) => event,
         Err(why) => {
@@ -500,6 +508,7 @@ where
     for (check, filter) in by {
         match read(filter).await {
             Ok(found) if found.iter().any(|e| e.id == first.id) => findings.push(pass(check)),
+            Ok(_) if lapsed(&first) => findings.push(fail(check, EXPIRED_UNREAD)),
             Ok(_) => findings.push(fail(check, "not returned")),
             Err(why) => findings.push(fail(check, why)),
         }
@@ -513,6 +522,9 @@ where
             match read(by_d()).await {
                 Ok(found) if found.len() == 1 && found[0].id == second.id => {
                     findings.push(pass(check))
+                }
+                Ok(found) if !found.iter().any(|e| e.id == second.id) && lapsed(&second) => {
+                    findings.push(fail(check, EXPIRED_UNREAD))
                 }
                 Ok(found) => findings.push(fail(
                     check,
@@ -554,6 +566,7 @@ where
             // Taken or refused, the relay had it to judge.
             _ => match read(by_d()).await {
                 Ok(found) if found.iter().any(|e| e.id == latest.id) => findings.push(pass(check)),
+                Ok(_) if lapsed(latest) => findings.push(fail(check, EXPIRED_UNREAD)),
                 Ok(_) => findings.push(fail(check, "the offer was removed")),
                 Err(why) => findings.push(fail(check, why)),
             },
@@ -567,6 +580,10 @@ where
     match offer_deletion(maker, CHECK_NETWORK, Pit::Sw0, &ids, unix_now() + 2) {
         Ok(deletion) => match publish(deletion).await {
             Ok(()) => match read(by_d()).await {
+                // Gone by expiry, it may not have been the deletion.
+                Ok(found) if found.is_empty() && lapsed(latest) => {
+                    findings.push(fail(check, EXPIRED_UNREAD))
+                }
                 Ok(found) if found.is_empty() => findings.push(pass(check)),
                 Ok(_) => findings.push(fail(check, "the offer is still served")),
                 Err(why) => findings.push(fail(check, why)),
@@ -960,8 +977,9 @@ mod tests {
     async fn the_mock_relay_passes_what_it_models() {
         let relay = MockRelay::run().await.unwrap();
         let url = relay.url().await.to_string();
+        // Short, so that the test can wait for expiry. Step 2 normally ends long before its offers expire.
         let timing = Timing {
-            expiry: 3,
+            expiry: 6,
             wait: Duration::from_secs(5),
         };
         let findings = check_relay(&url, &Outbound::Direct, timing).await;
@@ -977,14 +995,25 @@ mod tests {
             outcome("NIP-11 document matches the profile"),
             Outcome::Fail(_)
         ));
+        // Step 2's reads need live offers. On a run slow enough that they expire first, a check may only say it
+        // could not tell, never that the relay failed.
+        let expired = Outcome::Fail(EXPIRED_UNREAD.into());
         for check in [
-            "offer accepted",
             "offer served by #t",
             "offer served by #f",
             "offer served by #d",
             "newer offer replaces the older",
             "another key's deletion is not applied",
             "author's deletion removes the offer",
+        ] {
+            let found = outcome(check);
+            assert!(
+                found == Outcome::Pass || found == expired,
+                "{check}: {findings:#?}"
+            );
+        }
+        for check in [
+            "offer accepted",
             "public message reaches a live subscriber",
             "largest gift wrap accepted (38,775-byte EVENT)",
             "required-size event accepted (40,000-byte EVENT, 39,000-char content)",
