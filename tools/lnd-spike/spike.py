@@ -200,8 +200,22 @@ def scenario_private_taproot(lab, i, s):
     report("S1.private-taproot-psbt", "PASS" if ok else "FAIL",
            f"stream={seen} commitment_type={chan and chan.get('commitment_type')} private={chan and chan.get('private')}"
            f" equal_outputs={len(equal)} types={types} funding_at={address[:12]}…")
-    report("S1.private-taproot-not-in-graph", "PASS" if not lab.in_graph(s, chan["channel_point"]) else "FAIL")
     return chan
+
+
+def scenario_private_not_in_graph(lab, i_chan, anchors, s, m):
+    """Run after the public anchors channel was announced and reached M: that is the positive control (gossip
+    works, and had the time). The private taproot channel, deeper still by then, must be in neither S's graph
+    nor M's. Checked any sooner, a channel announced by mistake would pass: LND opens before six confirmations."""
+    if not anchors or not anchors[1]:
+        report("S1.private-taproot-not-in-graph", "FAIL",
+               "no positive control: the anchors channel never reached M's graph")
+        return
+    txid = i_chan["channel_point"].split(":")[0]
+    depth = lab.core.call("getrawtransaction", txid, True).get("confirmations", 0)
+    seen = [n.name for n in (s, m) if lab.in_graph(n, i_chan["channel_point"])]
+    report("S1.private-taproot-not-in-graph", "PASS" if not seen and depth >= 6 else "FAIL",
+           f"funding depth={depth}; the anchors channel is in M's graph (control); private seen in={seen}")
 
 
 def scenario_public_taproot(lab, i, s):
@@ -231,6 +245,7 @@ def scenario_public_anchors(lab, i, s, m):
                                lambda: lab.in_graph(m, chan["channel_point"]), 120, 2) if chan else False
     report("S1.public-anchors-psbt", "PASS" if chan and announced and funding == "witness_v0_scripthash" else "FAIL",
            f"commitment_type={chan and chan.get('commitment_type')} funding_type={funding} in_M_graph={announced}")
+    return (chan["channel_point"], announced) if chan else None
 
 
 def scenario_cancel(lab, i, s):
@@ -486,7 +501,7 @@ def main():
               [ln.strip() for ln in subprocess.run(i.command("openchannel", "--help"), capture_output=True,
                                                    text=True, check=False).stdout.splitlines()
                if "channel_type" in ln or "taproot" in ln.lower()][:6], flush=True)
-        i_chan = None
+        i_chan = anchors = None
         for name, run in (("private-taproot", lambda: scenario_private_taproot(lab, i, s)),
                           ("public-taproot", lambda: scenario_public_taproot(lab, i, s)),
                           ("public-anchors", lambda: scenario_public_anchors(lab, i, s, m)),
@@ -496,8 +511,15 @@ def main():
                 value = run()
                 if name == "private-taproot":
                     i_chan = value
+                elif name == "public-anchors":
+                    anchors = value
             except Exception as e:  # pylint: disable=broad-except
                 report(f"S1.{name}", "FAIL", f"{type(e).__name__}: {str(e)[:240]}")
+        if i_chan:
+            try:
+                scenario_private_not_in_graph(lab, i_chan, anchors, s, m)
+            except Exception as e:  # pylint: disable=broad-except
+                report("S1.private-taproot-not-in-graph", "FAIL", f"{type(e).__name__}: {str(e)[:240]}")
         if i_chan:
             try:
                 scenario_routing(lab, nodes, i_chan)
@@ -527,7 +549,9 @@ def main():
             try:
                 proc.wait(timeout=30)
             except subprocess.TimeoutExpired:
+                # Gone before the runner removes the lab directory under it.
                 proc.kill()
+                proc.wait()
 
 
 if __name__ == "__main__":
