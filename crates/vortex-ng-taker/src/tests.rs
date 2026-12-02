@@ -1646,6 +1646,20 @@ fn a_sweep_whose_makers_give_more_than_the_mining_fee_goes_through() {
 }
 
 #[test]
+fn an_offer_giving_more_toward_the_mining_fee_than_it_charges_is_not_taken() {
+    // A maker charging 500 sat and giving 1,000 toward the mining fee is never chosen (`usable_fee`): the round
+    // is refused in `start`, before any `!fill`. With every chosen fee at least its contribution, a sweep held to
+    // its coins' total always comes out below that bound, so no contribution is left over for the miners
+    // (`a_sweep_whose_makers_give_more_than_the_mining_fee_goes_through` is the case of fee and contribution equal).
+    let makers = [vec![1_000_000], vec![1_000_000]];
+    let refused = sweep_round_priced(Pit::Tr0, &[600_000], 600_000, &makers, 2, 250, 1_000);
+    assert!(
+        matches!(&refused, Err(TakerError::Funds(why)) if why.contains("not enough suitable offers")),
+        "{refused:?}"
+    );
+}
+
+#[test]
 fn a_coinbase_coin_is_spendable_only_once_a_hundred_blocks_deep() {
     assert!(coin(1, 100_000, 1).spendable_now(false));
     assert!(!coin(1, 100_000, 1).spendable_now(true));

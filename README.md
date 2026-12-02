@@ -214,13 +214,15 @@ one round the makers can link them, since every one of them sees the round's com
   must be the right size first (`coinjoin --amount <sats>` leaves one in the next mixdepth). Relays see who
   writes to a pool's key and when; every peer holds the pool's key and can read every pool message; a pool
   without aut-ct has no defence against one party taking many places.
-- `coinjoin --sweep` spends every confirmed coin of the pit (`--pit`, `sw0` unless given) in the mixdepth,
-  with no change output, as JoinMarket's sweep does; coins of the other pits stay where they are. The amount
+- `coinjoin --sweep` spends every spendable confirmed coin of the pit (`--pit`, `sw0` unless given) in the
+  mixdepth, with no change output, as JoinMarket's sweep does; coins of the other pits stay where they are, and
+  so does a coinbase output under 100 confirmations (consensus lets it be spent only then). The amount
   is what is left once the chosen makers' fees and the mining fee are paid, worked out when the makers are
-  known. `mix --rounds <n>` does `<n>` sweeps in a row, mixdepth to mixdepth, each waiting
-  for the five confirmations makers ask of a commitment and a random gap (`--gap`, minutes). Each round leaves
-  out the makers, and the fidelity bonds, of the rounds before it: they are kept for a week in `<wallet>.avoid`,
-  which `coinjoin --avoid-used` reads and adds to too. Makers see ordinary rounds (issue #63; phase 1 of
+  known. `mix --rounds <n>` does `<n>` sweeps in a row, mixdepth to mixdepth, each (the first included) waiting
+  for the five confirmations makers ask of a commitment, and the later ones a random gap (`--gap`, minutes) too.
+  Each round leaves out the makers, and the fidelity bonds, of the rounds before it, however long the mix runs:
+  they are kept in `<wallet>.avoid` for a week past the mix's last round, which `coinjoin --avoid-used` reads and
+  adds to too. Makers see ordinary rounds (issue #63; phase 1 of
   bipnip's CoinJoin channel cycle).
 - The commands that spend coins share `<wallet>.claims` beside the wallet file: every coin a maker's round, a
   `coinjoin` or a pool holds, until when, and the highest address index handed out on each chain, read and
