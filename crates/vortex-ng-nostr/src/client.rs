@@ -290,11 +290,17 @@ impl NickClient {
 
     /// Publish an event to our relays; at least one must accept it.
     pub async fn publish(&self, event: &Event) -> Result<(), ChannelError> {
+        self.publish_everywhere(event).await.map(|_| ())
+    }
+
+    /// [`publish`](Self::publish), telling whether every one of our relays accepted it (`false`: some did not).
+    pub(crate) async fn publish_everywhere(&self, event: &Event) -> Result<bool, ChannelError> {
         let out = self.client.send_event(event).await.map_err(io)?;
         if out.success.is_empty() {
             return Err(ChannelError::Crypto("no relay accepted the event".into()));
         }
-        Ok(())
+        let ours = self.client.relays().await.len();
+        Ok(out.failed.is_empty() && out.success.len() >= ours)
     }
 
     /// Send a JMP-0001 private-message line to `to` (its Nostr key) on up to [`MAX_SEND_RELAYS`] of its
