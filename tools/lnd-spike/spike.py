@@ -520,6 +520,10 @@ def main():
                 scenario_private_not_in_graph(lab, i_chan, anchors, s, m)
             except Exception as e:  # pylint: disable=broad-except
                 report("S1.private-taproot-not-in-graph", "FAIL", f"{type(e).__name__}: {str(e)[:240]}")
+        else:
+            # Measured on the private taproot channel, which S1.private-taproot did not open: said, not left out.
+            for name in ("S1.private-taproot-not-in-graph", "S2.routing", "S1.coop-close-taproot"):
+                report(name, "SKIP", "no private taproot channel to measure on (see S1.private-taproot)")
         if i_chan:
             try:
                 scenario_routing(lab, nodes, i_chan)
