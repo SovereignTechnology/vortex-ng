@@ -1463,6 +1463,17 @@ fn sweep_round_with(
     maker_coins: &[Vec<u64>],
     min_makers: usize,
 ) -> Result<Transaction, TakerError> {
+    sweep_round_from(pit, &[600_000], bound, maker_coins, min_makers)
+}
+
+/// As [`sweep_round_with`], the taker sweeping one coin per entry of `taker_coins` and committing to the largest.
+fn sweep_round_from(
+    pit: Pit,
+    taker_coins: &[u64],
+    bound: u64,
+    maker_coins: &[Vec<u64>],
+    min_makers: usize,
+) -> Result<Transaction, TakerError> {
     let mut chain = FakeChain::default();
     let mut makers: BTreeMap<String, Maker> = BTreeMap::new();
     for (i, coins) in maker_coins.iter().enumerate() {
@@ -1473,9 +1484,14 @@ fn sweep_round_with(
             Maker::new(MakerConfig::new(vec![offer(pit, i as u64)]), wallet).unwrap(),
         );
     }
-    let mut taker_wallet = funded(pit, "taker", 600_000, 200, &mut chain);
-    let utxo = taker_wallet.utxos(0).unwrap().remove(0);
-    let podle = podle_for(&taker_wallet, 0, &utxo, 0).unwrap();
+    let mut taker_wallet = funded_coins(pit, "taker", taker_coins, 200, &mut chain);
+    let utxos = taker_wallet.utxos(0).unwrap();
+    let largest = utxos.iter().max_by_key(|utxo| utxo.txout.value).unwrap();
+    let podle = podle_for(&taker_wallet, 0, largest, 0).unwrap();
+    let inputs = utxos
+        .iter()
+        .map(|utxo| (utxo.outpoint, utxo.txout.clone()))
+        .collect();
     let cfg = TakerConfig {
         pit,
         network: Network::Regtest,
@@ -1500,18 +1516,11 @@ fn sweep_round_with(
         .unwrap()
         .script_pubkey();
     let change = taker_wallet.next_change_address(0).unwrap().script_pubkey();
-    let mut taker = Taker::new(
-        cfg,
-        0,
-        vec![(utxo.outpoint, utxo.txout.clone())],
-        podle,
-        cj,
-        change,
-    )
-    .unwrap()
-    .allow_fewer_makers(min_makers)
-    .unwrap()
-    .sweep();
+    let mut taker = Taker::new(cfg, 0, inputs, podle, cj, change)
+        .unwrap()
+        .allow_fewer_makers(min_makers)
+        .unwrap()
+        .sweep();
     let mut queue: VecDeque<(String, Outgoing)> = taker
         .start(chosen)?
         .into_iter()
@@ -1548,6 +1557,50 @@ fn a_sweep_held_below_its_coins_is_refused_rather_than_paid_to_the_miners() {
     // With the coin's whole value as the bound, the same round goes through.
     let tx = sweep_round(Pit::Tr0, 600_000).unwrap();
     assert_eq!(tx.output.len(), 5);
+}
+
+#[test]
+fn a_sweep_checks_its_commitment_against_the_amount_it_sends() {
+    let makers = [vec![1_000_000], vec![1_000_000]];
+    // Five coins of 100,000 sat and one of 4,000: none is worth 20 % of the 504,000 sat total. The sweep sends
+    // what is left once the makers' 1,000 sat and the mining fee for 6 + 2 * 3 inputs and 5 outputs are paid
+    // (42 + 12 * 230 + 5 * 172 = 3,662 wu, 9,155 sat), plus their 200 sat toward it: 494,045 sat, of which
+    // 100,000 is more than 20 %. The makers check that amount, and take the commitment.
+    let mut coins = vec![100_000u64; 5];
+    coins.push(4_000);
+    let tx = sweep_round_from(Pit::Tr0, &coins, 504_000, &makers, 2).unwrap();
+    assert_eq!(
+        tx.output
+            .iter()
+            .filter(|o| o.value.to_sat() == 494_045)
+            .count(),
+        3
+    );
+    // With 30,000 in place of the 4,000 the sweep would send 520,045 sat, more than five times the largest coin:
+    // refused before any `!fill`.
+    coins[5] = 30_000;
+    let refused = sweep_round_from(Pit::Tr0, &coins, 530_000, &makers, 2);
+    assert!(
+        matches!(&refused, Err(TakerError::Funds(why)) if why.contains("no coin to commit to")),
+        "{refused:?}"
+    );
+}
+
+#[test]
+fn the_least_a_sweep_can_come_to_is_never_above_what_it_sends() {
+    // Two makers at most 1,000 sat each; 6 coins of ours, 504,000 sat. The most the makers and the mining fee
+    // can take: 2 * 1,000 + (42 + 12 * 230 + 3 * 2 * 172 = 3,834 wu, 9,585 sat) = 11,585 sat.
+    let mut cfg = choice_cfg(504_000);
+    cfg.pit = Pit::Tr0;
+    let least = least_sweep_amount(&cfg, 6);
+    assert_eq!(least, 492_415);
+    for cjfee in ["0", "500", "1000", "0.002"] {
+        let amount = sweep_amount(&cfg, 6, 504_000, &sweep_offers(cjfee, 10_000)).unwrap();
+        assert!(least <= amount, "{least} <= {amount} at a fee of {cjfee}");
+    }
+    // A coin of 100,000 sat fits the least the sweep can send, though not its total.
+    assert!(coin(1, 100_000, 10).fit_to_commit(least));
+    assert!(!coin(1, 100_000, 10).fit_to_commit(504_000));
 }
 
 #[test]

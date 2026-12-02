@@ -33,7 +33,7 @@ use vortex_ng_onion::{Directory, OnionChannel, OnionConfig, PeerPolicy, Serve};
 use vortex_ng_taker::{
     ASSUMED_MAKER_INPUTS, Coin, DEFAULT_BONDLESS_ALLOWANCE, PODLE_MIN_CONFIRMATIONS,
     PODLE_MIN_PERCENT, TAKER_DUST_SAT, Taker, TakerConfig, TakerError, choose_coins,
-    estimated_cost, podle_for, verify_bond,
+    estimated_cost, least_sweep_amount, podle_for, verify_bond,
 };
 use vortex_ng_wallet::{MIXDEPTHS, PitWallet};
 
@@ -879,8 +879,16 @@ fn wallet_coins(
     } else {
         choose_coins(cfg, candidates).map_err(taker_failed)?
     };
+    // Makers check the committed coin against the amount they are sent. A sweep's is known only once its makers
+    // are (`Taker::start` checks the coin then), so here a coin is ruled out only when it cannot fit even the
+    // least the sweep can come to.
+    let commit_for = if sweep {
+        least_sweep_amount(cfg, chosen.len())
+    } else {
+        cfg.amount
+    };
     // A sweep takes every coin, so nothing has checked yet that one of them can carry the commitment.
-    if !chosen.iter().any(|coin| coin.fit_to_commit(cfg.amount)) {
+    if !chosen.iter().any(|coin| coin.fit_to_commit(commit_for)) {
         return Err(failed(format!(
             "no coin to commit to: makers ask for one with {PODLE_MIN_CONFIRMATIONS} confirmations worth \
              {PODLE_MIN_PERCENT} % of the amount"
@@ -888,7 +896,7 @@ fn wallet_coins(
     }
     // The first commitment of the chosen coins that was never sent: three per coin (NUMS indices 0-2).
     let mut podle = None;
-    'coins: for coin in chosen.iter().filter(|coin| coin.fit_to_commit(cfg.amount)) {
+    'coins: for coin in chosen.iter().filter(|coin| coin.fit_to_commit(commit_for)) {
         for index in 0..3u8 {
             let candidate =
                 podle_for(pit_wallet, mixdepth, &coin.utxo, index).map_err(taker_failed)?;
