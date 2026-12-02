@@ -299,7 +299,17 @@ impl Coin {
         self.confirmations >= PODLE_MIN_CONFIRMATIONS
             && u128::from(self.value()) * 100 >= u128::from(amount) * u128::from(PODLE_MIN_PERCENT)
     }
+
+    /// Whether the coin can go into a transaction now: any coin but a `coinbase` output fewer than
+    /// [`COINBASE_MATURITY`] blocks deep, which would make the whole transaction invalid.
+    pub fn spendable_now(&self, coinbase: bool) -> bool {
+        !coinbase || self.confirmations >= COINBASE_MATURITY
+    }
 }
+
+/// How deep a coinbase output must be before it can be spent: a transaction in the next block may spend it once
+/// it has this many confirmations (consensus).
+pub const COINBASE_MATURITY: u32 = 100;
 
 /// What a round is estimated to cost the taker beyond its amount, for choosing coins before any maker is
 /// known: the highest fee each maker may charge, plus the mining fee of a transaction with `taker_inputs`
@@ -824,10 +834,11 @@ impl Taker {
             // What the miners get once the amount and the fees are paid: the estimate plus the whole satoshis
             // the fees left over. When the bound held the amount down, the rest would go to the miners too;
             // that was never priced, so only the estimate counts and the build refuses the excess.
+            // The contributions first: the amount and the fees can be more than our coins alone.
             let left = ours
+                .saturating_add(txfees)
                 .saturating_sub(self.cfg.amount)
-                .saturating_sub(self.filled_cjfees)
-                .saturating_add(txfees);
+                .saturating_sub(self.filled_cjfees);
             let (bound, estimate) = sweep_bound;
             self.sweep_mining = if self.cfg.amount < bound {
                 left
@@ -1204,16 +1215,17 @@ impl Taker {
         let spent = amount + fees_to_makers;
         let taker_change = our_total.saturating_sub(spent + with_change);
         if self.sweep {
-            // No change: everything left after the amount and the maker fees is the mining fee, with the
-            // makers' txfee contributions on top.
+            // No change: everything left after the amount and the maker fees is the mining fee. The makers' txfee
+            // contributions count before the subtraction, as `sweep_amount` counted them: when they are more than
+            // the mining fee, the amount and the fees are more than our coins alone.
             let paid = our_total
+                .saturating_add(maker_txfees)
                 .checked_sub(spent)
                 .ok_or_else(|| {
                     TakerError::Funds(
                         "inputs do not cover the sweep's amount and maker fees".into(),
                     )
-                })?
-                .saturating_add(maker_txfees);
+                })?;
             let w = weight(outputs.len());
             let target = fee_for(w);
             let floor =

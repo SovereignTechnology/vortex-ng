@@ -843,6 +843,18 @@ fn spendable_coins(
     let mut candidates = confirmed_coins_with_origin(pit_wallet, mixdepth, height)?;
     // Coins another command on this wallet holds are not ours to spend.
     candidates.retain(|(coin, _)| !held.contains(&coin.utxo.outpoint));
+    // Nor is a coinbase output under 100 blocks deep: it would make the round's whole transaction invalid, and a
+    // sweep takes every coin of the mixdepth, so each try would fail the same way.
+    let mut mature = Vec::with_capacity(candidates.len());
+    for (coin, origin) in candidates {
+        let coinbase = pit_wallet
+            .from_coinbase(mixdepth, &coin.utxo.outpoint)
+            .map_err(failed)?;
+        if coin.spendable_now(coinbase) {
+            mature.push((coin, origin));
+        }
+    }
+    let mut candidates = mature;
     if args.flag("from-closes") {
         // Only coins a channel close paid the wallet: they are not merged with coins of another history.
         candidates.retain(|(_, origin)| origin.is_some());
