@@ -205,12 +205,17 @@ def scenario_private_taproot(lab, i, s):
 
 
 def scenario_public_taproot(lab, i, s):
+    # Only LND's own answer to the open request counts as a refusal. A failure to prepare the PSBT, a stream
+    # that times out, or a failed cancel after an accepted open goes to the probe's failure handler in main().
     try:
-        stream, pid, psbt, _ = lab.open_psbt(i, s, private=False, ctype=TAPROOT, extra_outputs=0)
-        report("S1.public-taproot", "INFO", "LND ACCEPTED an announced taproot open request; not funding it")
-        i.post("/v1/funding/step", {"shim_cancel": {"pending_chan_id": base64.b64encode(pid).decode()}})
+        _, pid, _, _ = lab.open_psbt(i, s, private=False, ctype=TAPROOT, extra_outputs=0)
     except RuntimeError as e:
+        if "must be private" not in str(e).lower():
+            raise
         report("S1.public-taproot", "INFO", f"refused: {str(e)[:200]}")
+        return
+    report("S1.public-taproot", "INFO", "LND ACCEPTED an announced taproot open request; not funding it")
+    i.post("/v1/funding/step", {"shim_cancel": {"pending_chan_id": base64.b64encode(pid).decode()}})
 
 
 def scenario_public_anchors(lab, i, s, m):
@@ -229,32 +234,49 @@ def scenario_public_anchors(lab, i, s, m):
 
 
 def scenario_cancel(lab, i, s):
-    stream, pid, _, _ = lab.open_psbt(i, s, private=True, ctype=TAPROOT, extra_outputs=0)
+    # Checked on this probe's own shim: LND does not list funding shims in `pendingchannels`, and another
+    # scenario's channel may still be pending there. The cancel must end this open's stream, and the pending
+    # channel id must then be unknown to LND: a `psbt_verify` for it is refused.
+    stream, pid, psbt, _ = lab.open_psbt(i, s, private=True, ctype=TAPROOT, extra_outputs=0)
     i.post("/v1/funding/step", {"shim_cancel": {"pending_chan_id": base64.b64encode(pid).decode()}})
     try:
         next_message(stream, 30)
-        ended = "stream went on"
+        ended, stream_ended = "stream went on", False
     except RuntimeError as e:
-        ended = str(e)[:160]
-    pending = i.cli("pendingchannels").get("pending_open_channels", [])
-    report("S1.shim-cancel-before-verify", "PASS" if not pending else "FAIL", f"{ended}; I pending={len(pending)}")
+        ended, stream_ended = str(e)[:160], True
+    try:
+        lab.verify(i, pid, psbt)
+        gone, verify = False, "verify accepted"
+    except RuntimeError as e:
+        gone, verify = True, f"verify refused: {str(e)[:120]}"
+    report("S1.shim-cancel-before-verify", "PASS" if stream_ended and gone else "FAIL", f"{ended}; {verify}")
 
 
 def pending_points(node):
     return {p["channel"]["channel_point"] for p in node.cli("pendingchannels").get("pending_open_channels", [])}
 
 
+def funding_point(lab, psbt, address):
+    """The outpoint `psbt` pays to the channel's funding `address`: its unsigned transaction's txid is the
+    funding txid, as finalizing adds only witnesses."""
+    tx = lab.core.call("decodepsbt", psbt)["tx"]
+    index = [o["n"] for o in tx["vout"] if o["scriptPubKey"].get("address") == address]
+    if len(index) != 1:
+        raise RuntimeError(f"the PSBT pays the funding address {len(index)} times, not once")
+    return f"{tx['txid']}:{index[0]}"
+
+
 def scenario_abandon(lab, i, s):
-    before = pending_points(i)
-    stream, pid, psbt, _ = lab.open_psbt(i, s, private=True, ctype=TAPROOT, extra_outputs=0)
+    _, pid, psbt, address = lab.open_psbt(i, s, private=True, ctype=TAPROOT, extra_outputs=0)
     lab.verify(i, pid, psbt)
-    time.sleep(3)
-    # Only the channel this probe opened: another scenario's may still be pending on I.
-    new = sorted(pending_points(i) - before)
-    if len(new) != 1:
-        report("S1.abandon-after-verify", "FAIL", f"{len(new)} new pending channel(s) after verify, not one")
+    # This probe's own channel, by the outpoint its PSBT funds: another scenario's may still be pending on I,
+    # and is never touched. If this one does not show up, nothing is abandoned.
+    point = funding_point(lab, psbt, address)
+    try:
+        drive.wait_for("this probe's pending channel", lambda: point in pending_points(i), 30, 1)
+    except RuntimeError:
+        report("S1.abandon-after-verify", "FAIL", f"{point} never pending on I: nothing abandoned")
         return
-    point = new[0]
     txid, index = point.split(":")
     tried = []
     try:  # the RPC field vortex-ng's draft names; lncli has no flag for it
