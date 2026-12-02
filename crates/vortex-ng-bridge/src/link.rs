@@ -17,8 +17,8 @@ use crate::frame::{Close, Frame, KIND_FRAME};
 pub const FRAME_TTL: u64 = 600;
 /// Most frames held back waiting for a missing one.
 pub const MAX_HELD: usize = 64;
-/// How far ahead of the next expected frame a sequence number may be.
-const MAX_AHEAD: u64 = 10_000;
+/// How far ahead of the next expected frame a sequence number may be: no further than the frames held.
+const MAX_AHEAD: u64 = MAX_HELD as u64;
 /// Longest line put together from pieces, bytes: what a directory forwards at most.
 pub const MAX_JOINED: usize = wire::MAX_RECEIVE_LINE;
 
@@ -99,8 +99,8 @@ pub fn open_frame(recipient: &Keys, wrap: &Event) -> Result<Received, Close> {
 #[derive(Debug)]
 pub struct Reorder {
     next: u64,
-    held: BTreeMap<u64, Frame>,
-    waiting_since: Option<Instant>,
+    /// Frames ahead of `next`, with when each came.
+    held: BTreeMap<u64, (Frame, Instant)>,
 }
 
 impl Reorder {
@@ -109,7 +109,6 @@ impl Reorder {
         Reorder {
             next,
             held: BTreeMap::new(),
-            waiting_since: None,
         }
     }
 
@@ -123,28 +122,22 @@ impl Reorder {
             if self.held.len() >= MAX_HELD || frame.n - self.next > MAX_AHEAD {
                 return Err(Close::Gap);
             }
-            self.held.insert(frame.n, frame);
-            self.waiting_since.get_or_insert_with(Instant::now);
+            self.held.insert(frame.n, (frame, Instant::now()));
             return Ok(Vec::new());
         }
         let mut ready = vec![frame];
         self.next += 1;
-        while let Some(frame) = self.held.remove(&self.next) {
+        while let Some((frame, _)) = self.held.remove(&self.next) {
             ready.push(frame);
             self.next += 1;
         }
-        self.waiting_since = if self.held.is_empty() {
-            None
-        } else {
-            Some(Instant::now())
-        };
         Ok(ready)
     }
 
-    /// Whether a missing frame has been waited for longer than `limit`.
+    /// Whether a frame has been held for longer than `limit`: a frame before it stayed missing that long,
+    /// whatever came in order meanwhile.
     pub fn stalled(&self, limit: Duration) -> bool {
-        self.waiting_since
-            .is_some_and(|since| since.elapsed() > limit)
+        self.held.values().any(|(_, came)| came.elapsed() > limit)
     }
 }
 
@@ -240,11 +233,17 @@ impl Bucket {
 
     /// Take `amount`; false (taking nothing) if the bucket does not hold it.
     pub fn take(&mut self, amount: f64) -> bool {
+        self.take_keeping(amount, 0.0)
+    }
+
+    /// Take `amount` only if `keep` (a share of the capacity, 0 to 1) is left after it: what can wait is
+    /// dropped first.
+    pub fn take_keeping(&mut self, amount: f64, keep: f64) -> bool {
         let now = Instant::now();
         self.tokens = (self.tokens + now.duration_since(self.last).as_secs_f64() * self.per_second)
             .min(self.capacity);
         self.last = now;
-        if self.tokens < amount {
+        if self.tokens - amount < self.capacity * keep {
             return false;
         }
         self.tokens -= amount;

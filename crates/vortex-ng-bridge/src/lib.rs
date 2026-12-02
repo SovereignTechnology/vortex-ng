@@ -12,8 +12,9 @@
 //! network, `NOT-SERVING-ONION`), one nick-authentication proof after a challenge, and private and public
 //! lines in the session's own nick; from the directory, private and public lines, its handshake and the
 //! nick-authentication challenge and result. It answers the directory's pings itself and never forwards peer
-//! lists. It opens a session only for a directory it announced, answers only on its own relays, asks for
-//! proof of work (NIP-13) on `open`, and enforces the limits it announces.
+//! lists. It opens a session only for a directory it announced, answers only on its own relays, keeps no state
+//! and sends nothing for an `open` that does not carry the proof of work (NIP-13) it asks, and enforces the
+//! limits it announces.
 //!
 //! The bridge sees what a directory sees about its clients' nicks, plus their relay sets and the timing of
 //! their Nostr traffic; it does not see their IP addresses, and the encrypted steps of a round stay
@@ -37,8 +38,8 @@ pub const KEEPALIVE: Duration = Duration::from_secs(45);
 pub const IDLE: Duration = Duration::from_secs(180);
 /// How long either end waits for a missing frame (`gap`).
 pub const GAP_WAIT: Duration = Duration::from_secs(30);
-/// The longest a session lasts.
-pub const MAX_SESSION: Duration = Duration::from_secs(24 * 3_600);
+/// The longest a session lasts: then the client pays for a new one.
+pub const MAX_SESSION: Duration = Duration::from_secs(6 * 3_600);
 
 /// What a bridge enforces, and announces.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,12 +48,15 @@ pub struct Limits {
     pub sessions: usize,
     /// Sessions per directory.
     pub per_directory: usize,
-    /// Sessions waiting for `open` (not announced).
-    pub pending: usize,
-    /// Lines a session's client may send per minute (bursts of twice that).
+    /// Lines a session's client may send per minute (bursts of twice that), and the most the bridge sends it
+    /// from the directory.
     pub lines_per_min: u32,
-    /// Bytes a session's client may send per minute (bursts of twice that).
+    /// Bytes a session's client may send per minute (bursts of twice that), and the most the bridge sends it
+    /// from the directory.
     pub bytes_per_min: u32,
+    /// Public lines the bridge passes to all its clients together per minute: each one goes to every session
+    /// on that directory (not announced).
+    pub public_per_min: u32,
 }
 
 impl Default for Limits {
@@ -60,9 +64,9 @@ impl Default for Limits {
         Limits {
             sessions: 200,
             per_directory: 100,
-            pending: 32,
             lines_per_min: 120,
             bytes_per_min: 200_000,
+            public_per_min: 600,
         }
     }
 }
@@ -84,9 +88,9 @@ impl Limits {
         let mut limits = Limits {
             sessions: 0,
             per_directory: usize::MAX,
-            pending: Limits::default().pending,
             lines_per_min: 0,
             bytes_per_min: 0,
+            public_per_min: Limits::default().public_per_min,
         };
         for part in parts {
             let (name, value) = part.as_ref().split_once('=')?;

@@ -9,32 +9,40 @@ use vortex_ng_core::bitcoin::secp256k1::{PublicKey, Secp256k1};
 use vortex_ng_core::nick::{NickIdentity, nick_matches_pubkey};
 use vortex_ng_core::sigmsg;
 
-/// What the nick proof signs (the draft's `jm-bridge-open-v1` message).
-pub fn open_message(
-    nonce: &str,
-    bridge: &nostr::key::PublicKey,
-    directory: &str,
-    network: &str,
-    nick: &str,
-    pubkey: &str,
-) -> String {
+/// What an `open` binds its nick proof to: the session that carries it, when, and where it leads.
+#[derive(Clone, Copy, Debug)]
+pub struct OpenTerms<'a> {
+    /// The session's tunnel key (the seal's signer).
+    pub tunnel: &'a nostr::key::PublicKey,
+    /// The session id.
+    pub session: &'a str,
+    /// The `open` rumor's `created_at`.
+    pub dated: u64,
+    /// The bridge key.
+    pub bridge: &'a nostr::key::PublicKey,
+    /// The directory's location string.
+    pub directory: &'a str,
+    /// The network.
+    pub network: &'a str,
+}
+
+/// What the nick proof signs (the draft's `jm-bridge-open-v2` message).
+pub fn open_message(terms: &OpenTerms<'_>, nick: &str, pubkey: &str) -> String {
     format!(
-        "jm-bridge-open-v1|{nonce}|{}|{directory}|{network}|{nick}|{pubkey}",
-        bridge.to_hex()
+        "jm-bridge-open-v2|{}|{}|{}|{}|{}|{}|{nick}|{pubkey}",
+        terms.tunnel.to_hex(),
+        terms.session,
+        terms.dated,
+        terms.bridge.to_hex(),
+        terms.directory,
+        terms.network,
     )
 }
 
-/// `identity`'s proof for a session to `directory` on `network` through `bridge`, against `nonce`: its
-/// compressed public key (hex) and the signature (base64).
-pub fn prove(
-    identity: &NickIdentity,
-    nonce: &str,
-    bridge: &nostr::key::PublicKey,
-    directory: &str,
-    network: &str,
-) -> (String, String) {
+/// `identity`'s proof for a session on `terms`: its compressed public key (hex) and the signature (base64).
+pub fn prove(identity: &NickIdentity, terms: &OpenTerms<'_>) -> (String, String) {
     let pubkey = identity.public().serialize().to_lower_hex_string();
-    let message = open_message(nonce, bridge, directory, network, identity.nick(), &pubkey);
+    let message = open_message(terms, identity.nick(), &pubkey);
     let signature = sigmsg::sign(
         &Secp256k1::signing_only(),
         message.as_bytes(),
@@ -43,16 +51,9 @@ pub fn prove(
     (pubkey, signature)
 }
 
-/// Whether `proof` shows that whoever sent it holds the key of `nick`, which is the nick of `pubkey`.
-pub fn check_proof(
-    nonce: &str,
-    bridge: &nostr::key::PublicKey,
-    directory: &str,
-    network: &str,
-    nick: &str,
-    pubkey: &str,
-    proof: &str,
-) -> bool {
+/// Whether `proof` shows that whoever sent it holds the key of `nick`, which is the nick of `pubkey`, for a
+/// session on `terms`.
+pub fn check_proof(terms: &OpenTerms<'_>, nick: &str, pubkey: &str, proof: &str) -> bool {
     let Ok(bytes) = <[u8; 33]>::from_hex(pubkey) else {
         return false;
     };
@@ -62,7 +63,7 @@ pub fn check_proof(
     if !nick_matches_pubkey(nick, &key) {
         return false;
     }
-    let message = open_message(nonce, bridge, directory, network, nick, pubkey);
+    let message = open_message(terms, nick, pubkey);
     sigmsg::verify(
         &Secp256k1::verification_only(),
         message.as_bytes(),
@@ -71,8 +72,8 @@ pub fn check_proof(
     )
 }
 
-/// `rumor` with a `nonce` tag that gives its id at least `bits` leading zero bits (NIP-13). Blocking: run it
-/// off the async workers.
+/// `rumor` with a `nonce` tag that gives its id at least `bits` leading zero bits (NIP-13). Blocking and not
+/// cancellable: the tunnel mines with `mine_async`, which stops when dropped.
 pub fn mine(rumor: UnsignedEvent, bits: u8) -> UnsignedEvent {
     match NonZeroU8::new(bits) {
         None => rumor,

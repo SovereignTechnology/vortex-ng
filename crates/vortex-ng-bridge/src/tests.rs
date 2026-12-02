@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::StreamExt;
-use nostr::prelude::{EventId, Filter, Keys, Kind};
+use nostr::prelude::{EventId, Filter, Keys, Kind, Tag, UnsignedEvent};
 use nostr_sdk::prelude::{Client, ClientNotification, MockRelay};
 use vortex_ng_channel::socks::Outbound;
 use vortex_ng_channel::{Channel, Incoming, Next};
@@ -20,7 +20,7 @@ use vortex_ng_onion::wire::{self, HANDSHAKE, PRIVMSG};
 use vortex_ng_onion::{OnionChannel, OnionConfig, PeerPolicy, Serve};
 
 use crate::Limits;
-use crate::admit::{check_proof, mine, prove, work};
+use crate::admit::{OpenTerms, check_proof, mine, prove, work};
 use crate::announce::{AnnouncedDirectory, announcement_event, read_announcement};
 use crate::frame::{Admission, Body, Close, Frame, MAX_PIECE_COST, pieces};
 use crate::link::{Joiner, Reorder, frame_rumor, open_frame, random_hex, wrap_frame};
@@ -85,16 +85,10 @@ async fn until(what: &str, check: impl Fn() -> bool) {
 fn every_frame_reads_back_as_written() {
     let session = random_hex(16);
     let bodies = [
-        Body::Hello {
+        Body::Open {
             relays: vec!["wss://relay.example".into()],
             directory: "abc.onion:5222".into(),
             network: "signet".into(),
-        },
-        Body::Challenge {
-            nonce: random_hex(32),
-            admission: Admission::Pow(24),
-        },
-        Body::Open {
             nick: "J5abcdefghijklmn".into(),
             pubkey: "02".repeat(33),
             proof: "c2lnbmF0dXJl".into(),
@@ -127,15 +121,18 @@ fn malformed_frames_are_invalid() {
         format!(r#"{{"frame":"wire","s":"{s}","n":0,"type":"685","line":"x"}}"#),
         format!(r#"{{"frame":"wire","s":"{s}","n":0,"type":685,"line":"x","more":1}}"#),
         format!(
-            r#"{{"frame":"challenge","s":"{s}","n":0,"nonce":"{}","admission":["pow","08"]}}"#,
-            "a".repeat(64)
+            r#"{{"frame":"open","s":"{s}","n":0,"relays":["wss://a","wss://b","wss://c","wss://d","wss://e","wss://f"],"directory":"x:1","network":"regtest","nick":"J5a","pubkey":"{key}","proof":"p","admission":"pow"}}"#,
+            key = "02".repeat(33)
         ),
         format!(
-            r#"{{"frame":"hello","s":"{s}","n":0,"relays":["wss://a","wss://b","wss://c","wss://d","wss://e","wss://f"],"directory":"x:1","network":"regtest"}}"#
+            r#"{{"frame":"open","s":"{s}","n":0,"relays":["https://a"],"directory":"x:1","network":"regtest","nick":"J5a","pubkey":"{key}","proof":"p","admission":"pow"}}"#,
+            key = "02".repeat(33)
         ),
         format!(
-            r#"{{"frame":"hello","s":"{s}","n":0,"relays":["https://a"],"directory":"x:1","network":"regtest"}}"#
+            r#"{{"frame":"open","s":"{s}","n":0,"relays":["wss://a"],"directory":"x:1","network":"regtest","nick":"J5-a","pubkey":"{key}","proof":"p","admission":"pow"}}"#,
+            key = "02".repeat(33)
         ),
+        format!(r#"{{"frame":"hello","s":"{s}","n":0}}"#),
     ] {
         assert_eq!(Frame::decode(&raw), Err(Close::Invalid), "{raw}");
     }
@@ -197,38 +194,63 @@ fn frames_come_out_in_order_once_and_a_lasting_gap_shows() {
     assert!(reorder.push(frame(5)).unwrap().is_empty());
     std::thread::sleep(Duration::from_millis(5));
     assert!(reorder.stalled(Duration::from_millis(1)));
-    assert_eq!(reorder.push(frame(1_000_000)), Err(Close::Gap));
+    // Frames that keep coming in order do not hide one held back behind a gap.
+    assert_eq!(reorder.push(frame(4)).unwrap().len(), 2);
+    assert!(!reorder.stalled(Duration::ZERO));
+    assert!(reorder.push(frame(8)).unwrap().is_empty());
+    std::thread::sleep(Duration::from_millis(5));
+    assert_eq!(reorder.push(frame(6)).unwrap().len(), 1);
+    assert!(reorder.stalled(Duration::from_millis(1)));
+    // Nothing is held further ahead than the frames that can be held.
+    assert_eq!(reorder.push(frame(7 + 65)), Err(Close::Gap));
 }
 
 #[test]
-fn the_nick_proof_binds_the_nonce_the_bridge_and_the_directory() {
+fn the_nick_proof_binds_the_session_its_date_the_bridge_and_the_directory() {
     let identity = NickIdentity::generate();
-    let bridge = Keys::generate().public_key();
-    let nonce = random_hex(32);
-    let (pubkey, proof) = prove(&identity, &nonce, &bridge, "dir:5222", NETWORK);
-    let check = |nonce: &str, bridge: &nostr::key::PublicKey, directory: &str, nick: &str| {
-        check_proof(nonce, bridge, directory, NETWORK, nick, &pubkey, &proof)
+    let (tunnel, bridge) = (Keys::generate().public_key(), Keys::generate().public_key());
+    let (session, other_key) = (random_hex(16), Keys::generate().public_key());
+    let terms = OpenTerms {
+        tunnel: &tunnel,
+        session: &session,
+        dated: 1_800_000_000,
+        bridge: &bridge,
+        directory: "dir:5222",
+        network: NETWORK,
     };
-    assert!(check(&nonce, &bridge, "dir:5222", identity.nick()));
-    assert!(!check(
-        &random_hex(32),
-        &bridge,
-        "dir:5222",
-        identity.nick()
-    ));
-    assert!(!check(
-        &nonce,
-        &Keys::generate().public_key(),
-        "dir:5222",
-        identity.nick()
-    ));
-    assert!(!check(&nonce, &bridge, "other:5222", identity.nick()));
-    assert!(!check(
-        &nonce,
-        &bridge,
-        "dir:5222",
-        NickIdentity::generate().nick()
-    ));
+    let (pubkey, proof) = prove(&identity, &terms);
+    let check = |terms: &OpenTerms<'_>, nick: &str| check_proof(terms, nick, &pubkey, &proof);
+    assert!(check(&terms, identity.nick()));
+    let other_session = random_hex(16);
+    for changed in [
+        OpenTerms {
+            tunnel: &other_key,
+            ..terms
+        },
+        OpenTerms {
+            session: &other_session,
+            ..terms
+        },
+        OpenTerms {
+            dated: terms.dated + 1,
+            ..terms
+        },
+        OpenTerms {
+            bridge: &other_key,
+            ..terms
+        },
+        OpenTerms {
+            directory: "other:5222",
+            ..terms
+        },
+        OpenTerms {
+            network: "signet",
+            ..terms
+        },
+    ] {
+        assert!(!check(&changed, identity.nick()), "{changed:?}");
+    }
+    assert!(!check(&terms, NickIdentity::generate().nick()));
 }
 
 #[test]
@@ -256,7 +278,8 @@ fn mined_rumors_carry_the_work_and_announcements_read_back() {
     };
     let event = announcement_event(&keys, &announcement, now).unwrap();
     let mut read = read_announcement(&event, "signet", now).unwrap();
-    read.limits.pending = announcement.limits.pending;
+    // Not announced.
+    read.limits.public_per_min = announcement.limits.public_per_min;
     assert_eq!(read, announcement);
     assert!(read_announcement(&event, "mainnet", now).is_err());
     assert!(read_announcement(&event, "signet", now + 3_600).is_err());
@@ -368,6 +391,8 @@ struct Raw {
     seen: HashSet<EventId>,
     ready: VecDeque<Frame>,
     reorder: Reorder,
+    /// The last rumor sent, to send it again in a new wrap.
+    last: Option<UnsignedEvent>,
 }
 
 impl Raw {
@@ -394,41 +419,44 @@ impl Raw {
             seen: HashSet::new(),
             ready: VecDeque::new(),
             reorder: Reorder::new(0),
+            last: None,
         }
     }
 
-    /// Send `body` as the next frame, with exactly `bits` of work or, with `below`, less than that.
-    async fn send(&mut self, body: Body, bits: u8, below: bool) {
+    /// Send `body` as the next frame, dated `dated`, with exactly `bits` of work or, with `below`, less.
+    async fn send_dated(&mut self, body: Body, bits: u8, below: bool, dated: u64) {
         let frame = Frame::new(&self.session, self.n, body);
         self.n += 1;
-        let rumor = loop {
-            let rumor = frame_rumor(&self.keys, &self.bridge, &frame, unix_now());
-            let rumor = if below { rumor } else { mine(rumor, bits) };
-            if !below || work(&rumor) < bits {
-                break rumor;
+        let mut rumor = frame_rumor(&self.keys, &self.bridge, &frame, dated);
+        if below {
+            // A tag the bridge ignores, changed until the id falls short.
+            let mut i = 0u32;
+            while work(&rumor) >= bits {
+                i += 1;
+                rumor = frame_rumor(&self.keys, &self.bridge, &frame, dated);
+                rumor.tags.push(Tag::parse(["x", &i.to_string()]).unwrap());
             }
-            tokio::time::sleep(Duration::from_millis(1_100)).await;
-        };
+        } else {
+            rumor = mine(rumor, bits);
+        }
+        self.last = Some(rumor);
+        self.resend().await;
+    }
+
+    async fn send(&mut self, body: Body) {
+        self.send_dated(body, 0, false, unix_now()).await;
+    }
+
+    /// The last rumor again, in a new gift wrap.
+    async fn resend(&mut self) {
+        let rumor = self.last.clone().unwrap();
         let wrap = wrap_frame(&self.keys, &self.bridge, &rumor, unix_now()).unwrap();
         self.client.send_event(&wrap).await.unwrap();
     }
 
-    async fn hello(&mut self, directory: &str) {
-        let relays = vec![self.relay.clone()];
-        self.send(
-            Body::Hello {
-                relays,
-                directory: directory.into(),
-                network: NETWORK.into(),
-            },
-            0,
-            false,
-        )
-        .await;
-    }
-
-    async fn next(&mut self) -> Body {
-        tokio::time::timeout(WAIT, async {
+    /// The bridge's next frame within `wait`, if any.
+    async fn within(&mut self, wait: Duration) -> Option<Body> {
+        tokio::time::timeout(wait, async {
             loop {
                 if let Some(frame) = self.ready.pop_front() {
                     return frame.body;
@@ -450,46 +478,70 @@ impl Raw {
             }
         })
         .await
-        .expect("a frame from the bridge")
+        .ok()
     }
 
-    /// `hello`, then `open` for `identity` with `bits` of work: what the bridge answered to `open`.
-    async fn open(
+    async fn next(&mut self) -> Body {
+        self.within(WAIT).await.expect("a frame from the bridge")
+    }
+
+    /// No frame from the bridge for a few seconds.
+    async fn silence(&mut self) -> bool {
+        self.within(Duration::from_secs(3)).await.is_none()
+    }
+
+    /// Send `open` for `identity`, as `as_nick`, dated `dated`, with `bits` of work (less, with `below`).
+    async fn send_open(
         &mut self,
         directory: &str,
         identity: &NickIdentity,
+        as_nick: &str,
         bits: u8,
         below: bool,
-    ) -> Body {
-        self.hello(directory).await;
-        let Body::Challenge { nonce, .. } = self.next().await else {
-            panic!("a challenge")
+        dated: u64,
+    ) {
+        let tunnel = self.keys.public_key();
+        let terms = OpenTerms {
+            tunnel: &tunnel,
+            session: &self.session,
+            dated,
+            bridge: &self.bridge,
+            directory,
+            network: NETWORK,
         };
-        let (pubkey, proof) = prove(identity, &nonce, &self.bridge, directory, NETWORK);
-        self.send(
-            Body::Open {
-                nick: identity.nick().into(),
-                pubkey,
-                proof,
-                admission: "pow".into(),
-            },
+        let (pubkey, proof) = prove(identity, &terms);
+        let open = Body::Open {
+            relays: vec![self.relay.clone()],
+            directory: directory.into(),
+            network: NETWORK.into(),
+            nick: as_nick.into(),
+            pubkey,
+            proof,
+            admission: "pow".into(),
+        };
+        self.send_dated(open, bits, below, dated).await;
+    }
+
+    /// `open` for `identity` with `bits` of work, now: what the bridge answered.
+    async fn open(&mut self, directory: &str, identity: &NickIdentity, bits: u8) -> Body {
+        self.send_open(
+            directory,
+            identity,
+            identity.nick(),
             bits,
-            below,
+            false,
+            unix_now(),
         )
         .await;
         self.next().await
     }
 
     async fn wire(&mut self, kind: u64, line: &str) {
-        self.send(
-            Body::Wire {
-                kind,
-                line: line.into(),
-                more: false,
-            },
-            0,
-            false,
-        )
+        self.send(Body::Wire {
+            kind,
+            line: line.into(),
+            more: false,
+        })
         .await;
     }
 }
@@ -502,46 +554,49 @@ async fn the_bridge_refuses_what_the_draft_forbids() {
     let bridge = bridge(&url, &directory, Admission::Pow(12), Timeouts::default()).await;
     let key = bridge.announcement().bridge;
     let here = location(&directory);
-
-    // A directory it did not announce.
-    let mut raw = Raw::connect(&url, key).await;
-    raw.hello("elsewhere.onion:5222").await;
-    assert_eq!(raw.next().await, Body::Close(Close::Refused));
-
-    // Too little work.
     let identity = NickIdentity::generate();
+
+    // A directory it did not announce, paid for: refused. The same `open` again, in a new wrap, is not
+    // answered at all.
     let mut raw = Raw::connect(&url, key).await;
     assert_eq!(
-        raw.open(&here, &identity, 12, true).await,
-        Body::Close(Close::Admission)
+        raw.open("elsewhere.onion:5222", &identity, 12).await,
+        Body::Close(Close::Refused)
     );
+    raw.resend().await;
+    assert!(raw.silence().await, "a replayed open was answered");
+
+    // Too little work, or a date outside the window: no answer, nothing kept.
+    let mut raw = Raw::connect(&url, key).await;
+    raw.send_open(&here, &identity, identity.nick(), 12, true, unix_now())
+        .await;
+    assert!(raw.silence().await, "an unpaid open was answered");
+    let mut raw = Raw::connect(&url, key).await;
+    raw.send_open(
+        &here,
+        &identity,
+        identity.nick(),
+        12,
+        false,
+        unix_now() - 400,
+    )
+    .await;
+    assert!(raw.silence().await, "a stale open was answered");
+    assert_eq!(bridge.sessions(), 0);
 
     // A proof for another nick than the one named.
     let mut raw = Raw::connect(&url, key).await;
-    raw.hello(&here).await;
-    let Body::Challenge { nonce, .. } = raw.next().await else {
-        panic!("a challenge")
-    };
-    let (pubkey, proof) = prove(&identity, &nonce, &key, &here, NETWORK);
-    raw.send(
-        Body::Open {
-            nick: NickIdentity::generate().nick().into(),
-            pubkey,
-            proof,
-            admission: "pow".into(),
-        },
-        12,
-        false,
-    )
-    .await;
+    let other = NickIdentity::generate();
+    raw.send_open(&here, &identity, other.nick(), 12, false, unix_now())
+        .await;
     assert_eq!(raw.next().await, Body::Close(Close::Invalid));
 
     // A session opens; a second one for the same nick does not.
     let mut first = Raw::connect(&url, key).await;
-    assert_eq!(first.open(&here, &identity, 12, false).await, Body::Opened);
+    assert_eq!(first.open(&here, &identity, 12).await, Body::Opened);
     let mut second = Raw::connect(&url, key).await;
     assert_eq!(
-        second.open(&here, &identity, 12, false).await,
+        second.open(&here, &identity, 12).await,
         Body::Close(Close::Refused)
     );
 
@@ -552,9 +607,24 @@ async fn the_bridge_refuses_what_the_draft_forbids() {
     assert_eq!(first.next().await, Body::Close(Close::Invalid));
     until("the refused session closed", || bridge.sessions() == 0).await;
 
+    // ... with no field a handshake does not have.
+    let mut raw = Raw::connect(&url, key).await;
+    assert_eq!(raw.open(&here, &identity, 12).await, Body::Opened);
+    let mut extra: serde_json::Value = serde_json::from_str(&wire::client_handshake(
+        identity.nick(),
+        NETWORK,
+        &["ping"],
+        None,
+    ))
+    .unwrap();
+    extra["onion-location"] = "abc.onion:5222".into();
+    raw.wire(HANDSHAKE, &extra.to_string()).await;
+    assert_eq!(raw.next().await, Body::Close(Close::Invalid));
+    until("the session closed", || bridge.sessions() == 0).await;
+
     // A line in another nick's name never reaches the directory; one in the session's own does.
     let mut raw = Raw::connect(&url, key).await;
-    assert_eq!(raw.open(&here, &identity, 12, false).await, Body::Opened);
+    assert_eq!(raw.open(&here, &identity, 12).await, Body::Opened);
     raw.wire(
         HANDSHAKE,
         &wire::client_handshake(identity.nick(), NETWORK, &["ping"], None),
@@ -564,10 +634,11 @@ async fn the_bridge_refuses_what_the_draft_forbids() {
         panic!("the directory's handshake")
     };
     assert_eq!(kind, wire::DN_HANDSHAKE);
-    let other = NickIdentity::generate();
     let forged = format!("{}!{}!orderbook", other.nick(), identity.nick());
+    let forged_public = format!("{}!PUBLIC!orderbook", other.nick());
     let own = format!("{}!{}!orderbook", identity.nick(), other.nick());
     raw.wire(PRIVMSG, &forged).await;
+    raw.wire(wire::PUBMSG, &forged_public).await;
     raw.wire(PRIVMSG, &own).await;
     until("the session's own line", || {
         directory.received().iter().any(|(_, _, line)| *line == own)
@@ -577,7 +648,7 @@ async fn the_bridge_refuses_what_the_draft_forbids() {
         !directory
             .received()
             .iter()
-            .any(|(_, _, line)| *line == forged)
+            .any(|(_, _, line)| *line == forged || *line == forged_public)
     );
 }
 
@@ -593,11 +664,59 @@ async fn a_silent_client_is_closed() {
     let bridge = bridge(&url, &directory, Admission::None, timeouts).await;
     let mut raw = Raw::connect(&url, bridge.announcement().bridge).await;
     assert_eq!(
-        raw.open(&location(&directory), &NickIdentity::generate(), 0, false)
+        raw.open(&location(&directory), &NickIdentity::generate(), 0)
             .await,
         Body::Opened
     );
     assert_eq!(bridge.sessions(), 1);
     assert_eq!(raw.next().await, Body::Close(Close::Idle));
     until("the idle session closed", || bridge.sessions() == 0).await;
+}
+
+#[tokio::test]
+async fn a_client_that_never_shakes_hands_is_closed() {
+    let relay = MockRelay::run().await.unwrap();
+    let url = relay.url().await.to_string();
+    let directory = TestDirectory::start(NETWORK, None).await;
+    let timeouts = Timeouts {
+        handshake: Duration::from_secs(2),
+        ..Timeouts::default()
+    };
+    let bridge = bridge(&url, &directory, Admission::None, timeouts).await;
+    let mut raw = Raw::connect(&url, bridge.announcement().bridge).await;
+    assert_eq!(
+        raw.open(&location(&directory), &NickIdentity::generate(), 0)
+            .await,
+        Body::Opened
+    );
+    // Alive, but never a handshake: the directory connection is not held for it.
+    raw.send(Body::Keepalive).await;
+    assert_eq!(raw.next().await, Body::Close(Close::Invalid));
+    until("the session closed", || bridge.sessions() == 0).await;
+}
+
+#[tokio::test]
+async fn directories_are_reached_only_on_paths_of_their_own() {
+    let config = |network: &str, directory_outbound: Outbound| BridgeConfig {
+        keys: Keys::generate(),
+        network: network.into(),
+        relays: vec!["wss://relay.example".into()],
+        directories: vec![AnnouncedDirectory {
+            location: "abc.onion:5222".into(),
+            id: None,
+        }],
+        admission: Admission::Pow(8),
+        limits: Limits::default(),
+        relay_outbound: Outbound::Direct,
+        directory_outbound,
+        timeouts: Timeouts::default(),
+    };
+    let proxy = "127.0.0.1:9050".parse().unwrap();
+    for refused in [
+        config("signet", Outbound::Proxy(proxy)),
+        config("signet", Outbound::Direct),
+    ] {
+        let why = Bridge::start(refused).await.unwrap_err();
+        assert!(why.contains("isolates"), "{why}");
+    }
 }

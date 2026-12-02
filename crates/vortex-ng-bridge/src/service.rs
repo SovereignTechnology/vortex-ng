@@ -1,50 +1,68 @@
 //! The bridge: reads frames addressed to its key, opens sessions, and holds one directory connection per
 //! session, passing through only what the draft allows.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures::{Stream, StreamExt};
 use nostr::prelude::{Event, EventId, Filter, Keys, Kind, Timestamp};
 use nostr_sdk::prelude::{Client, ClientNotification};
 use serde_json::Value;
-use tokio::io::BufReader;
-use tokio::sync::mpsc;
+use tokio::io::{AsyncWrite, BufReader};
+use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinHandle;
 use vortex_ng_channel::socks::{NickPath, Outbound};
 use vortex_ng_nostr::client::{relay_client, unix_now};
 use vortex_ng_onion::Directory;
 use vortex_ng_onion::wire::{
-    DN_HANDSHAKE, HANDSHAKE, NICK_AUTH_CHALLENGE, NICK_AUTH_PROOF, NICK_AUTH_RESULT,
+    self, DN_HANDSHAKE, HANDSHAKE, NICK_AUTH_CHALLENGE, NICK_AUTH_PROOF, NICK_AUTH_RESULT,
     NOT_SERVING_ONION, PING, PONG, PRIVMSG, PUBMSG, read_client_hello, read_public_line,
 };
 
 use crate::Limits;
-use crate::admit::{check_proof, work};
+use crate::admit::{OpenTerms, check_proof, work};
 use crate::announce::{AnnouncedDirectory, Announcement, MAX_ANNOUNCE_RELAYS, announcement_event};
 use crate::frame::{Admission, Body, Close, Frame, pieces};
 use crate::link::{
-    Bucket, Joiner, Received, Reorder, frame_rumor, open_frame, random_hex, read_wire_line,
-    wrap_frame, write_wire_line,
+    Bucket, Joiner, Received, Reorder, frame_rumor, open_frame, read_wire_line, wrap_frame,
+    write_wire_line,
 };
 
 /// Frames waiting for one session's task (at most 20,000 bytes each).
 const SESSION_INBOX: usize = 64;
 /// Event ids remembered to drop copies of a wrap from several relays, before the set is reset.
 const SEEN_CAP: usize = 100_000;
-/// How far a `hello`'s rumor may be dated from the bridge's clock, seconds: older ones are replays.
-const HELLO_SKEW: u64 = 300;
+/// How far an `open`'s rumor may be dated from the bridge's clock, seconds. Those within are remembered until
+/// they leave the window, so none is taken twice.
+const OPEN_SKEW: u64 = 300;
+/// Paid `open`s remembered; while this many are, the bridge takes no new one.
+const OPENS_CAP: usize = 100_000;
+/// Answers to `open` on their way to the relays at once; past this one is dropped.
+const REPLIES_IN_FLIGHT: usize = 32;
+/// How long one write to the directory, or one frame to the relays, may take.
+const WRITE_WAIT: Duration = Duration::from_secs(30);
+/// The fields a client handshake may have: one with any other is refused (it is forwarded byte for byte, so
+/// nothing in it can be removed).
+const HANDSHAKE_FIELDS: [&str; 7] = [
+    "app-name",
+    "directory",
+    "location-string",
+    "proto-ver",
+    "features",
+    "nick",
+    "network",
+];
 
 /// How long the bridge waits for things.
 #[derive(Clone, Copy, Debug)]
 pub struct Timeouts {
     /// For its relays, and for a directory connection.
     pub connect: Duration,
-    /// For `open` after its `challenge`.
-    pub pending: Duration,
+    /// For the client's handshake after `opened`.
+    pub handshake: Duration,
     /// For a frame from a client before closing its session (`idle`).
     pub idle: Duration,
     /// For a missing frame (`gap`).
@@ -59,7 +77,7 @@ impl Default for Timeouts {
     fn default() -> Timeouts {
         Timeouts {
             connect: Duration::from_secs(60),
-            pending: Duration::from_secs(60),
+            handshake: Duration::from_secs(30),
             idle: crate::IDLE,
             gap: crate::GAP_WAIT,
             session: crate::MAX_SESSION,
@@ -85,7 +103,8 @@ pub struct BridgeConfig {
     pub limits: Limits,
     /// How it reaches its relays.
     pub relay_outbound: Outbound,
-    /// How it reaches directories (a Tor daemon), one path per session.
+    /// How it reaches directories, one path per session: through a proxy that isolates streams (a Tor
+    /// daemon's SOCKS port) or in-process Tor; directly only on regtest.
     pub directory_outbound: Outbound,
     /// How long it waits.
     pub timeouts: Timeouts,
@@ -134,6 +153,15 @@ impl Bridge {
         if directories.is_empty() {
             return Err("at least one directory".into());
         }
+        // A path shared by all sessions would let a directory link every nick the bridge carries.
+        let isolating = match &config.directory_outbound {
+            Outbound::Direct => config.network == "regtest",
+            Outbound::Proxy(_) => false,
+            _ => true,
+        };
+        if !isolating {
+            return Err("directories are reached through a proxy that isolates each session (directly only on regtest)".into());
+        }
         let path = config
             .relay_outbound
             .path()
@@ -154,7 +182,7 @@ impl Bridge {
                 Filter::new()
                     .kind(Kind::GiftWrap)
                     .pubkey(config.keys.public_key())
-                    .since(Timestamp::from_secs(started.saturating_sub(HELLO_SKEW))),
+                    .since(Timestamp::from_secs(started.saturating_sub(OPEN_SKEW))),
             ])
             .await
             .map_err(|e| e.to_string())?;
@@ -174,6 +202,7 @@ impl Bridge {
         }
         let live = Arc::new(AtomicUsize::new(0));
         let (ended_tx, ended) = mpsc::channel(64);
+        let public_per_min = config.limits.public_per_min;
         let hub = Hub {
             config,
             directories,
@@ -184,6 +213,10 @@ impl Bridge {
             nicks: HashSet::new(),
             per_directory: HashMap::new(),
             seen: HashSet::new(),
+            opens: HashSet::new(),
+            opens_by_age: VecDeque::new(),
+            replies: Arc::new(Semaphore::new(REPLIES_IN_FLIGHT)),
+            public: Arc::new(Mutex::new(Bucket::new(public_per_min))),
             live: Arc::clone(&live),
             ended_tx,
             announcement: announcement.clone(),
@@ -210,20 +243,11 @@ impl Bridge {
 
 type SessionKey = (nostr::key::PublicKey, String);
 
-enum Entry {
-    /// `challenge` sent, waiting for `open`.
-    Pending {
-        nonce: String,
-        directory: usize,
-        relays: Vec<String>,
-        since: Instant,
-    },
-    /// Opened: frames go to its task.
-    Live {
-        frames: mpsc::Sender<Frame>,
-        nick: String,
-        directory: usize,
-    },
+/// An open session: its frames go to its task.
+struct Live {
+    frames: mpsc::Sender<Frame>,
+    nick: String,
+    directory: usize,
 }
 
 /// The bridge's main task: one relay connection, every session's state.
@@ -233,12 +257,19 @@ struct Hub {
     client: Client,
     _path: NickPath,
     notifications: Pin<Box<dyn Stream<Item = ClientNotification> + Send>>,
-    sessions: HashMap<SessionKey, Entry>,
+    sessions: HashMap<SessionKey, Live>,
     /// (directory, nick) with an open session.
     nicks: HashSet<(usize, String)>,
     /// Sessions per directory.
     per_directory: HashMap<usize, usize>,
     seen: HashSet<EventId>,
+    /// The rumor ids of paid `open`s still within [`OPEN_SKEW`], and when each leaves it.
+    opens: HashSet<EventId>,
+    opens_by_age: VecDeque<(u64, EventId)>,
+    /// Answers to `open` on their way.
+    replies: Arc<Semaphore>,
+    /// Public lines passed to all sessions together.
+    public: Arc<Mutex<Bucket>>,
     live: Arc<AtomicUsize>,
     ended_tx: mpsc::Sender<SessionKey>,
     announcement: Announcement,
@@ -259,10 +290,12 @@ async fn send_frame(
     let frame = Frame::new(session, n, body);
     let rumor = frame_rumor(keys, to, &frame, now);
     let wrap = wrap_frame(keys, to, &rumor, now)?;
-    let out = client
+    let sending = client
         .send_event(&wrap)
-        .to(relays.iter().map(String::as_str))
+        .to(relays.iter().map(String::as_str));
+    let out = tokio::time::timeout(WRITE_WAIT, sending)
         .await
+        .map_err(|_| "the relays did not answer".to_string())?
         .map_err(|e| e.to_string())?;
     if out.success.is_empty() {
         return Err("no relay took the frame".into());
@@ -290,18 +323,16 @@ impl Hub {
         }
     }
 
-    /// Answer `body` as frame `n` without waiting for the relays.
-    fn reply(
-        &self,
-        to: nostr::key::PublicKey,
-        relays: Vec<String>,
-        session: String,
-        n: u64,
-        body: Body,
-    ) {
+    /// Answer an `open` with `body` (frame 0) without waiting for the relays. Dropped when too many answers
+    /// are on their way already.
+    fn reply(&self, to: nostr::key::PublicKey, relays: Vec<String>, session: String, body: Body) {
+        let Ok(permit) = Arc::clone(&self.replies).try_acquire_owned() else {
+            return;
+        };
         let (client, keys) = (self.client.clone(), self.config.keys.clone());
         tokio::spawn(async move {
-            let _ = send_frame(&client, &keys, &to, &relays, &session, n, body).await;
+            let _ = send_frame(&client, &keys, &to, &relays, &session, 0, body).await;
+            drop(permit);
         });
     }
 
@@ -320,78 +351,21 @@ impl Hub {
         };
         let key = (received.sender, received.frame.session.clone());
         match self.sessions.get(&key) {
-            None => self.hello(key, &received),
-            Some(Entry::Pending { .. }) => self.open(key, &received),
-            Some(Entry::Live { frames, .. }) => {
-                // A full queue drops the frame: the session then closes with `gap`.
-                let _ = frames.try_send(received.frame);
+            // A full queue drops the frame: the session then closes with `gap`.
+            Some(live) => {
+                let _ = live.frames.try_send(received.frame);
             }
+            None => self.open(key, &received),
         }
     }
 
-    /// A new session's `hello`.
-    fn hello(&mut self, key: SessionKey, received: &Received) {
-        let Body::Hello {
+    /// A new session's `open`. Until it is paid, dated within [`OPEN_SKEW`], new, and names only the bridge's
+    /// relays, the bridge keeps nothing and sends nothing: answering for free would let anyone make it work.
+    fn open(&mut self, key: SessionKey, received: &Received) {
+        let Body::Open {
             relays,
             directory,
             network,
-        } = &received.frame.body
-        else {
-            return;
-        };
-        let now = unix_now();
-        let dated = received.rumor.created_at.as_secs();
-        if received.frame.n != 0 || dated + HELLO_SKEW < now || dated > now + HELLO_SKEW {
-            return;
-        }
-        // Answers go only to the bridge's own relays: it never connects where a client points it.
-        if !relays.iter().all(|r| self.config.relays.contains(r)) {
-            return;
-        }
-        let mut set = relays.clone();
-        set.sort();
-        set.dedup();
-        let index = self
-            .config
-            .directories
-            .iter()
-            .position(|d| &d.location == directory);
-        let limits = &self.config.limits;
-        let pending = self
-            .sessions
-            .values()
-            .filter(|e| matches!(e, Entry::Pending { .. }))
-            .count();
-        let refused = index.is_none()
-            || *network != self.config.network
-            || self.sessions.len() >= limits.sessions
-            || pending >= limits.pending
-            || index.is_some_and(|i| {
-                self.per_directory.get(&i).copied().unwrap_or(0) >= limits.per_directory
-            });
-        match index {
-            Some(index) if !refused => {
-                let nonce = random_hex(32);
-                *self.per_directory.entry(index).or_default() += 1;
-                self.sessions.insert(
-                    key.clone(),
-                    Entry::Pending {
-                        nonce: nonce.clone(),
-                        directory: index,
-                        relays: set.clone(),
-                        since: Instant::now(),
-                    },
-                );
-                let admission = self.config.admission;
-                self.reply(key.0, set, key.1, 0, Body::Challenge { nonce, admission });
-            }
-            _ => self.reply(key.0, set, key.1, 0, Body::Close(Close::Refused)),
-        }
-    }
-
-    /// A pending session's `open`.
-    fn open(&mut self, key: SessionKey, received: &Received) {
-        let Body::Open {
             nick,
             pubkey,
             proof,
@@ -400,56 +374,76 @@ impl Hub {
         else {
             return;
         };
-        if received.frame.n != 1 {
+        if received.frame.n != 0 {
             return;
         }
-        let Some(Entry::Pending {
-            nonce,
-            directory,
-            relays,
-            ..
-        }) = self.sessions.get(&key)
-        else {
-            return;
-        };
-        let (directory, relays) = (*directory, relays.clone());
-        let location = self.config.directories[directory].location.clone();
         let paid = match self.config.admission {
             Admission::Pow(bits) => admission == "pow" && work(&received.rumor) >= bits,
             Admission::None => true,
             // No token is accepted yet.
             Admission::Token => false,
         };
-        let close = if !paid {
-            Some(Close::Admission)
-        } else if !check_proof(
-            nonce,
-            &self.config.keys.public_key(),
-            &location,
-            &self.config.network,
-            nick,
-            pubkey,
-            proof,
-        ) {
+        let dated = received.rumor.created_at.as_secs();
+        // Answers go only to the bridge's own relays: it never connects where a client points it.
+        if !paid
+            || unix_now().abs_diff(dated) > OPEN_SKEW
+            || !relays.iter().all(|r| self.config.relays.contains(r))
+            || self.opens.len() >= OPENS_CAP
+        {
+            return;
+        }
+        let rumor = received.rumor.compute_id();
+        if !self.opens.insert(rumor) {
+            return;
+        }
+        self.opens_by_age.push_back((dated + OPEN_SKEW, rumor));
+        let mut set = relays.clone();
+        set.sort();
+        set.dedup();
+        let index = self
+            .config
+            .directories
+            .iter()
+            .position(|d| &d.location == directory)
+            .filter(|_| *network == self.config.network);
+        let Some(index) = index else {
+            self.reply(key.0, set, key.1, Body::Close(Close::Refused));
+            return;
+        };
+        let limits = &self.config.limits;
+        let full = self.sessions.len() >= limits.sessions
+            || self.per_directory.get(&index).copied().unwrap_or(0) >= limits.per_directory;
+        let bridge = self.config.keys.public_key();
+        let terms = OpenTerms {
+            tunnel: &key.0,
+            session: &key.1,
+            dated,
+            bridge: &bridge,
+            directory,
+            network,
+        };
+        let close = if full {
+            Some(Close::Refused)
+        } else if !check_proof(&terms, nick, pubkey, proof) {
             Some(Close::Invalid)
-        } else if self.nicks.contains(&(directory, nick.clone())) {
+        } else if self.nicks.contains(&(index, nick.clone())) {
             Some(Close::Refused)
         } else {
             None
         };
         if let Some(close) = close {
-            self.end(&key);
-            self.reply(key.0, relays, key.1, 1, Body::Close(close));
+            self.reply(key.0, set, key.1, Body::Close(close));
             return;
         }
         let (frames_tx, frames) = mpsc::channel(SESSION_INBOX);
-        self.nicks.insert((directory, nick.clone()));
+        self.nicks.insert((index, nick.clone()));
+        *self.per_directory.entry(index).or_default() += 1;
         self.sessions.insert(
             key.clone(),
-            Entry::Live {
+            Live {
                 frames: frames_tx,
                 nick: nick.clone(),
-                directory,
+                directory: index,
             },
         );
         self.live.fetch_add(1, Ordering::SeqCst);
@@ -458,14 +452,15 @@ impl Hub {
             keys: self.config.keys.clone(),
             to: key.0,
             id: key.1.clone(),
-            relays,
+            relays: set,
             nick: nick.clone(),
             network: self.config.network.clone(),
-            directory: self.directories[directory].clone(),
+            directory: self.directories[index].clone(),
             connector: self.config.directory_outbound.clone(),
             limits: self.config.limits,
             timeouts: self.config.timeouts,
-            n: 1,
+            public: Arc::clone(&self.public),
+            n: 0,
             handshaken: false,
             challenged: false,
             proved: false,
@@ -479,39 +474,28 @@ impl Hub {
 
     /// Forget a session and give back its places.
     fn end(&mut self, key: &SessionKey) {
-        let Some(entry) = self.sessions.remove(key) else {
+        let Some(live) = self.sessions.remove(key) else {
             return;
         };
-        let directory = match entry {
-            Entry::Pending { directory, .. } => directory,
-            Entry::Live {
-                nick, directory, ..
-            } => {
-                self.nicks.remove(&(directory, nick));
-                self.live.fetch_sub(1, Ordering::SeqCst);
-                directory
-            }
-        };
-        if let Some(count) = self.per_directory.get_mut(&directory) {
+        self.nicks.remove(&(live.directory, live.nick));
+        self.live.fetch_sub(1, Ordering::SeqCst);
+        if let Some(count) = self.per_directory.get_mut(&live.directory) {
             *count = count.saturating_sub(1);
         }
     }
 
-    /// Drop pending sessions whose `open` did not come, and publish the announcement again when due.
+    /// Forget the `open`s that left the window, and publish the announcement again when due.
     async fn upkeep(&mut self) {
-        let wait = self.config.timeouts.pending;
-        let stale: Vec<SessionKey> = self
-            .sessions
-            .iter()
-            .filter(|(_, e)| matches!(e, Entry::Pending { since, .. } if since.elapsed() > wait))
-            .map(|(k, _)| k.clone())
-            .collect();
-        for key in stale {
-            self.end(&key);
+        let now = unix_now();
+        while let Some((until, rumor)) = self.opens_by_age.front().copied() {
+            if until >= now {
+                break;
+            }
+            self.opens_by_age.pop_front();
+            self.opens.remove(&rumor);
         }
         if self.announced_at.elapsed() >= self.config.timeouts.announce / 2 {
             self.announced_at = Instant::now();
-            let now = unix_now();
             self.announcement.expires = now + self.config.timeouts.announce.as_secs();
             if let Ok(event) = announcement_event(&self.config.keys, &self.announcement, now) {
                 let client = self.client.clone();
@@ -536,6 +520,8 @@ struct Session {
     connector: Outbound,
     limits: Limits,
     timeouts: Timeouts,
+    /// Public lines passed to all sessions together.
+    public: Arc<Mutex<Bucket>>,
     /// The next frame number to the client.
     n: u64,
     handshaken: bool,
@@ -548,6 +534,17 @@ enum Verdict {
     Forward,
     Drop,
     Close(Close),
+}
+
+/// Write one line to the directory, giving up if it stops reading.
+async fn write_line<W: AsyncWrite + Unpin>(
+    write: &mut W,
+    kind: u64,
+    line: &str,
+) -> Result<(), String> {
+    tokio::time::timeout(WRITE_WAIT, write_wire_line(write, kind, line))
+        .await
+        .map_err(|_| "the directory stopped reading".to_string())?
 }
 
 impl Session {
@@ -567,7 +564,12 @@ impl Session {
     }
 
     async fn run(mut self, mut frames: mpsc::Receiver<Frame>) {
-        if let Some(close) = self.serve(&mut frames).await {
+        // A bound on the whole session, whatever it waits on.
+        let longest = self.timeouts.session + self.timeouts.connect + WRITE_WAIT;
+        let close = tokio::time::timeout(longest, self.serve(&mut frames))
+            .await
+            .unwrap_or(Some(Close::Done));
+        if let Some(close) = close {
             let _ = self.send(Body::Close(close)).await;
         }
     }
@@ -600,10 +602,14 @@ impl Session {
                 }
             }
         });
-        let mut reorder = Reorder::new(2);
+        // The client's `open` was frame 0.
+        let mut reorder = Reorder::new(1);
         let mut joiner = Joiner::default();
         let mut line_bucket = Bucket::new(self.limits.lines_per_min);
         let mut byte_bucket = Bucket::new(self.limits.bytes_per_min);
+        // What the directory sends the client, bounded the same way.
+        let mut out_lines = Bucket::new(self.limits.lines_per_min);
+        let mut out_bytes = Bucket::new(self.limits.bytes_per_min);
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         let started = Instant::now();
         let mut heard = Instant::now();
@@ -632,9 +638,14 @@ impl Session {
                                 if !line_bucket.take(1.0) {
                                     break 'session Some(Close::Limit);
                                 }
+                                // A line too long for the onion channel once encoded is dropped, as a
+                                // directory would drop it.
+                                if wire::encode(kind, &line).is_err() {
+                                    continue;
+                                }
                                 match self.judge_client_line(kind, &line) {
                                     Verdict::Forward => {
-                                        if write_wire_line(&mut write, kind, &line).await.is_err() {
+                                        if write_line(&mut write, kind, &line).await.is_err() {
                                             break 'session Some(Close::Directory);
                                         }
                                     }
@@ -649,17 +660,29 @@ impl Session {
                 line = lines.recv() => match line {
                     None | Some(Err(_)) => break Some(Close::Directory),
                     Some(Ok((PING, _))) => {
-                        if write_wire_line(&mut write, PONG, "").await.is_err() {
+                        if write_line(&mut write, PONG, "").await.is_err() {
                             break Some(Close::Directory);
                         }
                     }
                     Some(Ok((kind, line))) => {
-                        // A line too long for the onion channel is dropped.
-                        if self.passes_from_directory(kind) && line.len() <= vortex_ng_onion::wire::MAX_SEND_LINE {
-                            for body in pieces(kind, &line) {
-                                if self.send(body).await.is_err() {
-                                    break 'session None;
-                                }
+                        // A line too long for the onion channel once encoded is dropped.
+                        if !self.passes_from_directory(kind) || wire::encode(kind, &line).is_err() {
+                            continue;
+                        }
+                        // Bounded per session, public lines dropped first; and public lines, which go to
+                        // every session on the directory, bounded for all sessions together.
+                        let public = kind == PUBMSG;
+                        let keep = if public { 0.5 } else { 0.0 };
+                        let within = out_bytes.take_keeping(line.len() as f64, keep)
+                            && out_lines.take_keeping(1.0, keep)
+                            && (!public
+                                || self.public.lock().map(|mut b| b.take(1.0)).unwrap_or(false));
+                        if !within {
+                            continue;
+                        }
+                        for body in pieces(kind, &line) {
+                            if self.send(body).await.is_err() {
+                                break 'session None;
                             }
                         }
                     }
@@ -673,6 +696,10 @@ impl Session {
                     }
                     if reorder.stalled(self.timeouts.gap) {
                         break Some(Close::Gap);
+                    }
+                    // A session holds a directory connection only for a client that uses it.
+                    if !self.handshaken && started.elapsed() > self.timeouts.handshake {
+                        break Some(Close::Invalid);
                     }
                 }
             }
@@ -715,19 +742,24 @@ impl Session {
         }
     }
 
-    /// A client handshake for this session's nick on this network, serving no onion.
+    /// A client handshake for this session's nick on this network, serving no onion, with no field but those
+    /// a handshake has.
     fn client_handshake(&self, line: &str) -> bool {
         if read_client_hello(line, &self.network).ok().as_deref() != Some(self.nick.as_str()) {
             return false;
         }
-        serde_json::from_str::<Value>(line)
-            .ok()
-            .and_then(|v| {
-                v.get("location-string")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
+        let Ok(Value::Object(fields)) = serde_json::from_str::<Value>(line) else {
+            return false;
+        };
+        fields
+            .keys()
+            .all(|key| HANDSHAKE_FIELDS.contains(&key.as_str()))
+            && fields.get("location-string").and_then(Value::as_str) == Some(NOT_SERVING_ONION)
+            && fields.get("features").is_none_or(|features| {
+                features
+                    .as_object()
+                    .is_some_and(|f| f.values().all(Value::is_boolean))
             })
-            .is_some_and(|location| location == NOT_SERVING_ONION)
     }
 
     /// Whether a line of type `kind` from the directory goes to the client.

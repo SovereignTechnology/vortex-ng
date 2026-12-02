@@ -1,15 +1,16 @@
 //! The client's end: a [`Tunnel`] for the onion channel that reaches a directory through a bridge.
 //!
 //! Each [`Tunnel::open`] is one session: a fresh tunnel key and session id, its own path to the bridge's
-//! relays, `hello`, the bridge's `challenge`, `open` with the nick proof (and the work the bridge asks), then
-//! `opened`. From there a task carries the onion channel's lines both ways until either end closes; the onion
-//! channel reads the end of the session as a dropped connection and opens a new one.
+//! relays, `open` with the nick proof and the work the bridge announced, then `opened`. From there a task
+//! carries the onion channel's lines both ways until either end closes; the onion channel reads the end of the
+//! session as a dropped connection and opens a new one.
 
 use std::collections::{HashSet, VecDeque};
 use std::pin::Pin;
 use std::time::{Duration, Instant};
 
 use futures::{Stream, StreamExt};
+use nostr::nips::nip13::SingleThreadPow;
 use nostr::prelude::{EventId, Filter, Keys, Kind};
 use nostr_sdk::prelude::{Client, ClientNotification};
 use tokio::io::{AsyncWriteExt, BufReader, DuplexStream};
@@ -19,7 +20,7 @@ use vortex_ng_core::nick::NickIdentity;
 use vortex_ng_nostr::client::{relay_client, unix_now};
 use vortex_ng_onion::{Directory, Tunnel, TunnelFuture};
 
-use crate::admit::{mine, prove};
+use crate::admit::{OpenTerms, prove};
 use crate::announce::Announcement;
 use crate::frame::{Admission, Body, Close, Frame, pieces};
 use crate::link::{
@@ -27,6 +28,7 @@ use crate::link::{
     write_wire_line,
 };
 use crate::{GAP_WAIT, KEEPALIVE, MAX_SESSION};
+use vortex_ng_onion::wire;
 
 /// The stream between the onion channel and the session task, bytes buffered each way.
 const DUPLEX: usize = 256 * 1024;
@@ -38,15 +40,16 @@ const SEEN_CAP: usize = 10_000;
 pub struct BridgeTunnel {
     bridge: nostr::key::PublicKey,
     relays: Vec<String>,
+    admission: Admission,
     max_pow: u8,
     outbound: Outbound,
     step: Duration,
 }
 
 impl BridgeTunnel {
-    /// Through the bridge that made `announcement`, on its relays, reached by `outbound` (each session on a
-    /// path of its own). The bridge may ask for up to `max_pow` bits of work per session; each answer may take
-    /// up to `step`.
+    /// Through the bridge that made `announcement`, on its relays, at the price it announced, reached by
+    /// `outbound` (each session on a path of its own). The bridge may ask for up to `max_pow` bits of work per
+    /// session; each answer may take up to `step`.
     pub fn new(
         announcement: &Announcement,
         outbound: Outbound,
@@ -56,6 +59,7 @@ impl BridgeTunnel {
         BridgeTunnel {
             bridge: announcement.bridge,
             relays: announcement.relays.clone(),
+            admission: announcement.admission,
             max_pow,
             outbound,
             step,
@@ -132,22 +136,7 @@ impl BridgeTunnel {
         identity: &NickIdentity,
         network: &str,
     ) -> Result<(), String> {
-        link.out
-            .send(
-                Body::Hello {
-                    relays: self.relays.clone(),
-                    directory: location.to_string(),
-                    network: network.to_string(),
-                },
-                0,
-            )
-            .await?;
-        let (nonce, admission) = match link.inbox.expect(self.step).await?.body {
-            Body::Challenge { nonce, admission } => (nonce, admission),
-            Body::Close(close) => return Err(format!("the bridge refused: {}", close.code())),
-            _ => return Err("the bridge did not answer with a challenge".into()),
-        };
-        let (bits, paid) = match admission {
+        let (bits, paid) = match self.admission {
             Admission::Pow(bits) if bits <= self.max_pow => (bits, "pow"),
             Admission::Pow(bits) => {
                 return Err(format!(
@@ -160,18 +149,27 @@ impl BridgeTunnel {
             }
             Admission::None => (0, "none"),
         };
-        let (pubkey, proof) = prove(identity, &nonce, &self.bridge, location, network);
-        link.out
-            .send(
-                Body::Open {
-                    nick: identity.nick().to_string(),
-                    pubkey,
-                    proof,
-                    admission: paid.to_string(),
-                },
-                bits,
-            )
-            .await?;
+        let dated = unix_now();
+        let tunnel = link.out.tunnel.public_key();
+        let terms = OpenTerms {
+            tunnel: &tunnel,
+            session: &link.out.session,
+            dated,
+            bridge: &self.bridge,
+            directory: location,
+            network,
+        };
+        let (pubkey, proof) = prove(identity, &terms);
+        let open = Body::Open {
+            relays: self.relays.clone(),
+            directory: location.to_string(),
+            network: network.to_string(),
+            nick: identity.nick().to_string(),
+            pubkey,
+            proof,
+            admission: paid.to_string(),
+        };
+        link.out.send_dated(open, bits, dated).await?;
         match link.inbox.expect(self.step).await?.body {
             Body::Opened => Ok(()),
             Body::Close(close) => Err(format!("the bridge closed the session: {}", close.code())),
@@ -201,16 +199,22 @@ struct Out {
 }
 
 impl Out {
-    /// Send `body` as the next frame, its rumor carrying `bits` of work.
-    async fn send(&mut self, body: Body, bits: u8) -> Result<(), String> {
+    /// Send `body` as the next frame.
+    async fn send(&mut self, body: Body) -> Result<(), String> {
+        self.send_dated(body, 0, unix_now()).await
+    }
+
+    /// Send `body` as the next frame, its rumor dated `now` and carrying `bits` of work. Mining stops when this
+    /// future is dropped (the onion channel gives up on a session that takes too long).
+    async fn send_dated(&mut self, body: Body, bits: u8, now: u64) -> Result<(), String> {
         let frame = Frame::new(&self.session, self.n, body);
         self.n += 1;
-        let now = unix_now();
         let mut rumor = frame_rumor(&self.tunnel, &self.bridge, &frame, now);
-        if bits > 0 {
-            rumor = tokio::task::spawn_blocking(move || mine(rumor, bits))
-                .await
-                .map_err(|e| e.to_string())?;
+        if let Some(bits) = std::num::NonZeroU8::new(bits) {
+            rumor = match rumor.mine_async(&SingleThreadPow, bits).await {
+                Ok(mined) => mined,
+                Err(never) => match never {},
+            };
         }
         let wrap = wrap_frame(&self.tunnel, &self.bridge, &rumor, now)?;
         let out = self
@@ -310,7 +314,7 @@ impl Link {
                     let Some((kind, line)) = line else { break Some(Close::Done) };
                     let mut failed = false;
                     for body in pieces(kind, &line) {
-                        if self.out.send(body, 0).await.is_err() {
+                        if self.out.send(body).await.is_err() {
                             failed = true;
                             break;
                         }
@@ -328,8 +332,9 @@ impl Link {
                             Err(close) => break Some(close),
                             Ok(None) => {}
                             Ok(Some((kind, line))) => {
-                                // A line too long for the onion channel is dropped, as a directory would.
-                                if line.len() <= vortex_ng_onion::wire::MAX_SEND_LINE
+                                // A line too long for the onion channel once encoded is dropped, as a
+                                // directory would drop it.
+                                if wire::encode(kind, &line).is_ok()
                                     && write_wire_line(&mut write, kind, &line).await.is_err()
                                 {
                                     break Some(Close::Done);
@@ -348,7 +353,7 @@ impl Link {
                         break Some(Close::Done);
                     }
                     if last_sent.elapsed() >= KEEPALIVE {
-                        if self.out.send(Body::Keepalive, 0).await.is_err() {
+                        if self.out.send(Body::Keepalive).await.is_err() {
                             break None;
                         }
                         last_sent = Instant::now();
@@ -357,7 +362,7 @@ impl Link {
             }
         };
         if let Some(close) = close {
-            let _ = self.out.send(Body::Close(close), 0).await;
+            let _ = self.out.send(Body::Close(close)).await;
         }
         reader.abort();
         let _ = write.shutdown().await;

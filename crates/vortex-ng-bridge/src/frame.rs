@@ -9,8 +9,8 @@ use serde_json::{Map, Value, json};
 pub const KIND_FRAME: u16 = 21404;
 /// The bridge announcement's kind (addressable).
 pub const KIND_ANNOUNCE: u16 = 31404;
-/// Most relays a client names in `hello`.
-pub const MAX_HELLO_RELAYS: usize = 5;
+/// Most relays a client names in `open`.
+pub const MAX_OPEN_RELAYS: usize = 5;
 /// Longest frame accepted, bytes of JSON.
 pub const MAX_FRAME: usize = 20_000;
 /// Longest admission token accepted in `open`, bytes.
@@ -30,7 +30,7 @@ pub enum Admission {
 }
 
 impl Admission {
-    /// As in a tag or a `challenge`: `["pow", "<bits>"]`, `["token"]`, `["none"]`.
+    /// As in the announcement's tag: `["pow", "<bits>"]`, `["token"]`, `["none"]`.
     pub fn to_parts(self) -> Vec<String> {
         match self {
             Admission::Pow(bits) => vec!["pow".into(), bits.to_string()],
@@ -66,8 +66,6 @@ pub enum Close {
     Refused,
     /// The client went over a limit.
     Limit,
-    /// The admission was not paid.
-    Admission,
     /// No frame for too long.
     Idle,
     /// A frame went missing.
@@ -78,11 +76,10 @@ pub enum Close {
     Invalid,
 }
 
-const CLOSE_CODES: [(Close, &str); 8] = [
+const CLOSE_CODES: [(Close, &str); 7] = [
     (Close::Done, "done"),
     (Close::Refused, "refused"),
     (Close::Limit, "limit"),
-    (Close::Admission, "admission"),
     (Close::Idle, "idle"),
     (Close::Gap, "gap"),
     (Close::Directory, "directory"),
@@ -109,24 +106,15 @@ impl Close {
 /// What a frame says.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Body {
-    /// Client: ask for a session to `directory` on `network`, answers going to `relays`.
-    Hello {
+    /// Client: a session to `directory` on `network` for `nick`, answers going to `relays`; the payment is in
+    /// the rumor (its id's work) or in `admission`.
+    Open {
         /// Where the client reads the bridge's frames: some of the bridge's own relays.
         relays: Vec<String>,
         /// The directory, by its location string in the announcement.
         directory: String,
         /// The network.
         network: String,
-    },
-    /// Bridge: the nonce to prove the nick against, and the price.
-    Challenge {
-        /// 32 random bytes, hex.
-        nonce: String,
-        /// The price.
-        admission: Admission,
-    },
-    /// Client: the nick, its proof, and the payment.
-    Open {
         /// The nick.
         nick: String,
         /// Its key, compressed, hex.
@@ -204,24 +192,24 @@ impl Frame {
     /// As JSON.
     pub fn encode(&self) -> String {
         let mut value = match &self.body {
-            Body::Hello {
+            Body::Open {
                 relays,
                 directory,
                 network,
-            } => {
-                json!({"frame": "hello", "relays": relays, "directory": directory, "network": network})
-            }
-            Body::Challenge { nonce, admission } => {
-                json!({"frame": "challenge", "nonce": nonce, "admission": admission.to_parts()})
-            }
-            Body::Open {
                 nick,
                 pubkey,
                 proof,
                 admission,
-            } => {
-                json!({"frame": "open", "nick": nick, "pubkey": pubkey, "proof": proof, "admission": admission})
-            }
+            } => json!({
+                "frame": "open",
+                "relays": relays,
+                "directory": directory,
+                "network": network,
+                "nick": nick,
+                "pubkey": pubkey,
+                "proof": proof,
+                "admission": admission,
+            }),
             Body::Opened => json!({"frame": "opened"}),
             Body::Wire { kind, line, more } => {
                 let mut wire = json!({"frame": "wire", "type": kind, "line": line});
@@ -255,7 +243,7 @@ impl Frame {
             .filter(|n| *n <= MAX_SEQUENCE)
             .ok_or(Close::Invalid)?;
         let body = match text(object, "frame", 16)? {
-            "hello" => {
+            "open" => {
                 let relays: Vec<String> = object
                     .get("relays")
                     .and_then(Value::as_array)
@@ -268,49 +256,28 @@ impl Frame {
                             .ok_or(Close::Invalid)
                     })
                     .collect::<Result<_, _>>()?;
-                if relays.is_empty() || relays.len() > MAX_HELLO_RELAYS {
+                if relays.is_empty() || relays.len() > MAX_OPEN_RELAYS {
                     return Err(Close::Invalid);
                 }
                 let directory = text(object, "directory", 262)?;
                 let network = text(object, "network", 32)?;
-                if !plain_location(directory)
-                    || network.is_empty()
-                    || !network.bytes().all(|b| b.is_ascii_alphanumeric())
-                {
-                    return Err(Close::Invalid);
-                }
-                Body::Hello {
-                    relays,
-                    directory: directory.to_string(),
-                    network: network.to_string(),
-                }
-            }
-            "challenge" => {
-                let nonce = text(object, "nonce", 64)?;
-                let parts: Vec<&str> = object
-                    .get("admission")
-                    .and_then(Value::as_array)
-                    .ok_or(Close::Invalid)?
-                    .iter()
-                    .map(|p| p.as_str().ok_or(Close::Invalid))
-                    .collect::<Result<_, _>>()?;
-                if !is_hex(nonce, 32) {
-                    return Err(Close::Invalid);
-                }
-                Body::Challenge {
-                    nonce: nonce.to_string(),
-                    admission: Admission::from_parts(&parts).ok_or(Close::Invalid)?,
-                }
-            }
-            "open" => {
                 let nick = text(object, "nick", 32)?;
                 let pubkey = text(object, "pubkey", 66)?;
                 let proof = text(object, "proof", 128)?;
                 let admission = text(object, "admission", MAX_TOKEN)?;
-                if !plain_nick(nick) || !is_hex(pubkey, 33) || proof.is_empty() {
+                if !plain_location(directory)
+                    || network.is_empty()
+                    || !network.bytes().all(|b| b.is_ascii_alphanumeric())
+                    || !plain_nick(nick)
+                    || !is_hex(pubkey, 33)
+                    || proof.is_empty()
+                {
                     return Err(Close::Invalid);
                 }
                 Body::Open {
+                    relays,
+                    directory: directory.to_string(),
+                    network: network.to_string(),
                     nick: nick.to_string(),
                     pubkey: pubkey.to_string(),
                     proof: proof.to_string(),
