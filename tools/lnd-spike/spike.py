@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import queue
+import re
 import ssl
 import subprocess
 import sys
@@ -452,16 +453,36 @@ def scenario_close(lab, i, i_chan, m):
     closing = subprocess.Popen(i.command("closechannel", "--funding_txid", txid, "--output_index", index,
                                          "--delivery_addr", delivery, "--sat_per_vbyte", "3"),
                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    time.sleep(5)
-    lab.mine(3)
+
+    # Without --block, lncli returns once the closing transaction is broadcast, and prints its txid.
     try:
         out, _ = closing.communicate(timeout=60)
     except subprocess.TimeoutExpired:
         closing.kill()
-        out = ""
-    closed = [c for c in i.cli("closedchannels").get("channels", []) if c.get("channel_point") == i_chan["channel_point"]]
-    if not closed:
-        report("S1.coop-close-taproot", "FAIL", f"not closed: {out.strip()[-160:]!r}")
+        out, _ = closing.communicate()
+    out = out or ""
+    found = re.search(r'"closing_txid":\s*"([0-9a-f]{64})"', out)
+    if not found:
+        report("S1.coop-close-taproot", "FAIL", f"lncli named no closing transaction: {out.strip()[-160:]!r}")
+        return
+    closing_txid = found.group(1)
+    # Mined only once Core's mempool holds it: blocks mined any sooner would not confirm it.
+    try:
+        drive.wait_for("the closing transaction in the mempool",
+                       lambda: lab.core.call("getmempoolentry", closing_txid), 60, 1)
+    except RuntimeError:
+        report("S1.coop-close-taproot", "FAIL", f"{closing_txid} never reached Core's mempool")
+        return
+    lab.mine(3)
+
+    def gone():
+        return [c for c in i.cli("closedchannels").get("channels", [])
+                if c.get("channel_point") == i_chan["channel_point"]]
+
+    try:
+        closed = drive.wait_for("the channel in I's closed channels", gone, 60, 1)
+    except RuntimeError:
+        report("S1.coop-close-taproot", "FAIL", f"{closing_txid} mined, the channel not closed on I")
         return
     tx = lab.core.call("getrawtransaction", closed[0]["closing_tx_hash"], True)
     witness = tx["vin"][0].get("txinwitness", [])
