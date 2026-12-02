@@ -696,9 +696,13 @@ impl Session {
                         }
                     }
                     Some(Ok((kind, line))) => {
-                        // A line too long for the onion channel once encoded is dropped.
+                        // A line too long for the onion channel once encoded is dropped, before it can use up
+                        // the once-only passage of a handshake or nick-authentication line.
+                        if wire::encode(kind, &line).is_err() {
+                            continue;
+                        }
                         let pass = self.passes_from_directory(kind);
-                        if pass == Pass::Drop || wire::encode(kind, &line).is_err() {
+                        if pass == Pass::Drop {
                             continue;
                         }
                         // Lines are bounded per session, public ones dropped first; and public lines, which go
