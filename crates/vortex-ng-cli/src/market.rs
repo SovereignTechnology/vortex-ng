@@ -21,7 +21,7 @@ use vortex_ng_irc::{IrcChannel, IrcConfig, IrcServer};
 use vortex_ng_maker::{Maker, MakerConfig};
 use vortex_ng_node::{
     Avoid, CONNECT_TIMEOUT, MAX_BOND_LOOKUPS, MakerReport, MakerService, NodeError, OfferFee,
-    OfferPolicy, channel_network, fetch_orderbook_for, run_taker_avoiding, serve_maker,
+    OfferPolicy, UsedMaker, channel_network, fetch_orderbook_for, run_taker_avoiding, serve_maker,
 };
 use vortex_ng_nostr::client::{NickClient, unix_now};
 use vortex_ng_nostr::keys::NickKeys;
@@ -934,8 +934,9 @@ pub(crate) fn coinjoin(rest: &[String]) -> Result<(), Failure> {
     coinjoin_round(rest).map(|_| ())
 }
 
-/// One CoinJoin as the taker; returns our CoinJoin output when it went to this wallet (no `--destination`).
-fn coinjoin_round(rest: &[String]) -> Result<Option<OutPoint>, Failure> {
+/// One CoinJoin as the taker; returns our CoinJoin output when it went to this wallet (no `--destination`), and
+/// the makers that took part.
+fn coinjoin_round(rest: &[String]) -> Result<(Option<OutPoint>, Vec<UsedMaker>), Failure> {
     let mut valued = vec![
         "wallet",
         "password-file",
@@ -1347,7 +1348,7 @@ fn coinjoin_round(rest: &[String]) -> Result<Option<OutPoint>, Failure> {
         "{amount} sat to {to}; {} sat in maker and mining fees; {kept} sat change.",
         total.saturating_sub(amount).saturating_sub(kept)
     );
-    Ok(ours.flatten())
+    Ok((ours.flatten(), used))
 }
 
 /// The options of `mix` that each of its rounds takes as they are.
@@ -1392,6 +1393,46 @@ fn mix_gap(text: &str) -> Result<(u64, u64), Failure> {
     Ok((low, high))
 }
 
+/// Waits until every coin of `coins` is [`PODLE_MIN_CONFIRMATIONS`] deep: the depth makers want of the coin a
+/// round commits to. A coin that is not mined, or a chain with no new blocks, stops the mix after
+/// [`MIX_CONFIRM_LIMIT`].
+fn wait_deep(chain: &CoreRpc, coins: &[OutPoint]) -> Result<(), Failure> {
+    let mut waited = Duration::ZERO;
+    let mut told = false;
+    loop {
+        let mut shallow = None;
+        for coin in coins {
+            let depth = match chain.utxo(coin).map_err(failed)? {
+                Some(utxo) if utxo.confirmations >= PODLE_MIN_CONFIRMATIONS => continue,
+                Some(utxo) => format!("{} confirmation(s)", utxo.confirmations),
+                None => "not on the node".to_string(),
+            };
+            shallow = Some((coin, depth));
+            break;
+        }
+        let Some((coin, depth)) = shallow else {
+            return Ok(());
+        };
+        if !told {
+            println!(
+                "Waiting for {coin} to reach {PODLE_MIN_CONFIRMATIONS} confirmations ({depth})."
+            );
+            told = true;
+        }
+        if waited >= MIX_CONFIRM_LIMIT {
+            return Err(failed(format!(
+                "{coin} is {depth} after {} hours: the mix stops here",
+                MIX_CONFIRM_LIMIT.as_secs() / 3600
+            )));
+        }
+        if !waited.is_zero() && waited.as_secs().is_multiple_of(1800) {
+            println!("Still waiting for {coin}: {depth}.");
+        }
+        std::thread::sleep(MIX_POLL);
+        waited += MIX_POLL;
+    }
+}
+
 /// `vortex-ng mix`: sweeps from mixdepth to mixdepth, each round leaving out the makers of the rounds before.
 pub(crate) fn mix(rest: &[String]) -> Result<(), Failure> {
     let mut valued: Vec<&str> = MIX_PASSED.to_vec();
@@ -1416,8 +1457,11 @@ pub(crate) fn mix(rest: &[String]) -> Result<(), Failure> {
     if args.get("rpc-url").is_none() {
         return Err(usage("`--rpc-url` is required: a taker needs a node"));
     }
-    let network = wallet::open(&args)?.network();
-    let chain = node(&args, network)?;
+    let file = wallet::open(&args)?;
+    let chain = node(&args, file.network())?;
+    let (pit, _) = wallet::pit(&args)?;
+    let avoid_log = AvoidLog::open(Path::new(args.required("wallet").map_err(Failure::Usage)?))
+        .map_err(failed)?;
 
     let path: Vec<String> = (0..=rounds)
         .map(|k| ((from + k) % MIXDEPTHS).to_string())
@@ -1441,9 +1485,39 @@ pub(crate) fn mix(rest: &[String]) -> Result<(), Failure> {
             passed.push(format!("--{name}"));
         }
     }
+    // Round one waits as the later rounds do: until every coin of the starting mixdepth is deep enough for makers
+    // to take a commitment to it. The sweep then takes them all, and one of them can carry the commitment.
+    let starting: Vec<OutPoint> = {
+        let (mut pit_wallet, _) = open_pit_wallet(&args, &file, pit)?;
+        pit_wallet.sync(&chain, file.birthday()).map_err(failed)?;
+        pit_wallet
+            .utxos(from)
+            .map_err(failed)?
+            .into_iter()
+            .map(|utxo| utxo.outpoint)
+            .collect()
+    };
+    if starting.is_empty() {
+        return Err(failed(format!(
+            "mixdepth {from} holds no coin of this pit to sweep"
+        )));
+    }
+    wait_deep(&chain, &starting)?;
+    // Every maker and bond of this mix stays out of its later rounds, however long it runs: the ledger keeps one
+    // for a week from its last record, so the makers of earlier rounds are recorded again before each round.
+    let mut used_in_mix: Vec<UsedMaker> = Vec::new();
     for k in 0..rounds {
         let mixdepth = (from + k) % MIXDEPTHS;
         println!("Round {} of {rounds}: sweeping mixdepth {mixdepth}.", k + 1);
+        if !used_in_mix.is_empty() {
+            avoid_log
+                .record(&used_in_mix, unix_now().saturating_add(AVOID_FOR_SECS))
+                .map_err(|e| {
+                    failed(format!(
+                        "the mix's earlier makers could not be kept out: {e}"
+                    ))
+                })?;
+        }
         let mut round = passed.clone();
         round.extend(
             ["--sweep", "--avoid-used", "--yes", "--mixdepth"]
@@ -1451,13 +1525,14 @@ pub(crate) fn mix(rest: &[String]) -> Result<(), Failure> {
                 .into_iter()
                 .chain([mixdepth.to_string()]),
         );
-        let ours = coinjoin_round(&round).map_err(|e| match e {
+        let (ours, used) = coinjoin_round(&round).map_err(|e| match e {
             Failure::Failed(why) => failed(format!(
                 "round {} of {rounds} (mixdepth {mixdepth}): {why}",
                 k + 1
             )),
             other => other,
         })?;
+        used_in_mix.extend(used);
         if k + 1 == rounds {
             break;
         }
@@ -1466,28 +1541,8 @@ pub(crate) fn mix(rest: &[String]) -> Result<(), Failure> {
                 "the round paid no coin of this wallet to sweep next",
             ));
         };
-        // The next round commits to this coin: makers want it five blocks deep. A transaction that is not
-        // mined, or a chain with no new blocks, stops the mix after MIX_CONFIRM_LIMIT.
-        println!("Waiting for {coin} to reach {PODLE_MIN_CONFIRMATIONS} confirmations.");
-        let mut waited = Duration::ZERO;
-        loop {
-            let depth = match chain.utxo(&coin).map_err(failed)? {
-                Some(utxo) if utxo.confirmations >= PODLE_MIN_CONFIRMATIONS => break,
-                Some(utxo) => format!("{} confirmation(s)", utxo.confirmations),
-                None => "not on the node".to_string(),
-            };
-            if waited >= MIX_CONFIRM_LIMIT {
-                return Err(failed(format!(
-                    "{coin} is {depth} after {} hours: the mix stops here",
-                    MIX_CONFIRM_LIMIT.as_secs() / 3600
-                )));
-            }
-            if !waited.is_zero() && waited.as_secs().is_multiple_of(1800) {
-                println!("Still waiting for {coin}: {depth}.");
-            }
-            std::thread::sleep(MIX_POLL);
-            waited += MIX_POLL;
-        }
+        // The next round commits to this coin: makers want it five blocks deep.
+        wait_deep(&chain, &[coin])?;
         let span = gap_high - gap_low + 1;
         let gap = gap_low + vortex_ng_core::tx::random_u64() % span;
         if gap > 0 {

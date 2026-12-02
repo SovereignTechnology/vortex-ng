@@ -113,14 +113,15 @@ goes in, one output of the denomination less a share of the mining fee comes out
 is paid. `coinjoin --amount <sats>` leaves a coin of exactly that much in the next mixdepth. Relays see who
 writes to a pool and when, and every peer can read every pool message.
 
-`coinjoin --sweep` spends every spendable confirmed coin of the mixdepth that no other command holds, with no
-change (a coinbase output is spendable once 100 blocks deep, so a younger mining reward stays behind): the
-amount is what is left once the chosen makers' fees and the mining fee are paid, worked out when the makers are
-known. `mix --rounds <n>` does <n> sweeps in a row, mixdepth to mixdepth from `--from-mixdepth` (0 unless
-given), each waiting until the coin it spends has the five confirmations makers ask of a commitment and then a
-random gap of `--gap` minutes (5-30 unless given). Each round leaves out every maker, and every fidelity bond,
-of the rounds before it: they are kept for a week in <wallet>.avoid, which `coinjoin --avoid-used` reads and
-adds to as well. A round that cannot find enough makers it has not used stops the mix. `mix` runs unattended
+`coinjoin --sweep` spends every spendable confirmed coin of the pit (`--pit`, sw0 unless given) in the mixdepth
+that no other command holds, with no change. Coins of the other pits stay, and so does a coinbase output under
+100 confirmations. The amount is what is left once the chosen makers' fees and the mining fee are paid, worked
+out when the makers are known. `mix --rounds <n>` does <n> sweeps in a row, mixdepth to mixdepth from
+`--from-mixdepth` (0 unless given). Each round, the first included, waits until the coins it spends have the
+five confirmations makers ask of a commitment, and every later round a random gap of `--gap` minutes (5-30
+unless given) too. Each round leaves out every maker, and every fidelity bond, of the rounds before it, however
+long the mix runs: they are kept in <wallet>.avoid for a week past the mix's last round, which `coinjoin
+--avoid-used` reads and adds to as well. A round that cannot find enough makers it has not used stops the mix. `mix` runs unattended
 between rounds, so it reads the wallet password from `--password-file`.
 
 Commands on one wallet share <wallet>.claims: a coin held by a maker's round, a coinjoin or a pool is never put
