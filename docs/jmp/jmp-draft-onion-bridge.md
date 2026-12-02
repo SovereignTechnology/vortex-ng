@@ -174,12 +174,15 @@ A bridge MUST enforce, and state in its announcement:
 - per session, a token bucket on lines and on bytes from the client (suggested: 120 lines and 200,000 bytes per
   minute, a burst of twice that), closing the session with `limit` when it is exceeded;
 - per session, the same budget on what it passes from the directory to the client, dropping (not closing) what
-  goes over it, public lines first: a public line goes to every session on the directory, so without this one
-  peer's public messages would be multiplied by the number of sessions on the bridge's relays;
+  goes over it, public lines first, and checking every budget a line falls under before spending any: a public
+  line goes to every session on the directory, so without this one peer's public messages would be multiplied
+  by the number of sessions on the bridge's relays. The directory's handshake and the nick authentication pass
+  once each, outside the budget, so the smallest budget still lets a session start;
 - one session per nick per directory.
 
-It SHOULD also bound the public lines it passes to all its sessions together, and the answers to `open` it
-publishes at once, dropping what goes over. It SHOULD keep its connections to one directory few enough that the
+It SHOULD also bound the public lines it passes to all its sessions together, counting each copy (each is a
+gift wrap on the relays), and the answers to `open` it publishes at once, dropping what goes over; a public line
+may then reach some sessions and not others. It SHOULD keep its connections to one directory few enough that the
 directory does not see it as abuse, and spread sessions over the directories it announces.
 
 ### Admission

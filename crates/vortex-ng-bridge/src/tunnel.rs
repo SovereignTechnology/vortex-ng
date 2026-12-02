@@ -34,6 +34,9 @@ use vortex_ng_onion::wire;
 const DUPLEX: usize = 256 * 1024;
 /// Event ids remembered to drop copies of a wrap from several relays, before the set is reset.
 const SEEN_CAP: usize = 10_000;
+/// How long a line may take to go into the onion channel before the session ends: a channel that stops reading
+/// must not hold the session past its limits.
+const WRITE_WAIT: Duration = Duration::from_secs(30);
 
 /// How a client reaches one bridge.
 #[derive(Clone, Debug)]
@@ -333,11 +336,17 @@ impl Link {
                             Ok(None) => {}
                             Ok(Some((kind, line))) => {
                                 // A line too long for the onion channel once encoded is dropped, as a
-                                // directory would drop it.
-                                if wire::encode(kind, &line).is_ok()
-                                    && write_wire_line(&mut write, kind, &line).await.is_err()
-                                {
-                                    break Some(Close::Done);
+                                // directory would drop it. A write that fails or stalls ends the session; the
+                                // stream may hold part of a line, so nothing more is written to it.
+                                if wire::encode(kind, &line).is_ok() {
+                                    let written = tokio::time::timeout(
+                                        WRITE_WAIT,
+                                        write_wire_line(&mut write, kind, &line),
+                                    )
+                                    .await;
+                                    if !matches!(written, Ok(Ok(()))) {
+                                        break Some(Close::Done);
+                                    }
                                 }
                             }
                         },

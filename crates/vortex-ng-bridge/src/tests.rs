@@ -41,6 +41,16 @@ async fn bridge(
     admission: Admission,
     timeouts: Timeouts,
 ) -> Bridge {
+    bridge_with(relay, directory, admission, timeouts, Limits::default()).await
+}
+
+async fn bridge_with(
+    relay: &str,
+    directory: &TestDirectory,
+    admission: Admission,
+    timeouts: Timeouts,
+    limits: Limits,
+) -> Bridge {
     Bridge::start(BridgeConfig {
         keys: Keys::generate(),
         network: NETWORK.into(),
@@ -50,7 +60,7 @@ async fn bridge(
             id: directory.directory().id,
         }],
         admission,
-        limits: Limits::default(),
+        limits,
         relay_outbound: Outbound::Direct,
         directory_outbound: Outbound::Direct,
         timeouts,
@@ -485,9 +495,28 @@ impl Raw {
         self.within(WAIT).await.expect("a frame from the bridge")
     }
 
-    /// No frame from the bridge for a few seconds.
+    /// No frame of this session from the bridge for a few seconds, whatever its number: seen before putting
+    /// frames in order, which would drop a second frame 0.
     async fn silence(&mut self) -> bool {
-        self.within(Duration::from_secs(3)).await.is_none()
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let Some(ClientNotification::Event { event, .. }) = self.notifications.next().await
+                else {
+                    continue;
+                };
+                if !self.seen.insert(event.id) {
+                    continue;
+                }
+                if let Ok(received) = open_frame(&self.keys, &event)
+                    && received.sender == self.bridge
+                    && received.frame.session == self.session
+                {
+                    return;
+                }
+            }
+        })
+        .await
+        .is_err()
     }
 
     /// Send `open` for `identity`, as `as_nick`, dated `dated`, with `bits` of work (less, with `below`).
@@ -650,6 +679,48 @@ async fn the_bridge_refuses_what_the_draft_forbids() {
             .iter()
             .any(|(_, _, line)| *line == forged || *line == forged_public)
     );
+}
+
+#[tokio::test]
+async fn nick_authentication_fits_the_smallest_budget() {
+    // One line a minute: the directory's handshake and the nick authentication still pass.
+    let relay = MockRelay::run().await.unwrap();
+    let url = relay.url().await.to_string();
+    let directory = TestDirectory::start(NETWORK, Some("test-directory:5222")).await;
+    let limits = Limits {
+        lines_per_min: 1,
+        ..Limits::default()
+    };
+    let bridge = bridge_with(
+        &url,
+        &directory,
+        Admission::None,
+        Timeouts::default(),
+        limits,
+    )
+    .await;
+    let tunnel = BridgeTunnel::new(bridge.announcement(), Outbound::Direct, 0, WAIT);
+    let bridged = OnionChannel::connect(
+        NickIdentity::generate(),
+        onion_config(&directory, Some(tunnel)),
+        &Outbound::Direct,
+    )
+    .await
+    .unwrap();
+    until("the bridged nick verified", || {
+        directory.verified().contains(&bridged.nick().to_string())
+    })
+    .await;
+}
+
+#[test]
+fn a_budget_can_be_checked_without_spending_it() {
+    let mut bucket = crate::link::Bucket::new(60);
+    assert!(bucket.can_take(120.0, 0.0));
+    assert!(bucket.can_take(120.0, 0.0), "checking spent nothing");
+    assert!(!bucket.can_take(61.0, 0.5), "half is kept");
+    assert!(bucket.take_keeping(60.0, 0.5));
+    assert!(!bucket.take(61.0));
 }
 
 #[tokio::test]

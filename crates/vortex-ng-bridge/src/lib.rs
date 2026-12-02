@@ -54,8 +54,9 @@ pub struct Limits {
     /// Bytes a session's client may send per minute (bursts of twice that), and the most the bridge sends it
     /// from the directory.
     pub bytes_per_min: u32,
-    /// Public lines the bridge passes to all its clients together per minute: each one goes to every session
-    /// on that directory (not announced).
+    /// Public lines the bridge passes to all its clients together per minute, each copy counted: a public line
+    /// goes to every session on its directory, and every copy is a gift wrap on the relays. Past it, copies are
+    /// dropped, so a public line may reach some sessions and not others (not announced).
     pub public_per_min: u32,
 }
 

@@ -1,7 +1,7 @@
 //! The bridge: reads frames addressed to its key, opens sessions, and holds one directory connection per
 //! session, passing through only what the draft allows.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -214,7 +214,7 @@ impl Bridge {
             per_directory: HashMap::new(),
             seen: HashSet::new(),
             opens: HashSet::new(),
-            opens_by_age: VecDeque::new(),
+            opens_by_expiry: BTreeSet::new(),
             replies: Arc::new(Semaphore::new(REPLIES_IN_FLIGHT)),
             public: Arc::new(Mutex::new(Bucket::new(public_per_min))),
             live: Arc::clone(&live),
@@ -265,7 +265,8 @@ struct Hub {
     seen: HashSet<EventId>,
     /// The rumor ids of paid `open`s still within [`OPEN_SKEW`], and when each leaves it.
     opens: HashSet<EventId>,
-    opens_by_age: VecDeque<(u64, EventId)>,
+    /// The same, ordered by when each leaves the window (dates may arrive out of order).
+    opens_by_expiry: BTreeSet<(u64, EventId)>,
     /// Answers to `open` on their way.
     replies: Arc<Semaphore>,
     /// Public lines passed to all sessions together.
@@ -396,7 +397,7 @@ impl Hub {
         if !self.opens.insert(rumor) {
             return;
         }
-        self.opens_by_age.push_back((dated + OPEN_SKEW, rumor));
+        self.opens_by_expiry.insert((dated + OPEN_SKEW, rumor));
         let mut set = relays.clone();
         set.sort();
         set.dedup();
@@ -462,7 +463,9 @@ impl Hub {
             public: Arc::clone(&self.public),
             n: 0,
             handshaken: false,
+            directory_shook: false,
             challenged: false,
+            verdict: false,
             proved: false,
         };
         let ended = self.ended_tx.clone();
@@ -487,11 +490,12 @@ impl Hub {
     /// Forget the `open`s that left the window, and publish the announcement again when due.
     async fn upkeep(&mut self) {
         let now = unix_now();
-        while let Some((until, rumor)) = self.opens_by_age.front().copied() {
+        // Kept while its date can still be taken: until `dated + OPEN_SKEW` inclusive.
+        while let Some(&(until, rumor)) = self.opens_by_expiry.first() {
             if until >= now {
                 break;
             }
-            self.opens_by_age.pop_front();
+            self.opens_by_expiry.pop_first();
             self.opens.remove(&rumor);
         }
         if self.announced_at.elapsed() >= self.config.timeouts.announce / 2 {
@@ -525,8 +529,30 @@ struct Session {
     /// The next frame number to the client.
     n: u64,
     handshaken: bool,
+    /// The directory's handshake, its nick-authentication challenge and its verdict have passed.
+    directory_shook: bool,
     challenged: bool,
+    verdict: bool,
     proved: bool,
+}
+
+/// What happens to a line from the directory.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pass {
+    /// The handshake or nick authentication: passed once, outside the budget.
+    Control,
+    /// A private or public line: passed within the budget.
+    Line,
+    Drop,
+}
+
+/// A task stopped when this is dropped.
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// What to do with a line from the client.
@@ -592,7 +618,8 @@ impl Session {
         let (read, mut write) = tokio::io::split(stream);
         // The directory's lines, read by a task of their own (reading a line is not cancel-safe).
         let (lines_tx, mut lines) = mpsc::channel::<Result<(u64, String), String>>(64);
-        let reader = tokio::spawn(async move {
+        // Stopped however `serve` ends, dropped by the session's timeout included.
+        let _reader = AbortOnDrop(tokio::spawn(async move {
             let mut read = BufReader::new(read);
             loop {
                 let line = read_wire_line(&mut read).await;
@@ -601,7 +628,7 @@ impl Session {
                     break;
                 }
             }
-        });
+        }));
         // The client's `open` was frame 0.
         let mut reorder = Reorder::new(1);
         let mut joiner = Joiner::default();
@@ -613,7 +640,7 @@ impl Session {
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         let started = Instant::now();
         let mut heard = Instant::now();
-        let close = 'session: loop {
+        'session: loop {
             tokio::select! {
                 frame = frames.recv() => {
                     let Some(frame) = frame else { break Some(Close::Done) };
@@ -643,6 +670,10 @@ impl Session {
                                 if wire::encode(kind, &line).is_err() {
                                     continue;
                                 }
+                                // The handshake's deadline holds between ticks too.
+                                if !self.handshaken && started.elapsed() > self.timeouts.handshake {
+                                    break 'session Some(Close::Invalid);
+                                }
                                 match self.judge_client_line(kind, &line) {
                                     Verdict::Forward => {
                                         if write_line(&mut write, kind, &line).await.is_err() {
@@ -666,19 +697,27 @@ impl Session {
                     }
                     Some(Ok((kind, line))) => {
                         // A line too long for the onion channel once encoded is dropped.
-                        if !self.passes_from_directory(kind) || wire::encode(kind, &line).is_err() {
+                        let pass = self.passes_from_directory(kind);
+                        if pass == Pass::Drop || wire::encode(kind, &line).is_err() {
                             continue;
                         }
-                        // Bounded per session, public lines dropped first; and public lines, which go to
-                        // every session on the directory, bounded for all sessions together.
-                        let public = kind == PUBMSG;
-                        let keep = if public { 0.5 } else { 0.0 };
-                        let within = out_bytes.take_keeping(line.len() as f64, keep)
-                            && out_lines.take_keeping(1.0, keep)
-                            && (!public
-                                || self.public.lock().map(|mut b| b.take(1.0)).unwrap_or(false));
-                        if !within {
-                            continue;
+                        // Lines are bounded per session, public ones dropped first; and public lines, which go
+                        // to every session on the directory, bounded for all sessions together (each copy
+                        // counts: it is what the relays carry). Every budget is checked before any is spent.
+                        // The handshake and nick authentication, once each, are not counted.
+                        if pass == Pass::Line {
+                            let public = kind == PUBMSG;
+                            let keep = if public { 0.5 } else { 0.0 };
+                            let bytes = line.len() as f64;
+                            let within = out_bytes.can_take(bytes, keep)
+                                && out_lines.can_take(1.0, keep)
+                                && (!public
+                                    || self.public.lock().map(|mut b| b.take(1.0)).unwrap_or(false));
+                            if !within {
+                                continue;
+                            }
+                            out_bytes.take_keeping(bytes, keep);
+                            out_lines.take_keeping(1.0, keep);
                         }
                         for body in pieces(kind, &line) {
                             if self.send(body).await.is_err() {
@@ -703,9 +742,7 @@ impl Session {
                     }
                 }
             }
-        };
-        reader.abort();
-        close
+        }
     }
 
     /// The draft's rules for a line from the client.
@@ -762,15 +799,24 @@ impl Session {
             })
     }
 
-    /// Whether a line of type `kind` from the directory goes to the client.
-    fn passes_from_directory(&mut self, kind: u64) -> bool {
+    /// Whether, and how, a line of type `kind` from the directory goes to the client: its handshake and the
+    /// nick authentication once each, outside the session's budget; private and public lines within it.
+    fn passes_from_directory(&mut self, kind: u64) -> Pass {
         match kind {
-            NICK_AUTH_CHALLENGE => {
-                self.challenged = true;
-                true
+            DN_HANDSHAKE if !self.directory_shook => {
+                self.directory_shook = true;
+                Pass::Control
             }
-            PRIVMSG | PUBMSG | DN_HANDSHAKE | NICK_AUTH_RESULT => true,
-            _ => false,
+            NICK_AUTH_CHALLENGE if !self.challenged => {
+                self.challenged = true;
+                Pass::Control
+            }
+            NICK_AUTH_RESULT if self.challenged && !self.verdict => {
+                self.verdict = true;
+                Pass::Control
+            }
+            PRIVMSG | PUBMSG => Pass::Line,
+            _ => Pass::Drop,
         }
     }
 }

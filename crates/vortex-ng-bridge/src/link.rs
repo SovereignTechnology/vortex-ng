@@ -239,14 +239,20 @@ impl Bucket {
     /// Take `amount` only if `keep` (a share of the capacity, 0 to 1) is left after it: what can wait is
     /// dropped first.
     pub fn take_keeping(&mut self, amount: f64, keep: f64) -> bool {
-        let now = Instant::now();
-        self.tokens = (self.tokens + now.duration_since(self.last).as_secs_f64() * self.per_second)
-            .min(self.capacity);
-        self.last = now;
-        if self.tokens - amount < self.capacity * keep {
+        if !self.can_take(amount, keep) {
             return false;
         }
         self.tokens -= amount;
         true
+    }
+
+    /// Whether [`Bucket::take_keeping`] would take `amount`, taking nothing: to check several budgets before
+    /// spending any.
+    pub fn can_take(&mut self, amount: f64, keep: f64) -> bool {
+        let now = Instant::now();
+        self.tokens = (self.tokens + now.duration_since(self.last).as_secs_f64() * self.per_second)
+            .min(self.capacity);
+        self.last = now;
+        self.tokens - amount >= self.capacity * keep
     }
 }
