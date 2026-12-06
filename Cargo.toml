@@ -48,14 +48,16 @@ vortex-ng-node = { path = "crates/vortex-ng-node" }
 bitcoin = { version = "=0.32.102", default-features = false, features = ["std", "base64"] }
 # NaCl crypto_box (Curve25519-XSalsa20-Poly1305), libsodium-compatible, as JoinMarket uses.
 crypto_box = "0.9.1"
-# rust-nostr 0.45.6 (2026-10-30): constant-time NIP-44 v2 HMAC check (security fix over 0.45.5). 0.45.7 only
-# fixes a nip49 build we do not use.
-nostr = { version = "=0.45.10", default-features = false, features = ["std", "os-rng", "nip04", "nip44", "nip59"] }
+# rust-nostr 0.45.9 (2026-12-02): keeps a `:` in a coordinate's identifier (our fix, nostrdevkit/nostr#1527), so
+# rust-nostr relays read an offer deletion's `a`; also has 0.45.8's NIP-05 address validation (a security fix; we
+# do not enable nip05). 0.45.6 and 0.45.7 are yanked; 0.45.10 only fixes NIP-66/NIP-34 tags we do not use. The
+# 7-day rule is met from 2026-12-09.
+nostr = { version = "=0.45.9", default-features = false, features = ["std", "os-rng", "nip04", "nip44", "nip59"] }
 # rust-bitcoin's minimal JSON-RPC client (HTTP over TCP, basic auth) for Core-compatible nodes.
 jsonrpc = "0.21.0"
 serde_json = { version = "1", features = ["raw_value"] }
-# rust-nostr's relay client. 0.45.6 (2026-11-03) is the only unyanked 0.45.x: 0.45.5/0.45.6 fix a
-# verification-cache bypass. The 7-day rule is met from 2026-11-10.
+# rust-nostr's relay client. 0.45.7 (2026-11-28) is the only unyanked 0.45.x: it fixes a NIP-42 auth bypass in
+# LocalRelay (tests only here), on top of 0.45.6's verification-cache fix. The 7-day rule is met from 2026-12-05.
 nostr-sdk = { version = "=0.45.7" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "sync", "io-util"] }
 futures = "0.3"

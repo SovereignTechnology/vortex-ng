@@ -392,8 +392,10 @@ per offer, and the `c` and `v` tags are dropped (a fidelity-bond value is only v
 - A maker's 31402 event can differ from its private answer. Takers act only on private answers.
 - Replay across channels is prevented by the `hostid`; replay within a session by NaCl's nonces and event-id
   deduplication.
-- Ephemeral `!orderbook` events can be spammed. Makers rate-limit their answers and relays rate-limit publishers;
-  the channel asks for no proof of work (see Rationale).
+- Ephemeral `!orderbook` events can be spammed, and the channel asks for no proof of work (see Rationale). Makers
+  SHOULD rate-limit their answers and relays MAY rate-limit publishers, but neither is required: a conforming
+  deployment can have no limit at all, and a maker that does not limit its answers can be made to publish without
+  bound.
 - Fidelity bonds remain the sybil defense; nothing here weakens their verification.
 
 ## Test Vectors
