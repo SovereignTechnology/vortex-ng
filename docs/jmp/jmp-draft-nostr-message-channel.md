@@ -281,9 +281,9 @@ Kinds 13 and 21403 are encrypted inside the wrap and never reach a relay. A conf
   channel.
 - **Filters and tags.** MUST support `kinds`, `#t`, `#f`, `#d`, `#p`, `since` and `limit`. MUST allow at least
   4 subscriptions per connection and 32 tags per event.
-- **Open writes.** MUST accept these kinds from any key, without payment, an allowlist, NIP-05 or AUTH: every key
-  here is ephemeral, and AUTH on publish would tie a wrap to its sender. MAY rate-limit. MAY require NIP-13
-  proof of work only at a difficulty this specification fixes; none is fixed yet.
+- **Open writes.** MUST accept these kinds from any key, without payment, an allowlist, NIP-05, AUTH or NIP-13
+  proof of work: every key here is ephemeral, AUTH on publish would tie a wrap to its sender, and this
+  specification fixes no proof of work (see Rationale). MAY rate-limit.
 - **Gift-wrap reads.** MAY require NIP-42 AUTH by the `p`-tagged key to deliver kind 1059 events, and SHOULD NOT
   deliver them to anyone else.
 - **Bursts and Tor.** SHOULD accept at least 60 events in 10 seconds from one connection. A taker's `!tx` to ten makers,
@@ -371,6 +371,13 @@ per offer, and the `c` and `v` tags are dropped (a fidelity-bond value is only v
 - **Expiry instead of presence.** IRC and directories know when a nick leaves; Nostr relays don't. An offer event's
   expiry, and the maker's republishing, do what leaving the channel did, so relays only ever hold events that
   expire within an hour.
+- **No proof of work.** Every key on this channel is ephemeral, so NIP-13 work per event would be the only
+  price a spammer pays. A low difficulty (about 8 bits on kind 21402) would barely slow one. A high one would
+  charge every taker for each `!tx`, about 40 gift wraps at once. A relay asking for a difficulty of its own would
+  split the channel between clients that pay it and clients that do not. JoinMarket-NG, asked in December 2026,
+  has no plans for a Nostr channel yet, so there is no other implementation to match. Spam is left to relay rate
+  limits and to makers limiting how often they answer `!orderbook`; a later revision can fix a difficulty if
+  relays need one.
 
 ## Security Considerations
 
@@ -385,8 +392,8 @@ per offer, and the `c` and `v` tags are dropped (a fidelity-bond value is only v
 - A maker's 31402 event can differ from its private answer. Takers act only on private answers.
 - Replay across channels is prevented by the `hostid`; replay within a session by NaCl's nonces and event-id
   deduplication.
-- Ephemeral `!orderbook` events can be spammed. Makers rate-limit answers; relays may demand NIP-13
-  proof-of-work.
+- Ephemeral `!orderbook` events can be spammed. Makers rate-limit their answers and relays rate-limit publishers;
+  the channel asks for no proof of work (see Rationale).
 - Fidelity bonds remain the sybil defense; nothing here weakens their verification.
 
 ## Test Vectors
