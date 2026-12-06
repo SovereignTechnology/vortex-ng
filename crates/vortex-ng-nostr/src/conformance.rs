@@ -1030,8 +1030,6 @@ mod tests {
         ] {
             assert!(matches!(outcome(check), Outcome::Note(_)), "{check}");
         }
-        // The mock relay is built on rust-nostr, whose coordinate parser (0.45) misreads the offer's `a` (its `d`
-        // holds a `:`): the deletion goes through on the `e` tags that name the offer events.
         // Expiry is reported either way; whether this relay honours it is what the check is for.
         for check in ["expired offer not served", "expired gift wrap not served"] {
             assert!(

@@ -99,7 +99,7 @@ pub const MAX_DELETION_IDS: usize = 30;
 /// Withdraw a maker's offer event for one pit: a NIP-09 deletion naming the event's `a` coordinate
 /// (`31402:<author>:<network>:<pit>`), as the draft requires when the offers are cancelled, and the `ids` (at most
 /// [`MAX_DELETION_IDS`]) of the offer events it published that may still be live. Some relays act only on `e`
-/// (nostr-rs-relay 0.10), and rust-nostr's parser (0.45) misreads a coordinate whose `d` holds a `:`, as
+/// (nostr-rs-relay 0.10), and rust-nostr's parser before 0.45.9 misreads a coordinate whose `d` holds a `:`, as
 /// `<network>:<pit>` does. [`offer_deletions`] splits more ids over several deletions.
 pub fn offer_deletion(
     keys: &NickKeys,

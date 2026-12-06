@@ -150,7 +150,7 @@ A maker publishes its live offers for one pit as one addressable event:
   seconds while its offers are live, and MUST republish, or delete with a NIP-09 kind 5 event, when an offer
   changes or is cancelled. The deletion names the event's `a` coordinate and, in `e` tags, every offer event of
   that `d` the maker published that may still be live. Some relays act only on `e` (nostr-rs-relay 0.10), and
-  some parsers misread an `a` whose `d` holds a `:`, as `<network>:<pit>` does (rust-nostr 0.45). A deletion
+  some parsers misread an `a` whose `d` holds a `:`, as `<network>:<pit>` does (rust-nostr before 0.45.9). A deletion
   names at most 30 events, so that with its `a` and `k` tags it stays within 32 tags; more take several
   deletions, each with the `a` and `k` tags.
 - A taker MUST treat these events as a discovery cache only. The offers it acts on are those the maker sends

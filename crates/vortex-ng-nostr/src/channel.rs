@@ -214,13 +214,13 @@ mod tests {
     use crate::socks::{DirectConnector, Outbound, SocksShim};
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_withdrawn_offer_is_gone_from_a_relay_that_cannot_read_its_coordinate() {
+    async fn a_withdrawn_offer_is_gone_from_the_relay() {
         use nostr::prelude::{Filter, Kind};
         use vortex_ng_channel::Channel;
         use vortex_ng_core::offer::{Offer, Pit};
 
-        // nostr-sdk's mock relay misreads the `a` coordinate of an offer (its `d` holds a `:`), as some relays
-        // do; the deletion names the offer events too, so the offers go all the same.
+        // The deletion names the offer's `a` coordinate and the offer events, so a relay that acts only on `e`
+        // (nostr-rs-relay 0.10) or misreads the coordinate (rust-nostr before 0.45.9) drops them too.
         let relay = MockRelay::run().await.unwrap();
         let url = relay.url().await.to_string();
         let maker = NickClient::connect(
