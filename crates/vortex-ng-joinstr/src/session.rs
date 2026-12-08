@@ -158,6 +158,19 @@ impl Peer {
         self.template.is_some()
     }
 
+    /// The registrations currently accepted into the log, for the transport's pre-broadcast check:
+    /// what each peer declared its input to be. Deterministic in the log, like [`Peer::step`].
+    pub fn registrations(&self) -> Vec<tx::Registration> {
+        tx::collect_inputs(
+            self.log.iter().map(String::as_str),
+            self.template.as_deref(),
+            self.terms(),
+        )
+        .into_iter()
+        .map(|(_, r)| r)
+        .collect()
+    }
+
     /// Begin: register our output.
     pub fn start(&mut self) -> Result<Vec<Action>, SessionError> {
         let output = PoolMessage::Output {
@@ -178,9 +191,14 @@ impl Peer {
         self.step()
     }
 
-    /// The inputs did not all arrive: start the recovery round. A no-op before our registration, after
-    /// the round is done, or once recovery has started.
+    /// The inputs did not all arrive, or cannot be combined into a valid transaction: start the
+    /// recovery round. A no-op before our registration, after the round is done, or once recovery
+    /// has started.
     pub fn on_timeout(&mut self) -> Result<Vec<Action>, SessionError> {
+        self.start_recovery()
+    }
+
+    fn start_recovery(&mut self) -> Result<Vec<Action>, SessionError> {
         let Some(template) = self.template.clone() else {
             return Ok(Vec::new());
         };
@@ -277,8 +295,17 @@ impl Peer {
         .map(|(_, r)| r)
         .collect();
         if registrations.len() >= self.pool.peers as usize {
-            let transaction = tx::combine(&registrations, &template, self.fee_bounds())
-                .map_err(SessionError::Tx)?;
+            let transaction = match tx::combine(&registrations, &template, self.fee_bounds()) {
+                Ok(transaction) => transaction,
+                Err(combine_error) => {
+                    // The registered inputs cannot form a valid round (a lying or stale registration,
+                    // or a fee outside the bounds). Do not tear the session down: fall back to the
+                    // recovery round, which pays each registrant their own coin back.
+                    return self
+                        .start_recovery()
+                        .or_else(|_| Err(SessionError::Tx(combine_error)));
+                }
+            };
             self.done = true;
             actions.push(Action::Broadcast(transaction));
         }

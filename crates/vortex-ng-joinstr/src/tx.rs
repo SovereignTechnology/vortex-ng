@@ -212,8 +212,10 @@ pub struct Registration {
 /// witness, version 2, locktime 0; a final scriptSig may be absent or empty (R6.5). With the pool's
 /// `template` it must sign exactly those outputs in order; without one (inputs seen before the outputs are
 /// settled) its own outputs are taken, and [`combine`] holds every registration to one template later.
-/// P2WPKH and P2TR key-spend signatures are verified and must carry the `ALL | ANYONECANPAY` byte; other
-/// script types are passed through for the node to judge.
+/// P2WPKH and P2TR key-spend signatures are verified and must carry the `ALL | ANYONECANPAY` byte.
+/// Any other script type, or a P2TR witness that is not exactly one key-spend signature (e.g. a script
+/// path), is rejected: it cannot be verified here, and the final transaction is checked against the chain
+/// before broadcast.
 pub fn read_registration(
     psbt_base64: &str,
     template: Option<&[TxOut]>,
@@ -267,16 +269,21 @@ pub fn read_registration(
         secp.verify_ecdsa(&digest, &signature.signature, &public.0)
             .map_err(|_| TxError::Signature)?;
     } else if let Some(output_key) = p2tr_key(script) {
-        // A key spend: one element, 65 bytes with the sighash byte. Script-path spends are passed through.
-        if let (Some(sig), 1) = (witness.nth(0), witness.len()) {
-            let signature = taproot::Signature::from_slice(sig).map_err(|_| TxError::Signature)?;
-            if signature.sighash_type != TapSighashType::AllPlusAnyoneCanPay {
-                return Err(TxError::Signature);
-            }
-            let digest = taproot_digest(&signed, &coin).ok_or(TxError::Signature)?;
-            secp.verify_schnorr(&signature.signature, &digest, &output_key)
-                .map_err(|_| TxError::Signature)?;
+        // A key spend: exactly one element, 65 bytes with the sighash byte. Anything else (a script
+        // path, an empty witness remnant) cannot be verified against the output key: refuse it.
+        let (Some(sig), 1) = (witness.nth(0), witness.len()) else {
+            return Err(TxError::Signature);
+        };
+        let signature = taproot::Signature::from_slice(sig).map_err(|_| TxError::Signature)?;
+        if signature.sighash_type != TapSighashType::AllPlusAnyoneCanPay {
+            return Err(TxError::Signature);
         }
+        let digest = taproot_digest(&signed, &coin).ok_or(TxError::Signature)?;
+        secp.verify_schnorr(&signature.signature, &digest, &output_key)
+            .map_err(|_| TxError::Signature)?;
+    } else {
+        // Neither P2WPKH nor a P2TR key spend: nothing verifiable, so nothing registrable.
+        return Err(TxError::Registration("unsupported scriptPubKey"));
     }
     Ok(Registration {
         outpoint: txin.previous_output,

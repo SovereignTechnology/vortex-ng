@@ -9,7 +9,7 @@
 //! nick's own connection answers NIP-42 AUTH, with the nick key; the one gift wraps go out on never does.
 //! [`NickClient::next`] yields only events that passed every check of the draft, deduplicated by event id.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -32,8 +32,12 @@ use crate::{ChannelError, KIND_OFFER, KIND_PUBLIC};
 pub const MAX_SEND_RELAYS: usize = 4;
 /// Incomplete split messages kept, in total.
 const REASSEMBLY_CAP: usize = 256;
-/// Event ids remembered for deduplication before the set is reset.
+/// Event ids remembered for deduplication before the oldest are evicted (FIFO).
 const SEEN_CAP: usize = 100_000;
+/// Offers fetched on subscribe; far more than a market needs, and bounded.
+const OFFER_LIMIT: usize = 512;
+/// How far into the future an event's `created_at` may be before it is dropped (clock skew).
+const MAX_FUTURE_SKEW: u64 = 15 * 60;
 
 /// The current Unix time, seconds.
 pub fn unix_now() -> u64 {
@@ -70,6 +74,7 @@ pub struct NickClient {
     // client `Sync`, so futures holding `&NickClient` can be spawned.
     notifications: std::sync::Mutex<Pin<Box<dyn Stream<Item = ClientNotification> + Send>>>,
     seen: HashSet<EventId>,
+    seen_order: VecDeque<EventId>,
     reassembler: Reassembler,
     /// Unlinked lines being published.
     unlinked: SideTasks,
@@ -103,6 +108,60 @@ pub fn relay_client(path: &NickPath, auth: Option<&nostr::key::Keys>) -> Client 
         builder = builder.authenticator(SignerAuthenticator::new(keys.clone()));
     }
     builder.build()
+}
+
+/// The host part of a `ws://`/`wss://` URL, lowercased, brackets stripped from IPv6 literals.
+fn relay_host(url: &str) -> Option<String> {
+    let rest = url.split_once("://")?.1;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let hostport = authority.rsplit('@').next()?;
+    if let Some(bracketed) = hostport.strip_prefix('[') {
+        let host = bracketed.split(']').next()?.to_ascii_lowercase();
+        return (!host.is_empty()).then_some(host);
+    }
+    let host = hostport.split(':').next()?.to_ascii_lowercase();
+    (!host.is_empty()).then_some(host)
+}
+
+fn is_public_ipv4(octets: [u8; 4]) -> bool {
+    let [a, b, ..] = octets;
+    !(a == 0
+        || a == 10
+        || a == 127
+        || (a == 172 && (16..=31).contains(&b))
+        || (a == 192 && b == 168)
+        || (a == 169 && b == 254)
+        || a >= 224)
+}
+
+/// Whether `url` is a `ws://`/`wss://` relay on a public host, safe for this nick to dial on a peer's
+/// say-so. Literal loopback, private, link-local, multicast and unspecified addresses (v4 and v6) and
+/// `localhost`-style names are refused. Hostnames are not resolved here: a name that resolves to a
+/// private address is out of scope for this check, and the relays a maker/taker dials are also bound
+/// by the peer's own choice of relays.
+fn is_allowed_peer_relay(url: &str) -> bool {
+    if !(url.starts_with("ws://") || url.starts_with("wss://")) {
+        return false;
+    }
+    let Some(host) = relay_host(url) else {
+        return false;
+    };
+    if host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") {
+        return false;
+    }
+    if let Ok(v4) = host.parse::<std::net::Ipv4Addr>() {
+        return is_public_ipv4(v4.octets());
+    }
+    if let Ok(v6) = host.parse::<std::net::Ipv6Addr>() {
+        if let Some(mapped) = v6.to_ipv4_mapped() {
+            return is_public_ipv4(mapped.octets());
+        }
+        let segments = v6.segments();
+        let unique_local = (segments[0] & 0xfe00) == 0xfc00;
+        let link_local = (segments[0] & 0xffc0) == 0xfe80;
+        return !(v6.is_loopback() || v6.is_unspecified() || unique_local || link_local);
+    }
+    true
 }
 
 impl NickClient {
@@ -161,6 +220,7 @@ impl NickClient {
             sender: tokio::sync::OnceCell::new(),
             notifications: std::sync::Mutex::new(notifications),
             seen: HashSet::new(),
+            seen_order: VecDeque::new(),
             reassembler: Reassembler::new(REASSEMBLY_CAP),
             unlinked: SideTasks::new(MAX_UNLINKED),
             offers: std::sync::Mutex::new(HashMap::new()),
@@ -270,7 +330,9 @@ impl NickClient {
             filters.push(
                 Filter::new()
                     .kind(Kind::Custom(KIND_OFFER))
-                    .hashtag(tag.clone()),
+                    .hashtag(tag.clone())
+                    .since(since)
+                    .limit(OFFER_LIMIT),
             );
         }
         if public {
@@ -304,38 +366,65 @@ impl NickClient {
     }
 
     /// Send a JMP-0001 private-message line to `to` (its Nostr key) on up to [`MAX_SEND_RELAYS`] of its
-    /// advertised relays. Every part must be accepted by at least one of them.
+    /// advertised relays. Every part must be accepted by at least one of them. The recipient's relays are
+    /// connected for the send and detached afterwards: a peer's choice of relay must not become part of
+    /// this nick's pool, where it would receive every future broadcast of ours. Relays that are not
+    /// `ws://`/`wss://` to a public host, and relays that fail to connect, are skipped; the send fails
+    /// only if no target remains.
     pub async fn send_line(
         &self,
         to: &nostr::key::PublicKey,
         to_relays: &[String],
         line: &str,
     ) -> Result<(), ChannelError> {
-        let targets: Vec<&String> = to_relays.iter().take(MAX_SEND_RELAYS).collect();
+        let targets: Vec<&str> = to_relays
+            .iter()
+            .filter(|relay| is_allowed_peer_relay(relay))
+            .take(MAX_SEND_RELAYS)
+            .map(String::as_str)
+            .collect();
         if targets.is_empty() {
-            return Err(ChannelError::Invalid("recipient advertises no relay"));
+            return Err(ChannelError::Invalid(
+                "recipient advertises no usable relay",
+            ));
         }
         let sender = self.sender().await?;
+        let mut connected: Vec<&str> = Vec::with_capacity(targets.len());
         for relay in &targets {
-            sender
-                .add_relay(relay.as_str())
-                .and_connect()
-                .await
-                .map_err(io)?;
-        }
-        for wrap in wrap_line(&self.keys, to, line, &self.relays, unix_now())? {
-            let out = sender
-                .send_event(&wrap)
-                .to(targets.iter().map(|r| r.as_str()))
-                .await
-                .map_err(io)?;
-            if out.success.is_empty() {
-                return Err(ChannelError::Crypto(
-                    "no recipient relay accepted the message".into(),
-                ));
+            match sender.add_relay(*relay).and_connect().await {
+                Ok(_) => connected.push(relay),
+                Err(_) => continue,
             }
         }
-        Ok(())
+        if connected.is_empty() {
+            return Err(ChannelError::Crypto(
+                "no recipient relay accepted a connection".into(),
+            ));
+        }
+        let result = async {
+            for wrap in wrap_line(&self.keys, to, line, &self.relays, unix_now())? {
+                let out = sender
+                    .send_event(&wrap)
+                    .to(connected.iter().copied())
+                    .await
+                    .map_err(io)?;
+                if out.success.is_empty() {
+                    return Err(ChannelError::Crypto(
+                        "no recipient relay accepted the message".into(),
+                    ));
+                }
+            }
+            Ok(())
+        }
+        .await;
+        // Detach the recipient's relays from the gift-wrap path again, unless one of them is also our
+        // own relay: our later sends must not flow to a relay the recipient chose.
+        for relay in connected {
+            if !self.relays.iter().any(|own| own == relay) {
+                let _ = sender.remove_relay(relay).await;
+            }
+        }
+        result
     }
 
     /// Wait up to `wait` for the next event that passes every check. `None` on timeout or shutdown.
@@ -353,11 +442,14 @@ impl NickClient {
                 ClientNotification::Message { .. } => continue,
             };
             if self.seen.len() >= SEEN_CAP {
-                self.seen.clear();
+                if let Some(oldest) = self.seen_order.pop_front() {
+                    self.seen.remove(&oldest);
+                }
             }
             if !self.seen.insert(event.id) {
                 continue;
             }
+            self.seen_order.push_back(event.id);
             if let Some(incoming) = self.check(&event) {
                 return Some(incoming);
             }
@@ -366,6 +458,11 @@ impl NickClient {
 
     fn check(&mut self, event: &Event) -> Option<Incoming> {
         let now = unix_now();
+        // Drop events from the future: they would otherwise linger in the dedup set and in readers'
+        // books forever.
+        if event.created_at.as_secs() > now.saturating_add(MAX_FUTURE_SKEW) {
+            return None;
+        }
         if event.kind == Kind::GiftWrap {
             let received = unwrap(&self.keys, event).ok()?;
             let delivered = self.reassembler.push(received, now)?;
