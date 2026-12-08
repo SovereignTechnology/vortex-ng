@@ -17,7 +17,7 @@ use vortex_ng_autct::rpc::Client as AutctClient;
 
 use vortex_ng_chain::ChainLookup;
 use vortex_ng_core::bitcoin::secp256k1::SecretKey;
-use vortex_ng_core::bitcoin::{OutPoint, Transaction};
+use vortex_ng_core::bitcoin::{OutPoint, Transaction, TxOut};
 use vortex_ng_joinstr::message::{PoolMessage, admit_join};
 use vortex_ng_joinstr::pool::{Pool, Transport, accept_credentials};
 use vortex_ng_joinstr::session::{Action, Peer};
@@ -172,7 +172,12 @@ pub async fn join_pool(
     let mut result = Err(NodeError::Timeout);
     while let Some(left) = until.checked_duration_since(Instant::now()) {
         let plaintext = match client.next(left).await {
-            Some(PoolIncoming::Direct { plaintext, .. }) => plaintext,
+            // Only the pool itself may answer: anyone on the relay can send a `reject` (or a fake
+            // credentials object), so the sender must be the announced pool key.
+            Some(PoolIncoming::Direct {
+                sender, plaintext, ..
+            }) if sender == pool.public_key => plaintext,
+            Some(PoolIncoming::Direct { .. }) => continue,
             Some(PoolIncoming::Announcement { .. }) => continue,
             None => break,
         };
@@ -227,17 +232,27 @@ async fn admission(
 /// transaction absent, a second peer broadcasts it, and the peer then finds its coins spent and fails a round
 /// that is done. Asked in this order, a coin that is seen spent was spent by something that was already on the
 /// node, and the transaction is looked for after that: if it is ours, it is there.
-fn coins_unspent_or_tx_known(chain: &impl ChainLookup, tx: &Transaction) -> bool {
-    tx.input
-        .iter()
-        .all(|i| matches!(chain.utxo(&i.previous_output), Ok(Some(_))))
-        || matches!(
-            chain.utxo(&OutPoint {
-                txid: tx.compute_txid(),
-                vout: 0
-            }),
-            Ok(Some(_))
+/// Every coin must also match what its registrant declared (value and script): a registration that
+/// lies about its coin must not reach the network. `declared` maps each input's outpoint to the
+/// `witness_utxo` the registration carried.
+fn coins_unspent_or_tx_known(
+    chain: &impl ChainLookup,
+    tx: &Transaction,
+    declared: &std::collections::HashMap<OutPoint, TxOut>,
+) -> bool {
+    tx.input.iter().all(|i| {
+        matches!(
+            (chain.utxo(&i.previous_output), declared.get(&i.previous_output)),
+            (Ok(Some(u)), Some(coin))
+                if u.value == coin.value && u.script_pubkey == coin.script_pubkey
         )
+    }) || matches!(
+        chain.utxo(&OutPoint {
+            txid: tx.compute_txid(),
+            vout: 0
+        }),
+        Ok(Some(_))
+    )
 }
 
 /// Run `peer`'s session on the pool's channel until it yields the transaction, and return it.
@@ -270,9 +285,16 @@ pub async fn run_pool(
             match action {
                 Action::Send(text) => client.send(&pool_key, &text).await?,
                 Action::Broadcast(tx) => {
-                    if !blocking(|| coins_unspent_or_tx_known(chain, &tx)) {
+                    // Every input must exist and match what its registrant declared (value and
+                    // script): a registration that lies about its coin must not reach the network.
+                    let declared: std::collections::HashMap<_, _> = peer
+                        .registrations()
+                        .into_iter()
+                        .map(|r| (r.outpoint, r.coin))
+                        .collect();
+                    if !blocking(|| coins_unspent_or_tx_known(chain, &tx, &declared)) {
                         return Err(NodeError::Pool(
-                            "the transaction spends a coin that is not unspent".into(),
+                            "a registered coin is spent or does not match its declaration".into(),
                         ));
                     }
                     return Ok(tx);
@@ -637,13 +659,25 @@ mod tests {
     impl ChainLookup for BroadcastAfter {
         fn utxo(&self, outpoint: &OutPoint) -> Result<Option<Utxo>, String> {
             let broadcast = self.asked.fetch_add(1, Ordering::SeqCst) >= self.before;
-            let is_coin = (1..=3u8).any(|i| coin(i).0 == *outpoint);
-            Ok((is_coin != broadcast).then(|| Utxo {
-                value: Amount::from_sat(99_750),
-                script_pubkey: address(&key(150)).script_pubkey(),
-                confirmations: 0,
-                coinbase: false,
-            }))
+            let declared = (1..=3u8)
+                .map(coin)
+                .find(|(o, _)| o == outpoint)
+                .map(|(_, t)| t);
+            Ok(match declared {
+                Some(coin) => (!broadcast).then(|| Utxo {
+                    value: coin.value,
+                    script_pubkey: coin.script_pubkey,
+                    confirmations: 0,
+                    coinbase: false,
+                }),
+                // Not one of the three coins: the round's own first output, once the broadcast landed.
+                None => broadcast.then(|| Utxo {
+                    value: Amount::from_sat(99_750),
+                    script_pubkey: address(&key(150)).script_pubkey(),
+                    confirmations: 0,
+                    coinbase: false,
+                }),
+            })
         }
         fn tip_height(&self) -> Result<u32, String> {
             Ok(300)
@@ -673,6 +707,7 @@ mod tests {
     #[test]
     fn a_broadcast_landing_between_the_questions_does_not_fail_the_round() {
         let tx = round_of_three();
+        let declared: std::collections::HashMap<_, _> = (1..=3u8).map(coin).collect();
         // Three coins and then the transaction are asked at most: the other peer's broadcast may land before
         // any of those four, or after all of them.
         for before in 0..=4 {
@@ -681,7 +716,7 @@ mod tests {
                 before,
             };
             assert!(
-                coins_unspent_or_tx_known(&chain, &tx),
+                coins_unspent_or_tx_known(&chain, &tx, &declared),
                 "the broadcast landed after {before} questions"
             );
         }
@@ -690,9 +725,11 @@ mod tests {
     #[test]
     fn coins_spent_by_another_transaction_still_fail_the_round() {
         // `Coins::default()` holds nothing: the coins are spent and the round's own output was never there.
+        let declared: std::collections::HashMap<_, _> = (1..=3u8).map(coin).collect();
         assert!(!coins_unspent_or_tx_known(
             &Coins::default(),
-            &round_of_three()
+            &round_of_three(),
+            &declared
         ));
     }
 

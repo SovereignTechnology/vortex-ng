@@ -15,11 +15,11 @@ ignore = [
     # (`cargo tree -e features -i libsqlite3-sys` shows default/pkg-config only): it links the system
     # SQLite, which the distro patches. arti 0.47 and 0.48 cap rusqlite < 0.41, so no arti release can take
     # libsqlite3-sys 0.39 yet; re-check at each arti bump and drop this ignore when it can.
-    { id = "RUSTSEC-2026-0459", reason = "system SQLite, not bundled; arti caps rusqlite < 0.41" },
+    { id = "RUSTSEC-2026-0459", reason = "system SQLite, not bundled; arti caps rusqlite < 0.41 (reviewed 2026-12-07, still pinned)" },
     # Marvin attack: RSA *decryption* timing. arti uses rsa only to verify legacy Tor relay signatures.
-    { id = "RUSTSEC-2023-0071", reason = "rsa used for signature verification only (arti)" },
+    { id = "RUSTSEC-2023-0071", reason = "rsa used for signature verification only (arti) (reviewed 2026-12-07)" },
     # paste is unmaintained, a build-time proc macro with no maintained replacement in arti's tree.
-    { id = "RUSTSEC-2024-0436", reason = "build-time proc macro via arti's pwd-grp; no safe upgrade" },
+    { id = "RUSTSEC-2024-0436", reason = "build-time proc macro via arti's pwd-grp; no safe upgrade (reviewed 2026-12-07)" },
     # humantime is flagged unmaintained because chrono is; arti-client uses it to read durations. No other crate
     # in arti's tree does that job.
     { id = "RUSTSEC-2026-0542", reason = "humantime unmaintained; arti's tree only (feature tor), no replacement there" },
