@@ -1,0 +1,90 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 890" width="760" height="890" role="img" aria-labelledby="t d" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
+<title id="t">The CoinJoin channel cycle</title>
+<desc id="d">Four phases in a loop. Phase 1: coins are mixed in several taproot JoinMarket CoinJoins by vortex-ng, each with new counterparties. Phase 2: two private taproot Lightning channels are funded inside CoinJoins, the taker's equal output being the funding output: channel 1 from the initiator to a liquidity seller, paid with the initiator's mixed coins, and channel 2 from the seller to the accepting peer, paid with the seller's coins (liquidity the peer bought as a lease). Phase 3: a standard Mostro trade. The initiator, the BTC seller, pays the Mostro instance's hold invoice over channel 1 through the liquidity seller; on release the instance pays the accepting peer, the BTC buyer, through the seller over channel 2. Phase 4: the channels close cooperatively to fresh vortex-ng addresses and the coins are mixed again, back to phase 1. Options per channel: private taproot in a tr0 round by default, or public anchors in a wsh0 round.</desc>
+<defs>
+<marker id="ag" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#9aa0ab"/></marker>
+<marker id="ap" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#a99bff"/></marker>
+<marker id="am" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#e0a93a"/></marker>
+</defs>
+<rect x="0" y="0" width="760" height="890" rx="16" fill="#14161b"/>
+<text x="28" y="36" font-size="17" fill="#f2f3f5" text-anchor="start" font-weight="700">The CoinJoin channel cycle</text>
+<text x="732" y="36" font-size="11" fill="#8f95a1" text-anchor="end">bipnip · vortex-ng · Mostro</text>
+<rect x="28" y="56" width="704" height="118" rx="12" fill="none" stroke="#4b5060" stroke-width="1.2" stroke-dasharray="5 5"/>
+<text x="44" y="78" font-size="13" fill="#d7dae0" text-anchor="start" font-weight="600">Phase 1: Taproot JoinMarket mixing</text>
+<text x="716" y="78" font-size="11" fill="#8f95a1" text-anchor="end">vortex-ng · tr0 rounds</text>
+<rect x="56" y="92" width="176" height="64" rx="9" fill="#0f4f3f" stroke="#2fbf8f" stroke-width="1.3"/>
+<text x="144.0" y="120.0" font-size="13.5" fill="#e6fff6" text-anchor="middle" font-weight="600">CoinJoin 1</text>
+<text x="144.0" y="139.0" font-size="11" fill="#9fe3c9" text-anchor="middle">makers and takers</text>
+<rect x="292" y="92" width="176" height="64" rx="9" fill="#0f4f3f" stroke="#2fbf8f" stroke-width="1.3"/>
+<text x="380.0" y="120.0" font-size="13.5" fill="#e6fff6" text-anchor="middle" font-weight="600">CoinJoin 2</text>
+<text x="380.0" y="139.0" font-size="11" fill="#9fe3c9" text-anchor="middle">new counterparties</text>
+<rect x="528" y="92" width="176" height="64" rx="9" fill="#0f4f3f" stroke="#2fbf8f" stroke-width="1.3"/>
+<text x="616.0" y="120.0" font-size="13.5" fill="#e6fff6" text-anchor="middle" font-weight="600">CoinJoin N</text>
+<text x="616.0" y="139.0" font-size="11" fill="#9fe3c9" text-anchor="middle">mixed P2TR outputs</text>
+<path d="M232,124 H290" fill="none" stroke="#9aa0ab" stroke-width="1.5" marker-end="url(#ag)"/>
+<path d="M468,124 H526" fill="none" stroke="#9aa0ab" stroke-width="1.5" marker-end="url(#ag)"/>
+<path d="M380,174 V204" fill="none" stroke="#9aa0ab" stroke-width="1.5" marker-end="url(#ag)"/>
+<rect x="28" y="206" width="704" height="200" rx="12" fill="none" stroke="#4b5060" stroke-width="1.2" stroke-dasharray="5 5"/>
+<text x="44" y="228" font-size="13" fill="#d7dae0" text-anchor="start" font-weight="600">Phase 2: Channels funded inside CoinJoins</text>
+<text x="716" y="228" font-size="11" fill="#8f95a1" text-anchor="end">the taker's equal output is the funding output</text>
+<rect x="56" y="242" width="300" height="60" rx="9" fill="#0f4f3f" stroke="#2fbf8f" stroke-width="1.3"/>
+<text x="206.0" y="268.0" font-size="13.5" fill="#e6fff6" text-anchor="middle" font-weight="600">Initiator's CoinJoin round</text>
+<text x="206.0" y="287.0" font-size="11" fill="#9fe3c9" text-anchor="middle">mixed inputs; its equal output funds channel 1</text>
+<rect x="404" y="242" width="300" height="60" rx="9" fill="#0f4f3f" stroke="#2fbf8f" stroke-width="1.3"/>
+<text x="554.0" y="268.0" font-size="13.5" fill="#e6fff6" text-anchor="middle" font-weight="600">Seller's CoinJoin round</text>
+<text x="554.0" y="287.0" font-size="11" fill="#9fe3c9" text-anchor="middle">seller's coins; its equal output funds channel 2</text>
+<path d="M206,302 V324" fill="none" stroke="#9aa0ab" stroke-width="1.5" marker-end="url(#ag)"/>
+<path d="M554,302 V324" fill="none" stroke="#9aa0ab" stroke-width="1.5" marker-end="url(#ag)"/>
+<rect x="56" y="326" width="300" height="60" rx="9" fill="#3a2f7a" stroke="#8f7cf7" stroke-width="1.3"/>
+<text x="206.0" y="352.0" font-size="13.5" fill="#f0edff" text-anchor="middle" font-weight="600">Taproot channel 1</text>
+<text x="206.0" y="371.0" font-size="11" fill="#c9c0ff" text-anchor="middle">private · initiator → liquidity seller</text>
+<rect x="404" y="326" width="300" height="60" rx="9" fill="#3a2f7a" stroke="#8f7cf7" stroke-width="1.3"/>
+<text x="554.0" y="352.0" font-size="13.5" fill="#f0edff" text-anchor="middle" font-weight="600">Taproot channel 2</text>
+<text x="554.0" y="371.0" font-size="11" fill="#c9c0ff" text-anchor="middle">private · seller → accepting peer (a lease)</text>
+<path d="M380,406 V436" fill="none" stroke="#9aa0ab" stroke-width="1.5" marker-end="url(#ag)"/>
+<rect x="28" y="438" width="704" height="196" rx="12" fill="none" stroke="#4b5060" stroke-width="1.2" stroke-dasharray="5 5"/>
+<text x="44" y="460" font-size="13" fill="#d7dae0" text-anchor="start" font-weight="600">Phase 3: Mostro P2P trade over Lightning</text>
+<text x="716" y="460" font-size="11" fill="#8f95a1" text-anchor="end">any Mostro instance and client</text>
+<rect x="56" y="476" width="176" height="60" rx="9" fill="#3a3d44" stroke="#8b9099" stroke-width="1.3"/>
+<text x="144.0" y="502.0" font-size="13.5" fill="#f2f3f5" text-anchor="middle" font-weight="600">Initiator</text>
+<text x="144.0" y="521.0" font-size="11" fill="#c4c8cf" text-anchor="middle">BTC seller, pays the trade</text>
+<rect x="292" y="476" width="176" height="60" rx="9" fill="#3a3d44" stroke="#8b9099" stroke-width="1.3"/>
+<text x="380.0" y="502.0" font-size="13.5" fill="#f2f3f5" text-anchor="middle" font-weight="600">Liquidity seller</text>
+<text x="380.0" y="521.0" font-size="11" fill="#c4c8cf" text-anchor="middle">routes both payments</text>
+<rect x="528" y="476" width="176" height="60" rx="9" fill="#3a3d44" stroke="#8b9099" stroke-width="1.3"/>
+<text x="616.0" y="502.0" font-size="13.5" fill="#f2f3f5" text-anchor="middle" font-weight="600">Accepting peer</text>
+<text x="616.0" y="521.0" font-size="11" fill="#c4c8cf" text-anchor="middle">BTC buyer, gets paid</text>
+<path d="M232,506 H290" fill="none" stroke="#a99bff" stroke-width="1.6" marker-end="url(#ap)"/>
+<text x="261" y="497" font-size="10.5" fill="#c9c0ff" text-anchor="middle">channel 1</text>
+<path d="M468,506 H526" fill="none" stroke="#a99bff" stroke-width="1.6" marker-end="url(#ap)"/>
+<text x="497" y="497" font-size="10.5" fill="#c9c0ff" text-anchor="middle">channel 2</text>
+<rect x="270" y="572" width="220" height="48" rx="9" fill="#4a3a12" stroke="#e0a93a" stroke-width="1.3"/>
+<text x="380.0" y="592.0" font-size="13.5" fill="#fff4dc" text-anchor="middle" font-weight="600">Mostro instance</text>
+<text x="380.0" y="611.0" font-size="11" fill="#f0d49a" text-anchor="middle">hold invoice escrow, then payout</text>
+<path d="M350,536 V570" fill="none" stroke="#e0a93a" stroke-width="1.6" marker-end="url(#am)"/>
+<text x="342" y="558" font-size="10.5" fill="#f0d49a" text-anchor="end">① pays the hold invoice</text>
+<path d="M410,572 V538" fill="none" stroke="#e0a93a" stroke-width="1.6" marker-end="url(#am)"/>
+<text x="418" y="558" font-size="10.5" fill="#f0d49a" text-anchor="start">② payout on release</text>
+<path d="M380,634 V664" fill="none" stroke="#9aa0ab" stroke-width="1.5" marker-end="url(#ag)"/>
+<rect x="28" y="666" width="704" height="118" rx="12" fill="none" stroke="#4b5060" stroke-width="1.2" stroke-dasharray="5 5"/>
+<text x="44" y="688" font-size="13" fill="#d7dae0" text-anchor="start" font-weight="600">Phase 4: Close and mix again</text>
+<text x="716" y="688" font-size="11" fill="#8f95a1" text-anchor="end">each channel closes when its owner is done</text>
+<rect x="56" y="702" width="300" height="64" rx="9" fill="#0f4f3f" stroke="#2fbf8f" stroke-width="1.3"/>
+<text x="206.0" y="730.0" font-size="13.5" fill="#e6fff6" text-anchor="middle" font-weight="600">Taproot JoinMarket mix</text>
+<text x="206.0" y="749.0" font-size="11" fill="#9fe3c9" text-anchor="middle">same as phase 1, then round again</text>
+<rect x="404" y="702" width="300" height="64" rx="9" fill="#0f4f3f" stroke="#2fbf8f" stroke-width="1.3"/>
+<text x="554.0" y="730.0" font-size="13.5" fill="#e6fff6" text-anchor="middle" font-weight="600">Cooperative closes</text>
+<text x="554.0" y="749.0" font-size="11" fill="#9fe3c9" text-anchor="middle">to fresh vortex-ng addresses</text>
+<path d="M404,734 H358" fill="none" stroke="#9aa0ab" stroke-width="1.5" marker-end="url(#ag)"/>
+<path d="M56,734 H12 V124 H54" fill="none" stroke="#9aa0ab" stroke-width="1.5" marker-end="url(#ag)"/>
+<rect x="28" y="804" width="12" height="12" rx="3" fill="#0f4f3f" stroke="#2fbf8f" stroke-width="1.3"/>
+<text x="46" y="814" font-size="11.5" fill="#c4c8cf" text-anchor="start">On-chain CoinJoin (vortex-ng)</text>
+<rect x="238" y="804" width="12" height="12" rx="3" fill="#3a2f7a" stroke="#8f7cf7" stroke-width="1.3"/>
+<text x="256" y="814" font-size="11.5" fill="#c4c8cf" text-anchor="start">Lightning channel</text>
+<rect x="392" y="804" width="12" height="12" rx="3" fill="#3a3d44" stroke="#8b9099" stroke-width="1.3"/>
+<text x="410" y="814" font-size="11.5" fill="#c4c8cf" text-anchor="start">Trade peers</text>
+<rect x="518" y="804" width="12" height="12" rx="3" fill="#4a3a12" stroke="#e0a93a" stroke-width="1.3"/>
+<text x="536" y="814" font-size="11.5" fill="#c4c8cf" text-anchor="start">Mostro instance</text>
+<text x="28" y="846" font-size="11" fill="#b9bec8" text-anchor="start">Per channel: private taproot in a tr0 round (default), or public anchors in a wsh0 round.</text>
+<text x="28" y="864" font-size="11" fill="#b9bec8" text-anchor="start">Per run: mix rounds, remix rounds, CoinJoin fee cap, blinded or hinted payout invoice.</text>
+</svg>
