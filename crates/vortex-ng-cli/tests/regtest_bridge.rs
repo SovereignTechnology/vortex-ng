@@ -12,7 +12,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::BTreeSet;
-use std::os::unix::fs::PermissionsExt;
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::str::FromStr;
@@ -69,17 +70,38 @@ fn spawn(args: &[&str], log: &Path) -> Child {
         .unwrap()
 }
 
-/// A directory of its own, with a password file only its owner can read.
-fn workspace(name: &str) -> (PathBuf, String) {
-    let dir = std::env::temp_dir().join(format!(
+/// A test's own directory, removed when the test ends, however it ends (declare it before the processes
+/// that use it, so that they stop first).
+struct Workspace(PathBuf);
+
+impl Workspace {
+    fn join(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A directory of its own, with a password file only its owner can read, holding a password made now.
+fn workspace(name: &str) -> (Workspace, String) {
+    let dir = Workspace(std::env::temp_dir().join(format!(
         "vortex-ng-cli-{name}-{}-{:016x}",
         std::process::id(),
         random_u64()
-    ));
-    std::fs::create_dir(&dir).unwrap();
+    )));
+    std::fs::create_dir(&dir.0).unwrap();
     let password = dir.join("password");
-    std::fs::write(&password, "a test password").unwrap();
-    std::fs::set_permissions(&password, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&password)
+        .unwrap();
+    write!(file, "{:016x}{:016x}", random_u64(), random_u64()).unwrap();
     let password = password.to_str().unwrap().to_string();
     (dir, password)
 }
@@ -315,8 +337,7 @@ async fn bridges_are_refused_outside_regtest_and_checked_before_anything_starts(
         !key.exists(),
         "a key was made for a bridge that did not start"
     );
-    assert!(proxy.seen().is_empty(), "{:?}", proxy.seen());
-    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(proxy.accepted(), 0, "{:?}", proxy.seen());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -561,6 +582,5 @@ async fn a_round_through_vortex_ng_bridge_with_a_bridged_taker_and_maker() {
         );
     }
     drop(serving);
-    let _ = std::fs::remove_dir_all(&dir);
     println!("The bridge: a CoinJoin confirmed with a bridged taker and maker");
 }

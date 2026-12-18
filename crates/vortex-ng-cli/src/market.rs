@@ -4,7 +4,6 @@ use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::path::Path;
 use std::str::FromStr;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use vortex_ng_bridge::announce::BridgeAddress;
@@ -29,7 +28,7 @@ use vortex_ng_nostr::client::{NickClient, unix_now};
 use vortex_ng_nostr::keys::NickKeys;
 use vortex_ng_nostr::socks::Outbound;
 use vortex_ng_onion::wire::is_v3_onion;
-use vortex_ng_onion::{Directory, OnionChannel, OnionConfig, PeerPolicy, Serve, Tunnel};
+use vortex_ng_onion::{Directory, OnionChannel, OnionConfig, PeerPolicy, Serve};
 use vortex_ng_taker::{
     Coin, DEFAULT_BONDLESS_ALLOWANCE, Taker, TakerConfig, TakerError, choose_coins, podle_for,
     verify_bond,
@@ -37,6 +36,7 @@ use vortex_ng_taker::{
 use vortex_ng_wallet::{MIXDEPTHS, PitWallet};
 
 use crate::args::Args;
+use crate::bridge::{Route, route};
 use crate::claims::Claims;
 use crate::podle_log::PodleLog;
 use crate::seen_log::SeenLog;
@@ -357,13 +357,15 @@ enum Role {
 }
 
 /// The channels a command uses, as one set, and a label for each, in the set's order (what `channel_of`
-/// indexes). `serve` is what the onion channel serves; a taker's is `Serve::None`.
+/// indexes). `serve` is what the onion channel serves; a taker's is `Serve::None`. `route` is how the onion
+/// channel reaches the directories ([`crate::bridge::route`] for `meeting`).
 async fn channels(
     network: &str,
     meeting: &Meeting,
     outbound: &Outbound,
     role: Role,
     serve: Serve,
+    route: Route,
 ) -> Result<(ChannelSet, Vec<String>), Failure> {
     let maker = NickIdentity::generate();
     let identity = || match role {
@@ -382,21 +384,20 @@ async fn channels(
         labels.push("nostr".to_string());
     }
     // Through bridges, when given: every directory goes through one of them.
-    let (tunnel, directories): (Option<Arc<dyn Tunnel>>, Vec<Directory>) =
-        if meeting.bridges.is_empty() {
-            (None, meeting.directories.clone())
-        } else {
-            let (bridges, directories) =
-                crate::bridge::tunnel(network, &meeting.bridges, &meeting.directories, outbound)
-                    .await?;
-            (Some(Arc::new(bridges)), directories)
-        };
+    let Route {
+        tunnel,
+        directories,
+    } = route;
     let onion = !directories.is_empty();
     if onion {
         let config = OnionConfig {
             directories,
             network: network.to_string(),
-            timeout: Duration::from_secs(60),
+            timeout: if tunnel.is_some() {
+                crate::bridge::ATTEMPT
+            } else {
+                Duration::from_secs(60)
+            },
             // A taker connects directly to makers that serve an onion; on regtest, where setups run without
             // Tor, to loopback addresses too. A nick behind a bridge connects to nobody but the bridge.
             peers: if tunnel.is_some() {
@@ -483,8 +484,16 @@ pub(crate) fn orderbook(rest: &[String]) -> Result<(), Failure> {
     };
     let channel = channel_network(network);
     let (us, seen_on, book) = runtime()?.block_on(async {
-        let (mut client, labels) =
-            channels(channel, &meeting, &outbound, Role::Taker, Serve::None).await?;
+        let route = route(channel, &meeting.bridges, &meeting.directories, &outbound).await?;
+        let (mut client, labels) = channels(
+            channel,
+            &meeting,
+            &outbound,
+            Role::Taker,
+            Serve::None,
+            route,
+        )
+        .await?;
         let usable = |offer: &Offer| {
             only.is_none_or(|pit| offer.offer_type.pit == pit)
                 .then_some(0)
@@ -676,7 +685,9 @@ pub(crate) fn maker(rest: &[String]) -> Result<(), Failure> {
             )),
             _ => None,
         };
-        let (mut client, _) = channels(channel, &meeting, &outbound, Role::Maker, serve).await?;
+        let route = route(channel, &meeting.bridges, &meeting.directories, &outbound).await?;
+        let (mut client, _) =
+            channels(channel, &meeting, &outbound, Role::Maker, serve, route).await?;
         println!(
             "maker {} in the {pit_name} pit on {}, {}",
             client.nick(),
@@ -1144,6 +1155,16 @@ pub(crate) fn coinjoin(rest: &[String]) -> Result<(), Failure> {
     if let Some(lnd) = &lnd {
         lightning::check_before_round(lnd, &inputs)?;
     }
+    // The bridges are looked up before the coins are held and the commitment counts as used: a bridge that
+    // cannot be used, or does not reach a directory asked for, costs neither.
+    let channel = channel_network(network);
+    let rt = runtime()?;
+    let route = rt.block_on(route(
+        channel,
+        &meeting.bridges,
+        &meeting.directories,
+        &outbound,
+    ))?;
     // Held in `<wallet>.claims` for the round, so that a maker or a pool on this wallet puts none of them into
     // another transaction, until past the round's deadline (`round_window`).
     let (round_deadline, held_until) = round_window(wait, unix_now(), Instant::now());
@@ -1171,10 +1192,16 @@ pub(crate) fn coinjoin(rest: &[String]) -> Result<(), Failure> {
     if args.flag("strict-routes") {
         taker = taker.require_first_hand();
     }
-    let channel = channel_network(network);
-    let tx = runtime()?.block_on(async {
-        let (mut client, _) =
-            channels(channel, &meeting, &outbound, Role::Taker, Serve::None).await?;
+    let tx = rt.block_on(async {
+        let (mut client, _) = channels(
+            channel,
+            &meeting,
+            &outbound,
+            Role::Taker,
+            Serve::None,
+            route,
+        )
+        .await?;
         let gather = Duration::from_secs(wait.into());
         let round = run_taker(
             &mut taker,

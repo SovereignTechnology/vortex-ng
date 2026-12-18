@@ -102,10 +102,12 @@ vortex-ng bridge    --network <network> --relays <url[,url...]> --directories <h
 - `--directories <host:port[,...]>`: JoinMarket's onion directory nodes.
 - `--bridge <nprofile[,...]>`: one to four bridges (`docs/jmp/jmp-draft-onion-bridge.md`) that carry the onion
   directory channel over Nostr, for a machine that cannot reach Tor. Every directory node is then reached
-  through a bridge that announces it, picked at random for each connection. Without `--directories`, all the
-  directory nodes the bridges announce: that takes the bridges' word for which directory nodes there are, so
-  name them to decide that yourself. A nick behind a bridge connects to nobody else, so `maker --serve-onion`
-  is refused with it.
+  through a bridge that announces it, a different one for each connection in turn, and the next one when a
+  connection through one fails. Without `--directories`, all the directory nodes the bridges announce, up to
+  sixteen (with more, the command stops: name the ones to use). That takes the bridges' word for which
+  directory nodes there are, so name them to decide that yourself. Only the relays an `nprofile` names are
+  used for that bridge's sessions, whatever else it announces. A nick behind a bridge connects to nobody else,
+  so `maker --serve-onion` is refused with it.
 - `--irc <host:port[,...]>`: JoinMarket's IRC pit, as joinmarket-clientserver uses it. IRC uses TLS with
   certificate checks unless the host is an onion (Tor encrypts it) or loopback. `irc://host:port` asks for plain
   text and works on regtest only.

@@ -831,6 +831,18 @@ fn a_bridge_address_reads_back_and_names_what_a_client_can_use() {
     ] {
         assert_eq!(BridgeAddress::parse(wrong), None, "{wrong}");
     }
+    // Nor is one written that it would not read back.
+    for relays in [
+        vec![],
+        six.clone(),
+        vec!["https://relay.example".to_string()],
+    ] {
+        let address = BridgeAddress {
+            bridge: keys.public_key(),
+            relays,
+        };
+        assert!(address.to_nprofile().is_err(), "{address:?}");
+    }
 }
 
 #[tokio::test]
@@ -909,4 +921,114 @@ async fn a_client_finds_each_bridge_and_reaches_each_directory_through_one_that_
     };
     assert!(why.contains("no bridge reaches"), "{why}");
     assert_eq!((one.sessions(), other.sessions()), (1, 1));
+}
+
+/// A bridge that stopped while its announcement still stands costs a client one try, not the directory: the
+/// onion channel goes on through the next bridge, each in its own time. A directory keeps the identity the
+/// first bridge naming it gave, and only bridges that agree carry it. A client uses only the relays its
+/// address names, whatever else the bridge announces.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stopped_bridge_leaves_the_directory_to_the_next_and_routes_keep_their_identity() {
+    let relay = MockRelay::run().await.unwrap();
+    let url = relay.url().await.to_string();
+    let directory = TestDirectory::start(NETWORK, None).await;
+    let dead = bridge(&url, &directory, Admission::Pow(8), Timeouts::default()).await;
+    let stopped = dead.announcement().clone();
+    drop(dead);
+    let live = bridge(&url, &directory, Admission::Pow(8), Timeouts::default()).await;
+    let step = Duration::from_secs(3);
+    let bridges = Arc::new(Bridges::new(
+        &[stopped.clone(), live.announcement().clone()],
+        Outbound::Direct,
+        8,
+        step,
+    ));
+    assert_eq!(
+        vortex_ng_onion::Tunnel::routes(&*bridges, &directory.directory()),
+        2
+    );
+    // The bridges are taken in turn, so of two connections one starts at the stopped bridge; both get in.
+    let mut channels = Vec::new();
+    for _ in 0..2 {
+        let config = OnionConfig {
+            directories: vec![directory.directory()],
+            network: NETWORK.into(),
+            timeout: Duration::from_secs(20),
+            peers: PeerPolicy::Relay,
+            serve: Serve::None,
+            tunnel: Some(Arc::clone(&bridges) as Arc<dyn vortex_ng_onion::Tunnel>),
+        };
+        let channel = OnionChannel::connect(NickIdentity::generate(), config, &Outbound::Direct)
+            .await
+            .unwrap();
+        let nick = channel.nick().to_string();
+        until("the nick on the directory", || {
+            directory.nicks().contains(&nick)
+        })
+        .await;
+        channels.push(channel);
+    }
+    assert_eq!(live.sessions(), 2);
+
+    // Another bridge naming another identity for the same location is not a way to it.
+    let mut odd = live.announcement().clone();
+    odd.bridge = Keys::generate().public_key();
+    odd.directories[0].id = Some("elsewhere.test:5222".into());
+    let first = Bridges::new(
+        &[live.announcement().clone(), odd.clone()],
+        Outbound::Direct,
+        8,
+        step,
+    );
+    assert_eq!(first.directories(), &[directory.directory()][..]);
+    assert_eq!(
+        vortex_ng_onion::Tunnel::routes(&first, &directory.directory()),
+        1
+    );
+    let other = Bridges::new(
+        &[odd, live.announcement().clone()],
+        Outbound::Direct,
+        8,
+        step,
+    );
+    assert_eq!(
+        other.directories()[0].id.as_deref(),
+        Some("elsewhere.test:5222")
+    );
+    assert_eq!(
+        vortex_ng_onion::Tunnel::routes(&other, &other.directories()[0]),
+        1
+    );
+
+    // A bridge on two relays, found through one: the client's sessions use that one only.
+    let second = MockRelay::run().await.unwrap();
+    let second_url = second.url().await.to_string();
+    let both = Bridge::start(BridgeConfig {
+        keys: Keys::generate(),
+        network: NETWORK.into(),
+        relays: vec![url.clone(), second_url.clone()],
+        directories: vec![AnnouncedDirectory {
+            location: location(&directory),
+            id: None,
+        }],
+        admission: Admission::Pow(8),
+        limits: Limits::default(),
+        relay_outbound: Outbound::Direct,
+        directory_outbound: Outbound::Direct,
+        timeouts: Timeouts::default(),
+    })
+    .await
+    .unwrap();
+    assert_eq!(both.announcement().relays.len(), 2);
+    for named in [&url, &second_url] {
+        let address = BridgeAddress {
+            bridge: both.announcement().bridge,
+            relays: vec![named.clone()],
+        };
+        let found = find_announcement(&address, NETWORK, &Outbound::Direct, WAIT)
+            .await
+            .unwrap();
+        assert_eq!(found.relays, vec![named.clone()]);
+    }
+    drop(channels);
 }

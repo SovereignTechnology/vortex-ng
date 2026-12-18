@@ -178,7 +178,8 @@ pub struct OnionConfig {
     /// The network name in handshakes (`mainnet`, `testnet`, `signet`, `regtest`); a directory refuses
     /// another network's peers.
     pub network: String,
-    /// How long a connection and its handshake may take.
+    /// How long one attempt to reach a directory may take: the connection (or the tunnel's stream), the
+    /// handshake and nick authentication. A tunnel with several ways to a directory gets this for each.
     pub timeout: Duration,
     /// Direct connections to makers.
     pub peers: PeerPolicy,
@@ -202,6 +203,24 @@ pub trait Tunnel: Send + Sync + std::fmt::Debug + 'static {
         identity: &'a NickIdentity,
         network: &'a str,
     ) -> TunnelFuture<'a>;
+
+    /// How many ways the tunnel has to `directory`. An attempt to reach it tries the whole connection (the
+    /// stream, the handshake, nick authentication) up to this many times, each within the timeout, before it
+    /// counts as failed; the tunnel should take another way each time [`Tunnel::open`] is called.
+    fn routes(&self, _directory: &Directory) -> usize {
+        1
+    }
+}
+
+/// Most tries one attempt to reach a directory makes through a tunnel, however many ways it has.
+const MAX_ROUTES: usize = 16;
+
+/// How many tries one attempt to reach `directory` makes: one per way through the tunnel, else one.
+fn tries(config: &OnionConfig, directory: &Directory) -> usize {
+    config
+        .tunnel
+        .as_deref()
+        .map_or(1, |tunnel| tunnel.routes(directory).clamp(1, MAX_ROUTES))
 }
 
 /// Whether, and how, a maker serves.
@@ -556,20 +575,28 @@ async fn session(
     ready: &mut Option<mpsc::Sender<Result<(), String>>>,
 ) -> Result<(), String> {
     let directory = &shared.config.directories[index];
-    let opened = tokio::time::timeout(
-        shared.config.timeout,
-        open(
-            &shared.connector,
-            shared.config.tunnel.as_deref(),
-            directory,
-            &shared.identity,
-            &shared.config.network,
-            shared.location.as_deref(),
-        ),
-    )
-    .await
-    .map_err(|_| "timed out".to_string())
-    .and_then(|r| r);
+    // Through a tunnel with several ways, a way that fails anywhere before the directory accepts us (a bridge
+    // that never answers, a handshake that stalls) leaves the next way its own time.
+    let mut opened = Err("no attempt".to_string());
+    for _ in 0..tries(&shared.config, directory) {
+        opened = tokio::time::timeout(
+            shared.config.timeout,
+            open(
+                &shared.connector,
+                shared.config.tunnel.as_deref(),
+                directory,
+                &shared.identity,
+                &shared.config.network,
+                shared.location.as_deref(),
+            ),
+        )
+        .await
+        .map_err(|_| "timed out".to_string())
+        .and_then(|r| r);
+        if opened.is_ok() || shared.stop.load(Ordering::SeqCst) {
+            break;
+        }
+    }
     let (mut reader, mut writer) = match opened {
         Ok(io) => io,
         Err(e) => {
@@ -644,7 +671,7 @@ async fn supervise(shared: Arc<Shared>, index: usize, ready: mpsc::Sender<Result
 impl OnionChannel {
     /// Connect `identity`'s nick to the directories in `config`, through its own way out from `outbound`.
     /// Returns once one directory has accepted it (the others keep trying in the background), or fails when
-    /// none has within `config.timeout`.
+    /// none has within `config.timeout` for each way a tunnel has to it.
     pub async fn connect(
         identity: NickIdentity,
         config: OnionConfig,
@@ -662,7 +689,13 @@ impl OnionChannel {
             ));
         }
         let (inbox_tx, inbox_rx) = mpsc::channel(INBOX);
-        let timeout = config.timeout;
+        let most_tries = config
+            .directories
+            .iter()
+            .map(|directory| tries(&config, directory))
+            .max()
+            .unwrap_or(1);
+        let timeout = config.timeout * most_tries as u32;
         // Serving: a loopback listener, and where takers find it.
         let (listener, location, service) = match &config.serve {
             Serve::None => (None, None, None),

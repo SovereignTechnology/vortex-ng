@@ -42,8 +42,21 @@ impl BridgeAddress {
         })
     }
 
-    /// As an `nprofile`.
+    /// As an `nprofile`, which [`BridgeAddress::parse`] reads back: one to five relays, each a `ws://` or
+    /// `wss://` URL.
     pub fn to_nprofile(&self) -> Result<String, String> {
+        if self.relays.is_empty() || self.relays.len() > MAX_ANNOUNCE_RELAYS {
+            return Err(format!(
+                "a bridge address names one to {MAX_ANNOUNCE_RELAYS} relays"
+            ));
+        }
+        if let Some(relay) = self
+            .relays
+            .iter()
+            .find(|relay| !vortex_ng_nostr::valid_relay_url(relay))
+        {
+            return Err(format!("{relay}: not a ws:// or wss:// relay URL"));
+        }
         let relays = self
             .relays
             .iter()

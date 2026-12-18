@@ -78,8 +78,9 @@ where: at least one of these. None is on by default.
   --directories <host:port[,...]>  JoinMarket's onion directory nodes.
   --bridge <nprofile[,...]>        One to four bridges that carry the onion directory channel over Nostr,
                                    for a machine that cannot reach Tor: every directory node is then reached
-                                   through one of them. Without --directories, all those they announce:
-                                   the bridges then decide which directory nodes you see.
+                                   through one of them. Without --directories, all those they announce, up
+                                   to sixteen (name them when there are more): the bridges then decide
+                                   which directory nodes you see.
   --irc <host:port[,...]>          JoinMarket's IRC pit. TLS unless the host is an onion or loopback;
                                    `irc://host:port` is plain text, for regtest.
 --directories, --bridge and --irc work on regtest only in this pre-release, and are refused elsewhere;

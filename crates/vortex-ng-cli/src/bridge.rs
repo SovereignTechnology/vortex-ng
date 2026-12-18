@@ -5,6 +5,7 @@
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
+use std::sync::Arc;
 use std::time::Duration;
 
 use nostr::prelude::Keys;
@@ -17,7 +18,7 @@ use vortex_ng_bridge::tunnel::{Bridges, find_announcement};
 use vortex_ng_core::bitcoin::Network;
 use vortex_ng_node::channel_network;
 use vortex_ng_nostr::socks::Outbound;
-use vortex_ng_onion::Directory;
+use vortex_ng_onion::{Directory, Tunnel};
 use zeroize::Zeroizing;
 
 use crate::Failure;
@@ -37,6 +38,40 @@ const STEP: Duration = Duration::from_secs(30);
 const MAX_BRIDGE_RELAYS: usize = vortex_ng_bridge::announce::MAX_ANNOUNCE_RELAYS;
 /// How often a running bridge looks at how many sessions it holds.
 const REPORT_EVERY: Duration = Duration::from_secs(5);
+/// How long one way to a directory through one bridge may take: the work (up to about a minute at
+/// [`MAX_POW`]), the bridge's answer ([`STEP`]), and the directory's handshake and nick authentication. The
+/// onion channel gives each bridge that reaches a directory this much in turn.
+pub(crate) const ATTEMPT: Duration = Duration::from_secs(120);
+
+/// How the onion channel reaches its directories: through bridges, or by connections of its own.
+pub(crate) struct Route {
+    /// The bridges, if any.
+    pub(crate) tunnel: Option<Arc<dyn Tunnel>>,
+    /// The directories to reach.
+    pub(crate) directories: Vec<Directory>,
+}
+
+/// The route for `bridges` and `directories`: without bridges, the directories as given; with them, as
+/// [`tunnel`] finds. Done before anything about a round is recorded or sent, so that a bridge that cannot be
+/// used costs nothing.
+pub(crate) async fn route(
+    network: &str,
+    bridges: &[BridgeAddress],
+    directories: &[Directory],
+    outbound: &Outbound,
+) -> Result<Route, Failure> {
+    if bridges.is_empty() {
+        return Ok(Route {
+            tunnel: None,
+            directories: directories.to_vec(),
+        });
+    }
+    let (through, directories) = tunnel(network, bridges, directories, outbound).await?;
+    Ok(Route {
+        tunnel: Some(Arc::new(through)),
+        directories,
+    })
+}
 
 fn usage(why: &str) -> Failure {
     Failure::Usage(why.into())
