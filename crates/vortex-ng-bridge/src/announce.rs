@@ -1,7 +1,8 @@
 //! The bridge announcement (kind 31404): which directories a bridge reaches, where it reads, what it costs
 //! and what it allows.
 
-use nostr::prelude::{Event, EventBuilder, FinalizeEvent, Keys, Kind, Tag, Timestamp};
+use nostr::nips::nip19::{FromBech32, Nip19Profile, ToBech32};
+use nostr::prelude::{Event, EventBuilder, FinalizeEvent, Keys, Kind, RelayUrl, Tag, Timestamp};
 
 use crate::Limits;
 use crate::frame::{Admission, KIND_ANNOUNCE};
@@ -12,6 +13,47 @@ pub const MAX_ANNOUNCE_TTL: u64 = 7 * 24 * 3_600;
 pub const MAX_ANNOUNCE_RELAYS: usize = 5;
 /// Most directories an announcement names.
 pub const MAX_ANNOUNCE_DIRECTORIES: usize = 32;
+
+/// A bridge as a client names it: the bridge key and the relays where its announcement is found, written as a
+/// NIP-19 `nprofile`. A bridge prints its own when it starts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BridgeAddress {
+    /// The bridge key.
+    pub bridge: nostr::key::PublicKey,
+    /// Where its announcement is found: one to five `ws://` or `wss://` URLs.
+    pub relays: Vec<String>,
+}
+
+impl BridgeAddress {
+    /// From an `nprofile` with one to five relays, each a `ws://` or `wss://` URL.
+    pub fn parse(text: &str) -> Option<BridgeAddress> {
+        let profile = Nip19Profile::from_bech32(text.trim()).ok()?;
+        let relays: Vec<String> = profile
+            .relays
+            .iter()
+            .map(|relay| relay.as_str_without_trailing_slash().to_string())
+            .collect();
+        let usable = !relays.is_empty()
+            && relays.len() <= MAX_ANNOUNCE_RELAYS
+            && relays.iter().all(|r| vortex_ng_nostr::valid_relay_url(r));
+        usable.then_some(BridgeAddress {
+            bridge: profile.public_key,
+            relays,
+        })
+    }
+
+    /// As an `nprofile`.
+    pub fn to_nprofile(&self) -> Result<String, String> {
+        let relays = self
+            .relays
+            .iter()
+            .map(|relay| RelayUrl::parse(relay).map_err(|e| format!("{relay}: {e}")))
+            .collect::<Result<Vec<_>, _>>()?;
+        Nip19Profile::new(self.bridge, relays)
+            .to_bech32()
+            .map_err(|e| e.to_string())
+    }
+}
 
 /// A directory as an announcement names it.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -4,8 +4,10 @@ use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::path::Path;
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use vortex_ng_bridge::announce::BridgeAddress;
 use vortex_ng_chain::{Auth, CoreRpc};
 use vortex_ng_channel::Channel;
 use vortex_ng_channel::set::{ChannelSet, DynChannel};
@@ -27,7 +29,7 @@ use vortex_ng_nostr::client::{NickClient, unix_now};
 use vortex_ng_nostr::keys::NickKeys;
 use vortex_ng_nostr::socks::Outbound;
 use vortex_ng_onion::wire::is_v3_onion;
-use vortex_ng_onion::{Directory, OnionChannel, OnionConfig, PeerPolicy, Serve};
+use vortex_ng_onion::{Directory, OnionChannel, OnionConfig, PeerPolicy, Serve, Tunnel};
 use vortex_ng_taker::{
     Coin, DEFAULT_BONDLESS_ALLOWANCE, Taker, TakerConfig, TakerError, choose_coins, podle_for,
     verify_bond,
@@ -157,21 +159,27 @@ fn pick_relays(
 }
 
 /// Directory nodes a command may use at most.
-const MAX_DIRECTORIES: usize = 16;
+pub(crate) const MAX_DIRECTORIES: usize = 16;
 
-/// Where a command meets other peers: Nostr relays, JoinMarket's onion directory nodes, IRC servers.
+/// Where a command meets other peers: Nostr relays, JoinMarket's onion directory nodes (directly, or through
+/// bridges over Nostr), IRC servers.
 struct Meeting {
     relays: Vec<String>,
     directories: Vec<Directory>,
+    bridges: Vec<BridgeAddress>,
     irc: Vec<IrcServer>,
 }
 
 impl Meeting {
     fn describe(&self) -> String {
+        let directories = match (self.directories.len(), self.bridges.len()) {
+            (given, 0) => format!("{given} directory node(s)"),
+            (0, bridges) => format!("the directory nodes of {bridges} bridge(s)"),
+            (given, bridges) => format!("{given} directory node(s) through {bridges} bridge(s)"),
+        };
         format!(
-            "{} relay(s), {} directory node(s), {} IRC server(s)",
+            "{} relay(s), {directories}, {} IRC server(s)",
             self.relays.len(),
-            self.directories.len(),
             self.irc.len()
         )
     }
@@ -211,14 +219,16 @@ fn meeting(args: &Args) -> Result<Meeting, Failure> {
             }
         }
     };
-    if relays.is_empty() && directories.is_empty() && irc.is_empty() {
+    let bridges = crate::bridge::addresses(args)?;
+    if relays.is_empty() && directories.is_empty() && bridges.is_empty() && irc.is_empty() {
         return Err(usage(
-            "give at least one of `--relays`, `--directories`, `--irc`",
+            "give at least one of `--relays`, `--directories`, `--bridge`, `--irc`",
         ));
     }
     Ok(Meeting {
         relays,
         directories,
+        bridges,
         irc,
     })
 }
@@ -228,11 +238,17 @@ impl Meeting {
     /// here has been tried on a live network. Outside regtest they also need Tor; that is checked first,
     /// so the rule is already in force on the day the regtest limit goes.
     fn allowed_on(&self, network: Network, proxied: bool) -> Result<(), Failure> {
-        if (self.directories.is_empty() && self.irc.is_empty()) || network == Network::Regtest {
+        let legacy =
+            !self.directories.is_empty() || !self.bridges.is_empty() || !self.irc.is_empty();
+        if !legacy || network == Network::Regtest {
             return Ok(());
         }
-        Err(failed(if proxied {
-            "JoinMarket's onion directories and IRC are enabled on regtest only in this pre-release"
+        // Through a bridge the directories need no Tor of ours: that is what a bridge is for.
+        let need_tor =
+            (!self.directories.is_empty() && self.bridges.is_empty()) || !self.irc.is_empty();
+        Err(failed(if proxied || !need_tor {
+            "JoinMarket's onion directories, bridges to them and IRC are enabled on regtest only in this \
+             pre-release"
         } else {
             "outside regtest JoinMarket's onion directories and IRC need Tor (leave out `--direct`), and in \
              this pre-release they are enabled on regtest only"
@@ -314,6 +330,12 @@ fn serve(args: &Args, meeting: &Meeting) -> Result<Serve, Failure> {
     if !is_v3_onion(host) || port == 0 {
         return Err(wrong());
     }
+    if !meeting.bridges.is_empty() {
+        return Err(usage(
+            "`--serve-onion` and `--bridge` exclude each other: a nick that reaches the directory nodes through a \
+             bridge does not serve",
+        ));
+    }
     if meeting.directories.is_empty() {
         return Err(usage(
             "`--serve-onion` needs `--directories`: takers learn a maker's onion from the directory nodes",
@@ -359,14 +381,27 @@ async fn channels(
         set.push(Box::new(nostr));
         labels.push("nostr".to_string());
     }
-    if !meeting.directories.is_empty() {
+    // Through bridges, when given: every directory goes through one of them.
+    let (tunnel, directories): (Option<Arc<dyn Tunnel>>, Vec<Directory>) =
+        if meeting.bridges.is_empty() {
+            (None, meeting.directories.clone())
+        } else {
+            let (bridges, directories) =
+                crate::bridge::tunnel(network, &meeting.bridges, &meeting.directories, outbound)
+                    .await?;
+            (Some(Arc::new(bridges)), directories)
+        };
+    let onion = !directories.is_empty();
+    if onion {
         let config = OnionConfig {
-            directories: meeting.directories.clone(),
+            directories,
             network: network.to_string(),
             timeout: Duration::from_secs(60),
             // A taker connects directly to makers that serve an onion; on regtest, where setups run without
-            // Tor, to loopback addresses too.
-            peers: if network == "regtest" {
+            // Tor, to loopback addresses too. A nick behind a bridge connects to nobody but the bridge.
+            peers: if tunnel.is_some() {
+                PeerPolicy::Relay
+            } else if network == "regtest" {
                 PeerPolicy::Local
             } else {
                 PeerPolicy::Onion
@@ -376,7 +411,7 @@ async fn channels(
             // for joinmarket-clientserver's regtest testing mode: JoinMarket-NG's directories refuse a
             // location that is not a v3 onion.
             serve,
-            tunnel: None,
+            tunnel,
         };
         let onion = OnionChannel::connect(identity(), config, outbound)
             .await
@@ -390,7 +425,7 @@ async fn channels(
     if !meeting.relays.is_empty() {
         domains.push(NOSTR_HOSTID.to_string());
     }
-    if !meeting.directories.is_empty() {
+    if onion {
         domains.push(ONION_HOSTID.to_string());
     }
     for server in &meeting.irc {
@@ -422,6 +457,7 @@ pub(crate) fn orderbook(rest: &[String]) -> Result<(), Failure> {
         "network",
         "relays",
         "directories",
+        "bridge",
         "irc",
         "pit",
         "wait",
@@ -555,6 +591,7 @@ pub(crate) fn maker(rest: &[String]) -> Result<(), Failure> {
         "password-file",
         "relays",
         "directories",
+        "bridge",
         "irc",
         "pit",
         "fee-rel",
@@ -887,6 +924,7 @@ pub(crate) fn coinjoin(rest: &[String]) -> Result<(), Failure> {
         "password-file",
         "relays",
         "directories",
+        "bridge",
         "irc",
         "pit",
         "amount",
