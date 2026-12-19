@@ -6,6 +6,7 @@ use std::path::Path;
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
+use vortex_ng_bridge::announce::BridgeAddress;
 use vortex_ng_chain::{Auth, CoreRpc};
 use vortex_ng_channel::Channel;
 use vortex_ng_channel::set::{ChannelSet, DynChannel};
@@ -35,6 +36,7 @@ use vortex_ng_taker::{
 use vortex_ng_wallet::{MIXDEPTHS, PitWallet};
 
 use crate::args::Args;
+use crate::bridge::{Route, route};
 use crate::claims::Claims;
 use crate::podle_log::PodleLog;
 use crate::seen_log::SeenLog;
@@ -86,9 +88,14 @@ pub(crate) fn relays(args: &Args) -> Result<Vec<String>, Failure> {
 /// the round may still be answering, signing or checking its last one when the deadline passes.
 const HOLD_PAST_DEADLINE: Duration = Duration::from_secs(60);
 
+/// How long a coinjoin's steps between its round's window opening and the round itself may take: the coins'
+/// hold, their checks and the commitment's record. They come out of the round's time, so past this the round
+/// does not start.
+const BEFORE_ROUND: Duration = Duration::from_secs(60);
+
 /// A coinjoin round that gathers offers for `wait` seconds: when it must end (`now`, plus the gathering, plus five
 /// minutes for the round itself) and the Unix second its coins are held until. Both come from one moment, so
-/// setting up the round's channels (connections, the relays' NIP-11 documents) comes out of the round's time.
+/// whatever runs between that moment and the round comes out of the round's time.
 /// The hold ends [`HOLD_PAST_DEADLINE`] after the deadline at the earliest: `now_unix` is whole seconds, rounded
 /// down, so one more second is added.
 fn round_window(wait: u32, now_unix: u64, now: Instant) -> (Instant, u64) {
@@ -157,21 +164,27 @@ fn pick_relays(
 }
 
 /// Directory nodes a command may use at most.
-const MAX_DIRECTORIES: usize = 16;
+pub(crate) const MAX_DIRECTORIES: usize = 16;
 
-/// Where a command meets other peers: Nostr relays, JoinMarket's onion directory nodes, IRC servers.
+/// Where a command meets other peers: Nostr relays, JoinMarket's onion directory nodes (directly, or through
+/// bridges over Nostr), IRC servers.
 struct Meeting {
     relays: Vec<String>,
     directories: Vec<Directory>,
+    bridges: Vec<BridgeAddress>,
     irc: Vec<IrcServer>,
 }
 
 impl Meeting {
     fn describe(&self) -> String {
+        let directories = match (self.directories.len(), self.bridges.len()) {
+            (given, 0) => format!("{given} directory node(s)"),
+            (0, bridges) => format!("the directory nodes of {bridges} bridge(s)"),
+            (given, bridges) => format!("{given} directory node(s) through {bridges} bridge(s)"),
+        };
         format!(
-            "{} relay(s), {} directory node(s), {} IRC server(s)",
+            "{} relay(s), {directories}, {} IRC server(s)",
             self.relays.len(),
-            self.directories.len(),
             self.irc.len()
         )
     }
@@ -211,14 +224,16 @@ fn meeting(args: &Args) -> Result<Meeting, Failure> {
             }
         }
     };
-    if relays.is_empty() && directories.is_empty() && irc.is_empty() {
+    let bridges = crate::bridge::addresses(args)?;
+    if relays.is_empty() && directories.is_empty() && bridges.is_empty() && irc.is_empty() {
         return Err(usage(
-            "give at least one of `--relays`, `--directories`, `--irc`",
+            "give at least one of `--relays`, `--directories`, `--bridge`, `--irc`",
         ));
     }
     Ok(Meeting {
         relays,
         directories,
+        bridges,
         irc,
     })
 }
@@ -228,11 +243,17 @@ impl Meeting {
     /// here has been tried on a live network. Outside regtest they also need Tor; that is checked first,
     /// so the rule is already in force on the day the regtest limit goes.
     fn allowed_on(&self, network: Network, proxied: bool) -> Result<(), Failure> {
-        if (self.directories.is_empty() && self.irc.is_empty()) || network == Network::Regtest {
+        let legacy =
+            !self.directories.is_empty() || !self.bridges.is_empty() || !self.irc.is_empty();
+        if !legacy || network == Network::Regtest {
             return Ok(());
         }
-        Err(failed(if proxied {
-            "JoinMarket's onion directories and IRC are enabled on regtest only in this pre-release"
+        // Through a bridge the directories need no Tor of ours: that is what a bridge is for.
+        let need_tor =
+            (!self.directories.is_empty() && self.bridges.is_empty()) || !self.irc.is_empty();
+        Err(failed(if proxied || !need_tor {
+            "JoinMarket's onion directories, bridges to them and IRC are enabled on regtest only in this \
+             pre-release"
         } else {
             "outside regtest JoinMarket's onion directories and IRC need Tor (leave out `--direct`), and in \
              this pre-release they are enabled on regtest only"
@@ -314,6 +335,12 @@ fn serve(args: &Args, meeting: &Meeting) -> Result<Serve, Failure> {
     if !is_v3_onion(host) || port == 0 {
         return Err(wrong());
     }
+    if !meeting.bridges.is_empty() {
+        return Err(usage(
+            "`--serve-onion` and `--bridge` exclude each other: a nick that reaches the directory nodes through a \
+             bridge does not serve",
+        ));
+    }
     if meeting.directories.is_empty() {
         return Err(usage(
             "`--serve-onion` needs `--directories`: takers learn a maker's onion from the directory nodes",
@@ -335,13 +362,15 @@ enum Role {
 }
 
 /// The channels a command uses, as one set, and a label for each, in the set's order (what `channel_of`
-/// indexes). `serve` is what the onion channel serves; a taker's is `Serve::None`.
+/// indexes). `serve` is what the onion channel serves; a taker's is `Serve::None`. `route` is how the onion
+/// channel reaches the directories ([`crate::bridge::route`] for `meeting`).
 async fn channels(
     network: &str,
     meeting: &Meeting,
     outbound: &Outbound,
     role: Role,
     serve: Serve,
+    route: Route,
 ) -> Result<(ChannelSet, Vec<String>), Failure> {
     let maker = NickIdentity::generate();
     let identity = || match role {
@@ -359,14 +388,26 @@ async fn channels(
         set.push(Box::new(nostr));
         labels.push("nostr".to_string());
     }
-    if !meeting.directories.is_empty() {
+    // Through bridges, when given: every directory goes through one of them.
+    let Route {
+        tunnel,
+        directories,
+    } = route;
+    let onion = !directories.is_empty();
+    if onion {
         let config = OnionConfig {
-            directories: meeting.directories.clone(),
+            directories,
             network: network.to_string(),
-            timeout: Duration::from_secs(60),
+            timeout: if tunnel.is_some() {
+                crate::bridge::ATTEMPT
+            } else {
+                Duration::from_secs(60)
+            },
             // A taker connects directly to makers that serve an onion; on regtest, where setups run without
-            // Tor, to loopback addresses too.
-            peers: if network == "regtest" {
+            // Tor, to loopback addresses too. A nick behind a bridge connects to nobody but the bridge.
+            peers: if tunnel.is_some() {
+                PeerPolicy::Relay
+            } else if network == "regtest" {
                 PeerPolicy::Local
             } else {
                 PeerPolicy::Onion
@@ -376,7 +417,7 @@ async fn channels(
             // for joinmarket-clientserver's regtest testing mode: JoinMarket-NG's directories refuse a
             // location that is not a v3 onion.
             serve,
-            tunnel: None,
+            tunnel,
         };
         let onion = OnionChannel::connect(identity(), config, outbound)
             .await
@@ -390,7 +431,7 @@ async fn channels(
     if !meeting.relays.is_empty() {
         domains.push(NOSTR_HOSTID.to_string());
     }
-    if !meeting.directories.is_empty() {
+    if onion {
         domains.push(ONION_HOSTID.to_string());
     }
     for server in &meeting.irc {
@@ -422,6 +463,7 @@ pub(crate) fn orderbook(rest: &[String]) -> Result<(), Failure> {
         "network",
         "relays",
         "directories",
+        "bridge",
         "irc",
         "pit",
         "wait",
@@ -447,8 +489,16 @@ pub(crate) fn orderbook(rest: &[String]) -> Result<(), Failure> {
     };
     let channel = channel_network(network);
     let (us, seen_on, book) = runtime()?.block_on(async {
-        let (mut client, labels) =
-            channels(channel, &meeting, &outbound, Role::Taker, Serve::None).await?;
+        let route = route(channel, &meeting.bridges, &meeting.directories, &outbound).await?;
+        let (mut client, labels) = channels(
+            channel,
+            &meeting,
+            &outbound,
+            Role::Taker,
+            Serve::None,
+            route,
+        )
+        .await?;
         let usable = |offer: &Offer| {
             only.is_none_or(|pit| offer.offer_type.pit == pit)
                 .then_some(0)
@@ -555,6 +605,7 @@ pub(crate) fn maker(rest: &[String]) -> Result<(), Failure> {
         "password-file",
         "relays",
         "directories",
+        "bridge",
         "irc",
         "pit",
         "fee-rel",
@@ -639,7 +690,9 @@ pub(crate) fn maker(rest: &[String]) -> Result<(), Failure> {
             )),
             _ => None,
         };
-        let (mut client, _) = channels(channel, &meeting, &outbound, Role::Maker, serve).await?;
+        let route = route(channel, &meeting.bridges, &meeting.directories, &outbound).await?;
+        let (mut client, _) =
+            channels(channel, &meeting, &outbound, Role::Maker, serve, route).await?;
         println!(
             "maker {} in the {pit_name} pit on {}, {}",
             client.nick(),
@@ -887,6 +940,7 @@ pub(crate) fn coinjoin(rest: &[String]) -> Result<(), Failure> {
         "password-file",
         "relays",
         "directories",
+        "bridge",
         "irc",
         "pit",
         "amount",
@@ -1010,17 +1064,13 @@ pub(crate) fn coinjoin(rest: &[String]) -> Result<(), Failure> {
     } else {
         None
     };
-    let (inputs, podle, committed_sats) = match &lnd {
+    let (inputs, podle, committed) = match &lnd {
         Some(lnd) => {
             let merge = args.flag("merge-closes");
             let spend = lightning::Spend { merge, held: &held };
             let selection =
                 lightning::select(lnd, &cfg, &pit_wallet, mixdepth, height, &log, spend)?;
-            (
-                selection.inputs,
-                selection.podle,
-                Some(selection.committed_sats),
-            )
+            (selection.inputs, selection.podle, Some(selection.committed))
         }
         None => {
             let (inputs, podle) =
@@ -1059,6 +1109,22 @@ pub(crate) fn coinjoin(rest: &[String]) -> Result<(), Failure> {
             .map_err(failed)?
             .script_pubkey(),
     };
+    // The round's taker, made before anything is asked or sent: a destination of the wrong kind for the pit is
+    // refused here, before the channels, the coins' hold or the commitment's record.
+    let commitment = podle.commitment();
+    let mut taker = Taker::new(
+        cfg.clone(),
+        mixdepth,
+        inputs.clone(),
+        podle,
+        cj_script,
+        change.clone(),
+    )
+    .and_then(|taker| taker.allow_fewer_makers(min_makers))
+    .map_err(taker_failed)?;
+    if args.flag("strict-routes") {
+        taker = taker.require_first_hand();
+    }
     let total: u64 = inputs.iter().map(|(_, out)| out.value.to_sat()).sum();
     println!(
         "CoinJoin of {amount} sat in the {pit_name} pit with {makers} makers, from {} ({} coin(s), \
@@ -1072,7 +1138,8 @@ pub(crate) fn coinjoin(rest: &[String]) -> Result<(), Failure> {
         },
         inputs.len(),
     );
-    if let Some(sats) = committed_sats {
+    if let Some((_, coin)) = &committed {
+        let sats = coin.value.to_sat();
         println!(
             "Change goes back to the LND node. The node cannot prove a commitment, so one comes from a \
              {sats} sat coin of mixdepth {mixdepth}: the makers see that coin, and can link it to this round."
@@ -1097,6 +1164,27 @@ pub(crate) fn coinjoin(rest: &[String]) -> Result<(), Failure> {
         return Err(failed("not confirmed: nothing was sent"));
     }
 
+    // The channels first. Reaching the directories (through bridges, trying one after another) takes time of
+    // its own, which neither the node's lease, the coins' hold nor the round's deadline should spend; and a
+    // channel that cannot be reached, or a bridge that cannot be used, costs neither the coins nor the
+    // commitment.
+    let channel = channel_network(network);
+    let rt = runtime()?;
+    let _in_runtime = rt.enter();
+    let mut client = rt.block_on(async {
+        let route = route(channel, &meeting.bridges, &meeting.directories, &outbound).await?;
+        let (client, _) = channels(
+            channel,
+            &meeting,
+            &outbound,
+            Role::Taker,
+            Serve::None,
+            route,
+        )
+        .await?;
+        Ok::<_, Failure>(client)
+    })?;
+
     // The node keeps these coins for the round; if the round fails, dropping the lease gives them back.
     let outpoints: Vec<OutPoint> = inputs.iter().map(|(outpoint, _)| *outpoint).collect();
     let lease = match &lnd {
@@ -1106,37 +1194,78 @@ pub(crate) fn coinjoin(rest: &[String]) -> Result<(), Failure> {
     if let Some(lnd) = &lnd {
         lightning::check_before_round(lnd, &inputs)?;
     }
-    // Held in `<wallet>.claims` for the round, so that a maker or a pool on this wallet puts none of them into
-    // another transaction, until past the round's deadline (`round_window`).
-    let (round_deadline, held_until) = round_window(wait, unix_now(), Instant::now());
-    if !claims.hold_until(&outpoints, held_until).map_err(failed)? {
+    // One window for the whole round, from here (`round_window`). The steps before the round (the coins' hold,
+    // their checks, the commitment's record) come out of it and must be done by `ready_by`, or the round does
+    // not start: so it keeps its time, and the hold and the node's lease outlast it.
+    let start = Instant::now();
+    let (round_deadline, held_until) = round_window(wait, unix_now(), start);
+    let ready_by = start + BEFORE_ROUND;
+    if lease
+        .as_ref()
+        .is_some_and(|lease| lease.expires() < round_deadline + HOLD_PAST_DEADLINE)
+    {
+        return Err(failed(
+            "the node took so long to check the round that its lease on the coins would end before the round \
+             does: nothing was sent",
+        ));
+    }
+    // Held in `<wallet>.claims` until past the round's deadline, so that a maker or a pool on this wallet puts
+    // none of them into another transaction: the coins going in and, for a round from the node, the wallet's
+    // coin committed to, which must stay unspent until the makers have checked the commitment. The hold is
+    // taken once, and stands from here to the end of the round.
+    let mut claimed = outpoints.clone();
+    claimed.extend(committed.iter().map(|(outpoint, _)| *outpoint));
+    if !claims.hold_until(&claimed, held_until).map_err(failed)? {
         return Err(failed(
             "another command on this wallet has just taken one of these coins: nothing was sent",
         ));
     }
-    // From here the commitment counts as used, whatever becomes of the round.
-    log.record(&podle.commitment()).map_err(failed)?;
+    // Another command holding the claims file may have kept this one waiting for it (and a hold already over
+    // is not kept on disk).
+    if unix_now() >= held_until || Instant::now() >= ready_by {
+        let _ = claims.release(&claimed);
+        return Err(failed(
+            "waiting for the wallet's claims file took up the round's time: nothing was sent",
+        ));
+    }
+    // The coins were chosen before the channels connected, and a coin can be spent meanwhile: by another command
+    // on this wallet whose hold has ended, or on the LND path by the node itself (its sweeper, say). Its lease
+    // keeps the node from picking them from now on, but does not show they were unspent when it was taken. So
+    // each coin the round spends, and the coin committed to, must still be unspent, as chosen; the node's
+    // mempool counts.
+    for (outpoint, txout) in inputs.iter().chain(committed.iter()) {
+        let still = chain.utxo(outpoint).map_err(failed);
+        let unspent = matches!(&still, Ok(Some(utxo))
+            if utxo.value == txout.value && utxo.script_pubkey == txout.script_pubkey);
+        if !unspent {
+            let _ = claims.release(&claimed);
+            return Err(match still {
+                Err(e) => e,
+                _ => failed(format!(
+                    "coin {outpoint} was spent since it was chosen: nothing was sent"
+                )),
+            });
+        }
+    }
+    // From here the commitment counts as used, whatever becomes of the round. Another command on this wallet
+    // may have used it since it was picked (while the channels connected, say): then it is not sent. Nor is it
+    // when the steps above, or another command holding the log, took past `ready_by`.
+    let recorded = log.record(&commitment, ready_by);
+    if !matches!(recorded, Ok(true)) {
+        let _ = claims.release(&claimed);
+        return Err(match recorded {
+            Err(why) => failed(why),
+            _ => failed(
+                "another command on this wallet has just used this commitment: nothing was sent, run it \
+                 again to pick another",
+            ),
+        });
+    }
     let signer: &dyn InputSigner = match &lnd {
         Some(lnd) => lnd,
         None => &pit_wallet,
     };
-    let mut taker = Taker::new(
-        cfg.clone(),
-        mixdepth,
-        inputs,
-        podle,
-        cj_script,
-        change.clone(),
-    )
-    .and_then(|taker| taker.allow_fewer_makers(min_makers))
-    .map_err(taker_failed)?;
-    if args.flag("strict-routes") {
-        taker = taker.require_first_hand();
-    }
-    let channel = channel_network(network);
-    let tx = runtime()?.block_on(async {
-        let (mut client, _) =
-            channels(channel, &meeting, &outbound, Role::Taker, Serve::None).await?;
+    let tx = rt.block_on(async {
         let gather = Duration::from_secs(wait.into());
         let round = run_taker(
             &mut taker,
@@ -1159,15 +1288,33 @@ pub(crate) fn coinjoin(rest: &[String]) -> Result<(), Failure> {
     let tx = match tx {
         Ok(tx) => tx,
         Err(e) => {
-            let _ = claims.release(&outpoints);
+            let _ = claims.release(&claimed);
             return Err(e);
         }
     };
-    if let Err(why) = chain.test_accept(&tx).map_err(failed)? {
-        let _ = claims.release(&outpoints);
-        return Err(failed(format!(
+    // Nothing is broadcast yet: a refusal, or a failed call, lets the coins go too.
+    let refused = match chain.test_accept(&tx) {
+        Ok(Ok(())) => None,
+        Ok(Err(why)) => Some(failed(format!(
             "the node refuses the transaction ({why}): nothing was broadcast"
-        )));
+        ))),
+        Err(e) => Some(failed(format!("{e}: nothing was broadcast"))),
+    };
+    if let Some(e) = refused {
+        let _ = claims.release(&claimed);
+        return Err(e);
+    }
+    // The round, or the node's answers, may have run late: a broadcast after the coins' hold or the node's
+    // lease ended could meet another spend of them. Nothing is broadcast yet, so they can still go back.
+    if unix_now() >= held_until
+        || lease
+            .as_ref()
+            .is_some_and(|lease| Instant::now() >= lease.expires())
+    {
+        let _ = claims.release(&claimed);
+        return Err(failed(
+            "the coins' hold or the node's lease ran out before the broadcast: nothing was broadcast",
+        ));
     }
     // A failed call does not prove the transaction did not get out, so the coins are never simply given
     // back from here: the node could pick one and conflict with it. The hold in `<wallet>.claims` runs out

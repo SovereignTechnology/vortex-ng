@@ -21,11 +21,11 @@ use vortex_ng_onion::{OnionChannel, OnionConfig, PeerPolicy, Serve};
 
 use crate::Limits;
 use crate::admit::{OpenTerms, check_proof, mine, prove, work};
-use crate::announce::{AnnouncedDirectory, announcement_event, read_announcement};
+use crate::announce::{AnnouncedDirectory, BridgeAddress, announcement_event, read_announcement};
 use crate::frame::{Admission, Body, Close, Frame, MAX_PIECE_COST, pieces};
 use crate::link::{Joiner, Reorder, frame_rumor, open_frame, random_hex, wrap_frame};
 use crate::service::{Bridge, BridgeConfig, Timeouts};
-use crate::tunnel::BridgeTunnel;
+use crate::tunnel::{BridgeTunnel, Bridges, find_announcement};
 
 const WAIT: Duration = Duration::from_secs(10);
 const NETWORK: &str = "regtest";
@@ -790,4 +790,311 @@ async fn directories_are_reached_only_on_paths_of_their_own() {
         let why = Bridge::start(refused).await.unwrap_err();
         assert!(why.contains("isolates"), "{why}");
     }
+}
+
+#[test]
+fn a_bridge_address_reads_back_and_names_what_a_client_can_use() {
+    let keys = Keys::generate();
+    let address = BridgeAddress {
+        bridge: keys.public_key(),
+        relays: vec!["wss://relay.example".into(), "ws://relay.test:7000".into()],
+    };
+    let nprofile = address.to_nprofile().unwrap();
+    assert!(nprofile.starts_with("nprofile1"), "{nprofile}");
+    assert_eq!(BridgeAddress::parse(&nprofile), Some(address.clone()));
+    assert_eq!(
+        BridgeAddress::parse(&format!("  {nprofile}\n")),
+        Some(address)
+    );
+    // A key alone does not say where to find the announcement.
+    let npub = nostr::nips::nip19::ToBech32::to_bech32(&keys.public_key()).unwrap();
+    assert_eq!(BridgeAddress::parse(&npub), None);
+    let with = |relays: Vec<&str>| {
+        let relays = relays
+            .into_iter()
+            .map(|r| nostr::prelude::RelayUrl::parse(r).unwrap());
+        let profile = nostr::nips::nip19::Nip19Profile::new(keys.public_key(), relays);
+        nostr::nips::nip19::ToBech32::to_bech32(&profile).unwrap()
+    };
+    assert_eq!(BridgeAddress::parse(&with(vec![])), None);
+    let six: Vec<String> = (0..6).map(|i| format!("wss://relay{i}.example")).collect();
+    assert_eq!(
+        BridgeAddress::parse(&with(six.iter().map(String::as_str).collect())),
+        None
+    );
+    assert!(BridgeAddress::parse(&with(six[..5].iter().map(String::as_str).collect())).is_some());
+    for wrong in [
+        "",
+        "nprofile1",
+        "not an address",
+        &nprofile[..nprofile.len() - 1],
+    ] {
+        assert_eq!(BridgeAddress::parse(wrong), None, "{wrong}");
+    }
+    // Nor is one written that it would not read back.
+    for relays in [
+        vec![],
+        six.clone(),
+        vec!["https://relay.example".to_string()],
+    ] {
+        let address = BridgeAddress {
+            bridge: keys.public_key(),
+            relays,
+        };
+        assert!(address.to_nprofile().is_err(), "{address:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_client_finds_each_bridge_and_reaches_each_directory_through_one_that_announces_it() {
+    let relay = MockRelay::run().await.unwrap();
+    let url = relay.url().await.to_string();
+    let first = TestDirectory::start(NETWORK, None).await;
+    let second = TestDirectory::start(NETWORK, None).await;
+    let one = bridge(&url, &first, Admission::Pow(8), Timeouts::default()).await;
+    let other = bridge(&url, &second, Admission::Pow(8), Timeouts::default()).await;
+    let address = |bridge: &Bridge| BridgeAddress {
+        bridge: bridge.announcement().bridge,
+        relays: vec![url.clone()],
+    };
+    let mut found = Vec::new();
+    for bridge in [&one, &other] {
+        let announcement = find_announcement(&address(bridge), NETWORK, &Outbound::Direct, WAIT)
+            .await
+            .unwrap();
+        assert_eq!(&announcement, bridge.announcement());
+        found.push(announcement);
+    }
+    // Not for another network, and not from a key that announced nothing.
+    assert!(
+        find_announcement(&address(&one), "signet", &Outbound::Direct, WAIT)
+            .await
+            .is_err()
+    );
+    let nobody = BridgeAddress {
+        bridge: Keys::generate().public_key(),
+        relays: vec![url.clone()],
+    };
+    assert!(
+        find_announcement(&nobody, NETWORK, &Outbound::Direct, WAIT)
+            .await
+            .is_err()
+    );
+
+    let bridges = Bridges::new(&found, Outbound::Direct, 8, WAIT);
+    assert_eq!(
+        bridges.directories(),
+        &[first.directory(), second.directory()][..]
+    );
+    let config = OnionConfig {
+        directories: bridges.directories().to_vec(),
+        network: NETWORK.into(),
+        timeout: Duration::from_secs(30),
+        peers: PeerPolicy::Relay,
+        serve: Serve::None,
+        tunnel: Some(Arc::new(bridges)),
+    };
+    let channel = OnionChannel::connect(NickIdentity::generate(), config, &Outbound::Direct)
+        .await
+        .unwrap();
+    let nick = channel.nick().to_string();
+    until("the nick on both directories", || {
+        first.nicks().contains(&nick) && second.nicks().contains(&nick)
+    })
+    .await;
+    // Each directory through the one bridge that reaches it.
+    assert_eq!((one.sessions(), other.sessions()), (1, 1));
+
+    // A directory no bridge announced is refused before anything is sent.
+    let third = TestDirectory::start(NETWORK, None).await;
+    let bridges = Bridges::new(&found, Outbound::Direct, 8, WAIT);
+    let why = match vortex_ng_onion::Tunnel::open(
+        &bridges,
+        &third.directory(),
+        &NickIdentity::generate(),
+        NETWORK,
+        0,
+    )
+    .await
+    {
+        Ok(_) => panic!("a directory no bridge announced was opened"),
+        Err(why) => why,
+    };
+    assert!(why.contains("no bridge reaches"), "{why}");
+    assert_eq!((one.sessions(), other.sessions()), (1, 1));
+}
+
+/// A bridge that stopped while its announcement still stands costs a client one try, not the directory: the
+/// onion channel goes on through the next bridge, each in its own time. A directory keeps the identity the
+/// first bridge naming it gave, and only bridges that agree carry it. A client uses only the relays its
+/// address names, whatever else the bridge announces.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stopped_bridge_leaves_the_directory_to_the_next_and_routes_keep_their_identity() {
+    let relay = MockRelay::run().await.unwrap();
+    let url = relay.url().await.to_string();
+    let directory = TestDirectory::start(NETWORK, None).await;
+    let dead = bridge(&url, &directory, Admission::Pow(8), Timeouts::default()).await;
+    let stopped = dead.announcement().clone();
+    drop(dead);
+    let live = bridge(&url, &directory, Admission::Pow(8), Timeouts::default()).await;
+    let step = Duration::from_secs(3);
+    let bridges = Arc::new(Bridges::new(
+        &[stopped.clone(), live.announcement().clone()],
+        Outbound::Direct,
+        8,
+        step,
+    ));
+    assert_eq!(
+        vortex_ng_onion::Tunnel::routes(&*bridges, &directory.directory()),
+        2
+    );
+    // Whichever bridge a connection starts at, it gets in.
+    let mut channels = Vec::new();
+    for _ in 0..2 {
+        let config = OnionConfig {
+            directories: vec![directory.directory()],
+            network: NETWORK.into(),
+            timeout: Duration::from_secs(20),
+            peers: PeerPolicy::Relay,
+            serve: Serve::None,
+            tunnel: Some(Arc::clone(&bridges) as Arc<dyn vortex_ng_onion::Tunnel>),
+        };
+        let channel = OnionChannel::connect(NickIdentity::generate(), config, &Outbound::Direct)
+            .await
+            .unwrap();
+        let nick = channel.nick().to_string();
+        until("the nick on the directory", || {
+            directory.nicks().contains(&nick)
+        })
+        .await;
+        channels.push(channel);
+    }
+    assert_eq!(live.sessions(), 2);
+    // Way 0 is the stopped bridge, way 1 the live one.
+    let identity = NickIdentity::generate();
+    let tunnel = &*bridges as &dyn vortex_ng_onion::Tunnel;
+    assert!(
+        tunnel
+            .open(&directory.directory(), &identity, NETWORK, 0)
+            .await
+            .is_err()
+    );
+    let through_live = tunnel
+        .open(&directory.directory(), &identity, NETWORK, 1)
+        .await;
+    assert!(through_live.is_ok());
+    drop(through_live);
+
+    // Another bridge naming another identity for the same location is not a way to it.
+    let mut odd = live.announcement().clone();
+    odd.bridge = Keys::generate().public_key();
+    odd.directories[0].id = Some("elsewhere.test:5222".into());
+    let first = Bridges::new(
+        &[live.announcement().clone(), odd.clone()],
+        Outbound::Direct,
+        8,
+        step,
+    );
+    assert_eq!(first.directories(), &[directory.directory()][..]);
+    assert_eq!(
+        vortex_ng_onion::Tunnel::routes(&first, &directory.directory()),
+        1
+    );
+    let other = Bridges::new(
+        &[odd, live.announcement().clone()],
+        Outbound::Direct,
+        8,
+        step,
+    );
+    assert_eq!(
+        other.directories()[0].id.as_deref(),
+        Some("elsewhere.test:5222")
+    );
+    assert_eq!(
+        vortex_ng_onion::Tunnel::routes(&other, &other.directories()[0]),
+        1
+    );
+
+    // A bridge on two relays, found through one: the client's sessions use that one only.
+    let second = MockRelay::run().await.unwrap();
+    let second_url = second.url().await.to_string();
+    let both = Bridge::start(BridgeConfig {
+        keys: Keys::generate(),
+        network: NETWORK.into(),
+        relays: vec![url.clone(), second_url.clone()],
+        directories: vec![AnnouncedDirectory {
+            location: location(&directory),
+            id: None,
+        }],
+        admission: Admission::Pow(8),
+        limits: Limits::default(),
+        relay_outbound: Outbound::Direct,
+        directory_outbound: Outbound::Direct,
+        timeouts: Timeouts::default(),
+    })
+    .await
+    .unwrap();
+    assert_eq!(both.announcement().relays.len(), 2);
+    for named in [&url, &second_url] {
+        let address = BridgeAddress {
+            bridge: both.announcement().bridge,
+            relays: vec![named.clone()],
+        };
+        let found = find_announcement(&address, NETWORK, &Outbound::Direct, WAIT)
+            .await
+            .unwrap();
+        assert_eq!(found.relays, vec![named.clone()]);
+    }
+    drop(channels);
+}
+
+/// A tunnel whose every way fails at once, noting which ways it was asked for.
+#[derive(Debug, Default)]
+struct Nowhere {
+    asked: std::sync::Mutex<Vec<usize>>,
+}
+
+impl vortex_ng_onion::Tunnel for Nowhere {
+    fn open<'a>(
+        &'a self,
+        _directory: &'a vortex_ng_onion::Directory,
+        _identity: &'a NickIdentity,
+        _network: &'a str,
+        route: usize,
+    ) -> vortex_ng_onion::TunnelFuture<'a> {
+        if let Ok(mut asked) = self.asked.lock() {
+            asked.push(route);
+        }
+        Box::pin(async { Err("nowhere".to_string()) })
+    }
+
+    fn routes(&self, _directory: &vortex_ng_onion::Directory) -> usize {
+        3
+    }
+}
+
+/// One attempt to reach a directory tries each of the tunnel's ways once, in turn from wherever it starts,
+/// before it counts as failed.
+#[tokio::test]
+async fn one_attempt_tries_each_way_a_tunnel_has_once() {
+    let nowhere = Arc::new(Nowhere::default());
+    let config = OnionConfig {
+        directories: vec![vortex_ng_onion::Directory::parse("directory.test:5222").unwrap()],
+        network: NETWORK.into(),
+        timeout: Duration::from_secs(5),
+        peers: PeerPolicy::Relay,
+        serve: Serve::None,
+        tunnel: Some(Arc::clone(&nowhere) as Arc<dyn vortex_ng_onion::Tunnel>),
+    };
+    assert!(
+        OnionChannel::connect(NickIdentity::generate(), config, &Outbound::Direct)
+            .await
+            .is_err()
+    );
+    let asked = nowhere.asked.lock().unwrap().clone();
+    assert_eq!(asked.len(), 3, "{asked:?}");
+    assert!(
+        asked.windows(2).all(|pair| pair[1] == (pair[0] + 1) % 3),
+        "{asked:?}"
+    );
 }
