@@ -280,63 +280,38 @@ source cannot tell bridged peers apart; bridge operators SHOULD stay well inside
 
 ## Test Vectors
 
-`crates/vortex-ng-bridge/tests/vectors.rs` computes these and checks them. A key is given by its 32-byte secret,
-one byte repeated (`11`×32 is the byte 0x11 thirty-two times). Nostr keys are shown x-only.
+The vectors are in [`test-vectors/jmp-draft-onion-bridge.json`](test-vectors/jmp-draft-onion-bridge.json), and
+`crates/vortex-ng-bridge/tests/vectors.rs` computes each value from the inputs there and checks it. The file holds
+two lists of name and value pairs, all strings.
 
-Inputs:
+`inputs`:
 
-- nick key `11`×32, tunnel key `22`×32, bridge key `33`×32, and the directory's nick key `44`×32
-- session id `00112233445566778899aabbccddeeff`, and `1766000000` as the `open` rumor's `created_at`
-- directory `bridgevectorsbridgevectorsbridgevectorsbridgevectorsaaaa.onion:5222` (a v3 onion name in form
-  only), network `mainnet`, relay `wss://relay.example`, admission `pow 8`
-- the directory's JMP-0005 challenge `0123456789abcdef`, four times over
+- `nick secret`, `tunnel secret`, `bridge secret`, `directory nick secret`: 32-byte secret keys, in hex, each one
+  byte repeated
+- `session`: the session id; `created_at`: the `open` rumor's `created_at`
+- `directory`: a v3 onion name in form only, with its port; `network`; `relay`; `work bits`: what `pow` admission asks
+- `challenge`: the directory's JMP-0005 challenge
 
-An `open`:
+`vectors`, in this order. An `open`:
 
-- nick `J52N8GdNkKtMA6TW`, its public key `034f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa`
-- tunnel key `466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27`
-- bridge key `3c72addb4fdf09af94f0c94d7fe92a386a7e70cf8a1d85916386bb2535c7b1b1`
-- what the nick proof signs:
-
-  ```
-  jm-bridge-open-v2|466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27|00112233445566778899aabbccddeeff|1766000000|3c72addb4fdf09af94f0c94d7fe92a386a7e70cf8a1d85916386bb2535c7b1b1|bridgevectorsbridgevectorsbridgevectorsbridgevectorsaaaa.onion:5222|mainnet|J52N8GdNkKtMA6TW|034f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa
-  ```
-
-- `proof`: `MEUCIQDXTmitLs5U6zRXo106Sdv23wJsfHEiyDcGRJyjPaBHDAIgc+4cXBiVZ1YXjmsKvJ6XddUMJWTQaq9VI+OrrrmWWuE=`
-- the frame, the rumor's content:
-
-  ```json
-  {"admission":"pow","directory":"bridgevectorsbridgevectorsbridgevectorsbridgevectorsaaaa.onion:5222","frame":"open","n":0,"network":"mainnet","nick":"J52N8GdNkKtMA6TW","proof":"MEUCIQDXTmitLs5U6zRXo106Sdv23wJsfHEiyDcGRJyjPaBHDAIgc+4cXBiVZ1YXjmsKvJ6XddUMJWTQaq9VI+OrrrmWWuE=","pubkey":"034f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa","relays":["wss://relay.example"],"s":"00112233445566778899aabbccddeeff"}
-  ```
-
-- the rumor: kind 21404, `pubkey` the tunnel key, `created_at` 1766000000, that content, and tags
-  `[["p", "<bridge key>"], ["nonce", "486", "8"]]`. Counting the nonce up from 1, 486 is the first
-  that gives the id 8 leading zero bits. The id is `00bf9cfe927e47d59ae2cb7d914ec246401621dcd5e5e50b37c3ab53810ed62e`.
+- `nick`, and `tunnel key` and `bridge key`, Nostr keys shown x-only; `nick pubkey`, the nick's compressed public key
+- `open message`: what the nick proof signs; `open proof`: the `proof`
+- `open frame`: the frame, the rumor's content
+- `open nonce tag` and `open rumor id`: the rumor is kind 21404, `pubkey` the tunnel key, `created_at` from the
+  inputs, that content, and tags `[["p", "<bridge key>"], <the nonce tag>]`. Counting the nonce up from 1, the one in
+  the tag is the first that gives the id as many leading zero bits as `work bits` asks.
 
 A frame's keys may come in any order; the rumor id covers the bytes sent, so it is the id of this content.
 
-A handshake with nick authentication: after that `open`, the session's frames in order (`client 0` is the
-`open`). Each `line` is the line the client or the directory wrote, unchanged.
+A handshake with nick authentication, after that `open`:
 
-```
-bridge 0  {"frame":"opened","n":0,"s":"00112233445566778899aabbccddeeff"}
-client 1  {"frame":"wire","line":"{\"app-name\":\"joinmarket\",\"directory\":false,\"features\":{\"nick_auth\":true,\"ping\":true},\"location-string\":\"NOT-SERVING-ONION\",\"network\":\"mainnet\",\"nick\":\"J52N8GdNkKtMA6TW\",\"proto-ver\":5}","n":1,"s":"00112233445566778899aabbccddeeff","type":793}
-bridge 1  {"frame":"wire","line":"{\"accepted\":true,\"app-name\":\"joinmarket\",\"directory\":true,\"features\":{\"nick_auth\":true,\"ping\":true},\"motd\":\"a directory\",\"network\":\"mainnet\",\"nick\":\"J5Dkq91ZDHXZnUbS\",\"proto-ver-max\":5,\"proto-ver-min\":5}","n":1,"s":"00112233445566778899aabbccddeeff","type":795}
-bridge 2  {"frame":"wire","line":"{\"challenge\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"directory-id\":\"bridgevectorsbridgevectorsbridgevectorsbridgevectorsaaaa.onion:5222\"}","n":2,"s":"00112233445566778899aabbccddeeff","type":803}
-client 2  {"frame":"wire","line":"{\"pubkey\":\"034f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa\",\"signature\":\"MEQCICXAKyNZeEVhFXpRubENx3vr8jlY9q1jj9G8Nvv09xilAiBjTkAkvmUrEYHdXkYtn2ORfkKUvBfqGSpq9YrLy929FA==\"}","n":2,"s":"00112233445566778899aabbccddeeff","type":805}
-bridge 3  {"frame":"wire","line":"{\"code\":\"ok\",\"verified\":true}","n":3,"s":"00112233445566778899aabbccddeeff","type":807}
-```
-
-The SHA-256 of the client's handshake (the `line` of `client 1`) is
-`15648d3accba2d6cd2f801324deeed7ad552e3ae2108f34b5d46e7291a832d48`. Its JMP-0005 proof (`client 2`) is a Bitcoin
-signed message, by the nick key, of these ASCII bytes (JoinMarket-NG's domain `nick-auth-v1` follows the public
-key with no separator):
-
-```
-nick-auth|0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef|bridgevectorsbridgevectorsbridgevectorsbridgevectorsaaaa.onion:5222|15648d3accba2d6cd2f801324deeed7ad552e3ae2108f34b5d46e7291a832d48|J52N8GdNkKtMA6TW|034f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aanick-auth-v1
-```
-
-The signature is `MEQCICXAKyNZeEVhFXpRubENx3vr8jlY9q1jj9G8Nvv09xilAiBjTkAkvmUrEYHdXkYtn2ORfkKUvBfqGSpq9YrLy929FA==`.
+- `handshake sha256`: the SHA-256 of the client's handshake, the `line` of `client 1`
+- `nick-auth message`: the ASCII bytes the client's JMP-0005 proof signs, a Bitcoin signed message by the nick key
+  (JoinMarket-NG's domain `nick-auth-v1` follows the public key with no separator); `nick-auth signature`: its
+  signature
+- `bridge 0`, `client 1`, `bridge 1`, `bridge 2`, `client 2`, `bridge 3`: the session's frames in order (`client 0`
+  is the `open`). Each `line` is the line the client or the directory wrote, unchanged; the directory's hello
+  (`bridge 1`) is from a directory whose nick key is `directory nick secret`.
 
 ## Reference Implementation
 
