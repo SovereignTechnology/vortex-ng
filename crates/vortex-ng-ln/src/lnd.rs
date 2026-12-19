@@ -26,7 +26,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature};
@@ -399,6 +399,7 @@ impl Lnd {
             lnd: self,
             id,
             outpoints: Vec::with_capacity(outpoints.len()),
+            expires: Instant::now() + Duration::from_secs(LEASE_SECONDS),
         };
         for outpoint in outpoints {
             self.call(
@@ -423,9 +424,16 @@ pub struct Lease<'a> {
     lnd: &'a Lnd,
     id: [u8; 32],
     outpoints: Vec<OutPoint>,
+    expires: Instant,
 }
 
 impl Lease<'_> {
+    /// The earliest the node may give the coins back on its own, counted from before the lease was asked
+    /// for (until [`Lease::hold_until_spent`] or [`Lease::hold_for_a_day`] renews it).
+    pub fn expires(&self) -> Instant {
+        self.expires
+    }
+
     fn renew(&mut self, terms: &Value) {
         for outpoint in std::mem::take(&mut self.outpoints) {
             let mut request = json!({

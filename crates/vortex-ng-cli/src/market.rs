@@ -88,9 +88,14 @@ pub(crate) fn relays(args: &Args) -> Result<Vec<String>, Failure> {
 /// the round may still be answering, signing or checking its last one when the deadline passes.
 const HOLD_PAST_DEADLINE: Duration = Duration::from_secs(60);
 
+/// How long a coinjoin's steps between its round's window opening and the round itself may take: the coins'
+/// hold, their checks and the commitment's record. They come out of the round's time, so past this the round
+/// does not start.
+const BEFORE_ROUND: Duration = Duration::from_secs(60);
+
 /// A coinjoin round that gathers offers for `wait` seconds: when it must end (`now`, plus the gathering, plus five
 /// minutes for the round itself) and the Unix second its coins are held until. Both come from one moment, so
-/// setting up the round's channels (connections, the relays' NIP-11 documents) comes out of the round's time.
+/// whatever runs between that moment and the round comes out of the round's time.
 /// The hold ends [`HOLD_PAST_DEADLINE`] after the deadline at the earliest: `now_unix` is whole seconds, rounded
 /// down, so one more second is added.
 fn round_window(wait: u32, now_unix: u64, now: Instant) -> (Instant, u64) {
@@ -1059,17 +1064,13 @@ pub(crate) fn coinjoin(rest: &[String]) -> Result<(), Failure> {
     } else {
         None
     };
-    let (inputs, podle, committed_sats) = match &lnd {
+    let (inputs, podle, committed) = match &lnd {
         Some(lnd) => {
             let merge = args.flag("merge-closes");
             let spend = lightning::Spend { merge, held: &held };
             let selection =
                 lightning::select(lnd, &cfg, &pit_wallet, mixdepth, height, &log, spend)?;
-            (
-                selection.inputs,
-                selection.podle,
-                Some(selection.committed_sats),
-            )
+            (selection.inputs, selection.podle, Some(selection.committed))
         }
         None => {
             let (inputs, podle) =
@@ -1121,7 +1122,8 @@ pub(crate) fn coinjoin(rest: &[String]) -> Result<(), Failure> {
         },
         inputs.len(),
     );
-    if let Some(sats) = committed_sats {
+    if let Some((_, coin)) = &committed {
+        let sats = coin.value.to_sat();
         println!(
             "Change goes back to the LND node. The node cannot prove a commitment, so one comes from a \
              {sats} sat coin of mixdepth {mixdepth}: the makers see that coin, and can link it to this round."
@@ -1176,41 +1178,67 @@ pub(crate) fn coinjoin(rest: &[String]) -> Result<(), Failure> {
     if let Some(lnd) = &lnd {
         lightning::check_before_round(lnd, &inputs)?;
     }
-    // Held in `<wallet>.claims` for the round, so that a maker or a pool on this wallet puts none of them into
-    // another transaction, until past the round's deadline (`round_window`). The checks below and the
-    // commitment's recording must finish inside this first window, while the hold surely stands; the round
-    // then gets a window of its own.
-    let (record_by, held_until) = round_window(wait, unix_now(), Instant::now());
-    if !claims.hold_until(&outpoints, held_until).map_err(failed)? {
+    // One window for the whole round, from here (`round_window`). The steps before the round (the coins' hold,
+    // their checks, the commitment's record) come out of it and must be done by `ready_by`, or the round does
+    // not start: so it keeps its time, and the hold and the node's lease outlast it.
+    let start = Instant::now();
+    let (round_deadline, held_until) = round_window(wait, unix_now(), start);
+    let ready_by = start + BEFORE_ROUND;
+    if lease
+        .as_ref()
+        .is_some_and(|lease| lease.expires() < round_deadline + HOLD_PAST_DEADLINE)
+    {
+        return Err(failed(
+            "the node took so long to check the round that its lease on the coins would end before the round \
+             does: nothing was sent",
+        ));
+    }
+    // Held in `<wallet>.claims` until past the round's deadline, so that a maker or a pool on this wallet puts
+    // none of them into another transaction: the coins going in and, for a round from the node, the wallet's
+    // coin committed to, which must stay unspent until the makers have checked the commitment. The hold is
+    // taken once, and stands from here to the end of the round.
+    let mut claimed = outpoints.clone();
+    claimed.extend(committed.iter().map(|(outpoint, _)| *outpoint));
+    if !claims.hold_until(&claimed, held_until).map_err(failed)? {
         return Err(failed(
             "another command on this wallet has just taken one of these coins: nothing was sent",
         ));
     }
-    // The wallet's own coins were chosen before the channels connected, and a coin can be spent meanwhile (by
-    // another command on this wallet whose hold has ended, say): each must still be unspent, as chosen. (LND's
-    // coins are kept by its lease, taken after the channels connected.)
-    if lnd.is_none() {
-        for (outpoint, txout) in &inputs {
-            let still = chain.utxo(outpoint).map_err(failed);
-            let unspent = matches!(&still, Ok(Some(utxo))
-                if utxo.value == txout.value && utxo.script_pubkey == txout.script_pubkey);
-            if !unspent {
-                let _ = claims.release(&outpoints);
-                return Err(match still {
-                    Err(e) => e,
-                    _ => failed(format!(
-                        "coin {outpoint} was spent since it was chosen: nothing was sent"
-                    )),
-                });
-            }
+    // Another command holding the claims file may have kept this one waiting for it (and a hold already over
+    // is not kept on disk).
+    if unix_now() >= held_until || Instant::now() >= ready_by {
+        let _ = claims.release(&claimed);
+        return Err(failed(
+            "waiting for the wallet's claims file took up the round's time: nothing was sent",
+        ));
+    }
+    // The wallet's coins were chosen before the channels connected, and a coin can be spent meanwhile (by
+    // another command on this wallet whose hold has ended, say): each must still be unspent, as chosen. (The
+    // node's own coins are kept by its lease, taken after the channels connected.)
+    let own_coins = match &committed {
+        Some(coin) => std::slice::from_ref(coin),
+        None => &inputs[..],
+    };
+    for (outpoint, txout) in own_coins {
+        let still = chain.utxo(outpoint).map_err(failed);
+        let unspent = matches!(&still, Ok(Some(utxo))
+            if utxo.value == txout.value && utxo.script_pubkey == txout.script_pubkey);
+        if !unspent {
+            let _ = claims.release(&claimed);
+            return Err(match still {
+                Err(e) => e,
+                _ => failed(format!(
+                    "coin {outpoint} was spent since it was chosen: nothing was sent"
+                )),
+            });
         }
     }
     // From here the commitment counts as used, whatever becomes of the round. Another command on this wallet
     // may have used it since it was picked (while the channels connected, say): then it is not sent. Nor is it
-    // when the checks above, or another command holding the log, took past the hold's window.
-    let recorded = log.record(&podle.commitment(), record_by);
+    // when the steps above, or another command holding the log, took past `ready_by`.
+    let recorded = log.record(&podle.commitment(), ready_by);
     if !matches!(recorded, Ok(true)) {
-        let _ = claims.release(&outpoints);
+        let _ = claims.release(&claimed);
         return Err(match recorded {
             Err(why) => failed(why),
             _ => failed(
@@ -1218,25 +1246,6 @@ pub(crate) fn coinjoin(rest: &[String]) -> Result<(), Failure> {
                  again to pick another",
             ),
         });
-    }
-    // The round's own window, from now; the hold, still ours, runs on to past its end.
-    let (round_deadline, held_until) = round_window(wait, unix_now(), Instant::now());
-    if !claims.hold_until(&outpoints, held_until).map_err(failed)? {
-        return Err(failed(
-            "another command on this wallet took one of these coins while this one held them: nothing was sent",
-        ));
-    }
-    // Another command holding the claims file may have kept this one waiting for it. The round starts only if
-    // its hold still stands (one already over is not kept on disk) and it can still gather its offers before
-    // its deadline.
-    if unix_now() >= held_until
-        || Instant::now() + Duration::from_secs(u64::from(wait)) >= round_deadline
-    {
-        let _ = claims.release(&outpoints);
-        return Err(failed(
-            "waiting for the wallet's claims file took up the round's time: nothing was sent, run it again to \
-             pick another commitment",
-        ));
     }
     let signer: &dyn InputSigner = match &lnd {
         Some(lnd) => lnd,
@@ -1278,12 +1287,12 @@ pub(crate) fn coinjoin(rest: &[String]) -> Result<(), Failure> {
     let tx = match tx {
         Ok(tx) => tx,
         Err(e) => {
-            let _ = claims.release(&outpoints);
+            let _ = claims.release(&claimed);
             return Err(e);
         }
     };
     if let Err(why) = chain.test_accept(&tx).map_err(failed)? {
-        let _ = claims.release(&outpoints);
+        let _ = claims.release(&claimed);
         return Err(failed(format!(
             "the node refuses the transaction ({why}): nothing was broadcast"
         )));

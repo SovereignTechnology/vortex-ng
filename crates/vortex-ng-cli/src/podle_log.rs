@@ -110,9 +110,12 @@ impl PodleLog {
         if Instant::now() >= by {
             return Err(self.late());
         }
-        file.write_all(entry.as_bytes())
-            .and_then(|()| file.sync_all())
-            .map_err(shown)?;
+        // A write that fails partway would leave a broken last line, and the log unreadable: it is cut back.
+        if let Err(e) = file.write_all(entry.as_bytes()) {
+            let _ = file.set_len(text.len() as u64);
+            return Err(shown(e));
+        }
+        file.sync_all().map_err(shown)?;
         self.used.insert(line);
         // On disk, but too late to be used: the caller's time (its coins' hold, say) may be over.
         if Instant::now() >= by {
