@@ -1083,9 +1083,10 @@ impl Channel for OnionChannel {
     }
 
     // On the side: a directory that stalls the throwaway nick must not hold up the driver's loop. Each directory's
-    // publication is a side task of its own, in that directory's room: every way through the tunnel gets its own
-    // time, then the line its own, and when the task's time is up whatever it still does ends with it. A full
-    // room refuses the line for that directory only; the line is refused when every directory's room is full.
+    // publication is a side task of its own, in that directory's room: every way to the directory gets its own
+    // time, and the line goes within it (a direct connection, one way, connects and sends within one time); when
+    // the task's time is up whatever it still does ends with it. A full room refuses the line for that directory
+    // only; the line is refused when every directory's room is full.
     // A publication under way when the channel stops still finishes within its time, if the runtime goes on: it
     // carries a commitment the other makers should learn of either way. Through a bridge, the task's time ends
     // when the line is handed to the session, whose own task then sends it on and closes: the relay client waits
@@ -1105,8 +1106,8 @@ impl Channel for OnionChannel {
         let mut refused = None;
         let mut started = 0;
         for (directory, room) in self.shared.config.directories.iter().zip(&self.unlinked) {
-            // Each try to reach the directory, then the line itself.
-            let limit = timeout * (tries(tunnel.as_deref(), directory) as u32 + 1);
+            // One time for each way to the directory, the line included.
+            let limit = timeout * tries(tunnel.as_deref(), directory) as u32;
             let (connector, tunnel, throwaway, public, network, directory) = (
                 Arc::clone(&connector),
                 tunnel.clone(),
