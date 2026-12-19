@@ -287,7 +287,11 @@ else
         "of its lines to the taker"
     done
     if [ "$rc_a" -eq 0 ] && [ "$BRIDGE" = 1 ]; then
-      if [ "${relayed[1]}" -ge 3 ] && [ "${relayed[2]}" -ge 3 ]; then
+      # The checkout under test must say it took the bridge: one that does not read VORTEX_NG_INTEROP_BRIDGE
+      # reaches the directory directly, and the directory relays its lines all the same.
+      if ! grep -q '^the taker reaches the directory through the bridge (' "$logs/vortex-taker.log"; then
+        echo "Bridge: the taker's log does not show it reached the directory through the bridge"; rc_a=28
+      elif [ "${relayed[1]}" -ge 3 ] && [ "${relayed[2]}" -ge 3 ]; then
         echo "Bridge: no direct connection; the directory relayed the taker's round lines to both makers"
       else
         echo "Bridge: expected at least 3 relayed lines for each maker"; rc_a=28
