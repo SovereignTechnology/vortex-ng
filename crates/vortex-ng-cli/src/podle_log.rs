@@ -60,7 +60,7 @@ impl PodleLog {
     /// Note `commitment` as used, on disk before returning: `true`. If another command recorded it since this
     /// log was read, `false`, and nothing is written (the log then knows every commitment on disk). The file is
     /// read and written under an exclusive lock, so of two commands recording the same commitment one gets
-    /// `false`. Nothing is written at or after `by` either (waiting for the lock included): an error. A write
+    /// `false`. An older vortex-ng takes no lock, so that holds only while none runs on the wallet. Nothing is written at or after `by` either (waiting for the lock included): an error. A write
     /// that finishes at or after `by` is an error too; the commitment then counts as used all the same.
     pub(crate) fn record(&mut self, commitment: &[u8; 32], by: Instant) -> Result<bool, String> {
         let shown = |e: std::io::Error| format!("{}: {e}", self.path.display());
@@ -120,9 +120,10 @@ impl PodleLog {
                 "{}: {e}: nothing was sent. The log may now end in a broken line, and every command refuses it \
                  until it is mended by hand. Stop every command on this wallet and keep a copy of the log. A \
                  broken line can hold whole commitments, parts of them, or both, from this command and from an \
-                 older vortex-ng, which takes no lock: mend it only if you know where each commitment on it \
-                 begins and ends, keeping every one that may have been used on a line of its own. If you do not, \
-                 leave the log as it is: refusing to run is safer than using a commitment again",
+                 older vortex-ng, which takes no lock (run none on this wallet beside this one): mend it only if \
+                 you know where each commitment on it begins and ends, keeping every one that may have been used \
+                 on a line of its own. If you do not, leave the log as it is: refusing to run is safer than using \
+                 a commitment again",
                 self.path.display()
             )
         })?;

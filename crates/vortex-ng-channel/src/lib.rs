@@ -74,17 +74,34 @@ impl SideTasks {
         limit: Duration,
         work: impl Future<Output = ()> + Send + 'static,
     ) -> Result<(), ChannelError> {
+        self.take()?.spawn_within(limit, work);
+        Ok(())
+    }
+
+    /// Take a place for work started later ([`SideSlot::spawn_within`]), or refuse when the room is taken. A place
+    /// not used is given back when it is dropped, so work that needs a place in several rooms can take them all
+    /// before it starts any.
+    pub fn take(&self) -> Result<SideSlot, ChannelError> {
         self.running
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
                 (n < self.max).then_some(n + 1)
             })
             .map_err(|_| ChannelError::Transport("too many lines being published".into()))?;
-        let place = SidePlace(Arc::clone(&self.running));
+        Ok(SideSlot(SidePlace(Arc::clone(&self.running))))
+    }
+}
+
+/// A place taken among a room's tasks ([`SideTasks::take`]) for work not started yet.
+pub struct SideSlot(SidePlace);
+
+impl SideSlot {
+    /// Start `work` in this place for at most `limit`, as [`SideTasks::spawn_within`] does.
+    pub fn spawn_within(self, limit: Duration, work: impl Future<Output = ()> + Send + 'static) {
+        let place = self.0;
         tokio::spawn(async move {
             let _place = place;
             let _ = tokio::time::timeout(limit, work).await;
         });
-        Ok(())
     }
 }
 
@@ -242,4 +259,36 @@ pub trait Channel: Send + Sync {
 
     /// Stop.
     fn shutdown(&self) -> impl Future<Output = ()> + Send;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_place_taken_holds_the_room_until_its_work_ends_or_it_is_dropped() {
+        let room = SideTasks::new(2);
+        let first = room.take().unwrap();
+        let second = room.take().unwrap();
+        assert!(room.take().is_err(), "the room is full");
+        assert!(room.spawn(async {}).is_err());
+        drop(first);
+        let (go, wait) = tokio::sync::oneshot::channel::<()>();
+        second.spawn_within(Duration::from_secs(60), async {
+            let _ = wait.await;
+        });
+        let third = room.take().unwrap();
+        assert!(room.take().is_err(), "the running work keeps its place");
+        drop(third);
+        go.send(()).unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while room.running.load(Ordering::SeqCst) != 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the work's place came back"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(room.take().is_ok() && room.take().is_ok());
+    }
 }

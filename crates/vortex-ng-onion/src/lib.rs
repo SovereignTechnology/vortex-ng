@@ -1085,8 +1085,9 @@ impl Channel for OnionChannel {
     // On the side: a directory that stalls the throwaway nick must not hold up the driver's loop. Each directory's
     // publication is a side task of its own, in that directory's room: every way to the directory gets its own
     // time, and the line goes within it (a direct connection, one way, connects and sends within one time); when
-    // the task's time is up whatever it still does ends with it. A full room refuses the line for that directory
-    // only; the line is refused when every directory's room is full.
+    // the task's time is up whatever it still does ends with it. The line takes a place in every directory's room
+    // before it starts anywhere, and one full room refuses it everywhere: it goes to every directory, or the
+    // caller hears that it went to none.
     // A publication under way when the channel stops still finishes within its time, if the runtime goes on: it
     // carries a commitment the other makers should learn of either way. Through a bridge, the task's time ends
     // when the line is handed to the session, whose own task then sends it on and closes: the relay client waits
@@ -1103,9 +1104,13 @@ impl Channel for OnionChannel {
             self.shared.config.network.clone(),
             self.shared.config.timeout,
         );
-        let mut refused = None;
-        let mut started = 0;
-        for (directory, room) in self.shared.config.directories.iter().zip(&self.unlinked) {
+        // Places taken before a refusal are given back unused.
+        let places = self
+            .unlinked
+            .iter()
+            .map(SideTasks::take)
+            .collect::<Result<Vec<_>, _>>()?;
+        for (directory, place) in self.shared.config.directories.iter().zip(places) {
             // One time for each way to the directory, the line included.
             let limit = timeout * tries(tunnel.as_deref(), directory) as u32;
             let (connector, tunnel, throwaway, public, network, directory) = (
@@ -1139,15 +1144,9 @@ impl Channel for OnionChannel {
                 };
                 let _ = tokio::time::timeout(timeout, sent).await;
             };
-            match room.spawn_within(limit, work) {
-                Ok(()) => started += 1,
-                Err(e) => refused = Some(e),
-            }
+            place.spawn_within(limit, work);
         }
-        match refused {
-            Some(e) if started == 0 => Err(e),
-            _ => Ok(()),
-        }
+        Ok(())
     }
 
     async fn receive(&mut self, wait: Duration) -> Next<OnionRoute> {

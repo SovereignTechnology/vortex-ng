@@ -220,7 +220,9 @@ one round the makers can link them, since every one of them sees the round's com
   round, or whoever carries the lines, can get an honest maker left out, so `n` is also how far they could thin
   out a round.
 - Every PoDLE commitment sent is first written to `<wallet>.podle` (the public value makers broadcast, one
-  per line): a commitment is spent even by a round that fails, and each coin has three.
+  per line): a commitment is spent even by a round that fails, and each coin has three. Commands on one wallet
+  take turns at the file, but a vortex-ng older than this one writes it without waiting its turn: stop every
+  older command on a wallet before running this one on it, or the two could send one commitment twice.
 - `maker` keeps the commitments it has seen used in `<wallet>.commitments`, so a restarted maker still
   refuses them: the ones it verified before showing its coins (on disk first; if that write fails, the round
   is refused) and the ones others announced (`!hp2`). The file holds the public values only, and is rewritten
