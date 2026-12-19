@@ -128,7 +128,16 @@ impl PodleLog {
             )
         })?;
         file.sync_all().map_err(shown)?;
+        // Its directory too: a log this write made, or one a command made and crashed before syncing, could
+        // otherwise be lost whole in a crash, with every commitment in it.
+        let synced = sync_dir(&self.path);
         self.used.insert(line);
+        synced.map_err(|e| {
+            format!(
+                "{}: {e}: the commitment is in the log, but its directory could not be synced: nothing was sent",
+                self.path.display()
+            )
+        })?;
         // On disk, but too late to be used: the caller's time (its coins' hold, say) may be over.
         if Instant::now() >= by {
             return Err(format!(
@@ -146,6 +155,15 @@ impl PodleLog {
             self.path.display()
         )
     }
+}
+
+/// Sync the directory that holds `path`, so that a file made there survives a crash.
+fn sync_dir(path: &Path) -> std::io::Result<()> {
+    let dir = match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    std::fs::File::open(dir)?.sync_all()
 }
 
 /// The commitments in a log's text. Anything else in it is an error: read as empty, a damaged log would hand
@@ -268,5 +286,13 @@ mod tests {
         std::fs::write(&file, "AB".repeat(32)).unwrap();
         assert!(PodleLog::open(&wallet).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_directory_synced_is_the_one_that_holds_the_log() {
+        // A bare name is in the working directory.
+        sync_dir(Path::new("wallet.json.podle")).unwrap();
+        sync_dir(&std::env::temp_dir().join("wallet.json.podle")).unwrap();
+        assert!(sync_dir(Path::new("/vortex-ng-no-such-directory/wallet.json.podle")).is_err());
     }
 }
