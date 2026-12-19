@@ -51,14 +51,27 @@ async fn bridge_with(
     timeouts: Timeouts,
     limits: Limits,
 ) -> Bridge {
+    bridge_for(relay, &[directory], admission, timeouts, limits).await
+}
+
+async fn bridge_for(
+    relay: &str,
+    directories: &[&TestDirectory],
+    admission: Admission,
+    timeouts: Timeouts,
+    limits: Limits,
+) -> Bridge {
     Bridge::start(BridgeConfig {
         keys: Keys::generate(),
         network: NETWORK.into(),
         relays: vec![relay.to_string()],
-        directories: vec![AnnouncedDirectory {
-            location: location(directory),
-            id: directory.directory().id,
-        }],
+        directories: directories
+            .iter()
+            .map(|directory| AnnouncedDirectory {
+                location: location(directory),
+                id: directory.directory().id,
+            })
+            .collect(),
         admission,
         limits,
         relay_outbound: Outbound::Direct,
@@ -573,6 +586,40 @@ impl Raw {
         })
         .await;
     }
+
+    /// Open a session for `identity` on `directory` (which asks no nick authentication) and shake hands, until
+    /// the directory has the nick connected.
+    async fn start(&mut self, directory: &TestDirectory, identity: &NickIdentity) {
+        assert_eq!(
+            self.open(&location(directory), identity, 0).await,
+            Body::Opened
+        );
+        self.wire(
+            HANDSHAKE,
+            &wire::client_handshake(identity.nick(), NETWORK, &["ping"], None),
+        )
+        .await;
+        let Body::Wire { kind, .. } = self.next().await else {
+            panic!("the directory's handshake")
+        };
+        assert_eq!(kind, wire::DN_HANDSHAKE);
+        until("the directory has the nick", || {
+            directory.nicks().iter().any(|n| n == identity.nick())
+        })
+        .await;
+    }
+
+    /// The lines the bridge passes until it has been quiet for a few seconds.
+    async fn lines(&mut self) -> Vec<(u64, String)> {
+        let mut lines = Vec::new();
+        while let Some(body) = self.within(Duration::from_secs(3)).await {
+            match body {
+                Body::Wire { kind, line, .. } => lines.push((kind, line)),
+                other => panic!("a line, not {other:?}"),
+            }
+        }
+        lines
+    }
 }
 
 #[tokio::test]
@@ -763,6 +810,313 @@ async fn a_client_that_never_shakes_hands_is_closed() {
     // Alive, but never a handshake: the directory connection is not held for it.
     raw.send(Body::Keepalive).await;
     assert_eq!(raw.next().await, Body::Close(Close::Invalid));
+    until("the session closed", || bridge.sessions() == 0).await;
+}
+
+// Each limit the draft sets, tripped. Those not here are tripped above: one session per nick per directory,
+// the work and the date an `open` must carry, `idle`, and the handshake's deadline.
+
+/// A nick that is no session's, as the other end of a line.
+const SOMEONE: &str = "J5someoneelseOOOO";
+
+#[tokio::test]
+async fn sessions_past_the_total_or_a_directorys_share_are_refused() {
+    let relay = MockRelay::run().await.unwrap();
+    let url = relay.url().await.to_string();
+    let a = TestDirectory::start(NETWORK, None).await;
+    let b = TestDirectory::start(NETWORK, None).await;
+    async fn open(raw: &mut Raw, directory: &TestDirectory) -> Body {
+        raw.open(&location(directory), &NickIdentity::generate(), 0)
+            .await
+    }
+
+    // One session in all: a second is refused, on the other directory too, until the first closes.
+    let limits = Limits {
+        sessions: 1,
+        ..Limits::default()
+    };
+    let bridge = bridge_for(
+        &url,
+        &[&a, &b],
+        Admission::None,
+        Timeouts::default(),
+        limits,
+    )
+    .await;
+    let key = bridge.announcement().bridge;
+    let mut first = Raw::connect(&url, key).await;
+    assert_eq!(open(&mut first, &a).await, Body::Opened);
+    let mut second = Raw::connect(&url, key).await;
+    assert_eq!(open(&mut second, &b).await, Body::Close(Close::Refused));
+    first.send(Body::Close(Close::Done)).await;
+    until("the first session closed", || bridge.sessions() == 0).await;
+    let mut third = Raw::connect(&url, key).await;
+    assert_eq!(open(&mut third, &b).await, Body::Opened);
+    third.send(Body::Close(Close::Done)).await;
+    drop(bridge);
+
+    // One session per directory: a second on the same one is refused, one on the other opens.
+    let limits = Limits {
+        per_directory: 1,
+        ..Limits::default()
+    };
+    let bridge = bridge_for(
+        &url,
+        &[&a, &b],
+        Admission::None,
+        Timeouts::default(),
+        limits,
+    )
+    .await;
+    let key = bridge.announcement().bridge;
+    let mut first = Raw::connect(&url, key).await;
+    assert_eq!(open(&mut first, &a).await, Body::Opened);
+    let mut second = Raw::connect(&url, key).await;
+    assert_eq!(open(&mut second, &a).await, Body::Close(Close::Refused));
+    let mut third = Raw::connect(&url, key).await;
+    assert_eq!(open(&mut third, &b).await, Body::Opened);
+    assert_eq!(bridge.sessions(), 2);
+}
+
+#[tokio::test]
+async fn a_client_past_its_line_or_byte_budget_is_closed() {
+    let relay = MockRelay::run().await.unwrap();
+    let url = relay.url().await.to_string();
+
+    // Two lines a minute, bursts of four, the handshake among them: the fifth line closes the session, and
+    // never reaches the directory.
+    let directory = TestDirectory::start(NETWORK, None).await;
+    let limits = Limits {
+        lines_per_min: 2,
+        ..Limits::default()
+    };
+    let bridge = bridge_with(
+        &url,
+        &directory,
+        Admission::None,
+        Timeouts::default(),
+        limits,
+    )
+    .await;
+    let identity = NickIdentity::generate();
+    let line = |i: usize| format!("{}!{SOMEONE}!orderbook {i}", identity.nick());
+    let mut raw = Raw::connect(&url, bridge.announcement().bridge).await;
+    raw.start(&directory, &identity).await;
+    for i in 0..4 {
+        raw.wire(PRIVMSG, &line(i)).await;
+    }
+    assert_eq!(raw.next().await, Body::Close(Close::Limit));
+    until("the session closed", || bridge.sessions() == 0).await;
+    let passed: Vec<String> = directory.received().into_iter().map(|r| r.2).collect();
+    assert_eq!(passed, (0..3).map(line).collect::<Vec<_>>());
+
+    // 1,000 bytes a minute, bursts of 2,000, the handshake among them: a line of 1,950, which alone would fit,
+    // closes the session.
+    let directory = TestDirectory::start(NETWORK, None).await;
+    let limits = Limits {
+        bytes_per_min: 1_000,
+        ..Limits::default()
+    };
+    let bridge = bridge_with(
+        &url,
+        &directory,
+        Admission::None,
+        Timeouts::default(),
+        limits,
+    )
+    .await;
+    let identity = NickIdentity::generate();
+    let mut raw = Raw::connect(&url, bridge.announcement().bridge).await;
+    raw.start(&directory, &identity).await;
+    let to = format!("{}!{SOMEONE}!", identity.nick());
+    let long = format!("{to}{}", "x".repeat(1_950 - to.len()));
+    raw.wire(PRIVMSG, &long).await;
+    assert_eq!(raw.next().await, Body::Close(Close::Limit));
+    until("the session closed", || bridge.sessions() == 0).await;
+    assert!(directory.received().is_empty());
+}
+
+#[tokio::test]
+async fn what_the_directory_sends_past_a_sessions_budget_is_dropped_public_lines_first() {
+    // Two lines a minute, bursts of four: public lines may use only half of it, private lines the rest.
+    let relay = MockRelay::run().await.unwrap();
+    let url = relay.url().await.to_string();
+    let directory = TestDirectory::start(NETWORK, None).await;
+    let limits = Limits {
+        lines_per_min: 2,
+        ..Limits::default()
+    };
+    let bridge = bridge_with(
+        &url,
+        &directory,
+        Admission::None,
+        Timeouts::default(),
+        limits,
+    )
+    .await;
+    let identity = NickIdentity::generate();
+    let mut raw = Raw::connect(&url, bridge.announcement().bridge).await;
+    raw.start(&directory, &identity).await;
+    let public = |i: usize| format!("{SOMEONE}!PUBLIC!orderbook {i}");
+    let private = |i: usize| format!("{SOMEONE}!{}!pubkey {i}", identity.nick());
+    for i in 0..4 {
+        assert!(directory.send(identity.nick(), wire::PUBMSG, &public(i)));
+    }
+    for i in 0..4 {
+        assert!(directory.send(identity.nick(), PRIVMSG, &private(i)));
+    }
+    assert_eq!(
+        raw.lines().await,
+        vec![
+            (wire::PUBMSG, public(0)),
+            (wire::PUBMSG, public(1)),
+            (PRIVMSG, private(0)),
+            (PRIVMSG, private(1)),
+        ]
+    );
+    // Dropped, not closed.
+    assert_eq!(bridge.sessions(), 1);
+}
+
+#[tokio::test]
+async fn public_lines_for_all_sessions_together_are_bounded() {
+    // Two copies a minute for every session together, bursts of four; each session's own budget is far above.
+    let relay = MockRelay::run().await.unwrap();
+    let url = relay.url().await.to_string();
+    let directory = TestDirectory::start(NETWORK, None).await;
+    let limits = Limits {
+        public_per_min: 2,
+        ..Limits::default()
+    };
+    let bridge = bridge_with(
+        &url,
+        &directory,
+        Admission::None,
+        Timeouts::default(),
+        limits,
+    )
+    .await;
+    let key = bridge.announcement().bridge;
+    let (x, y) = (NickIdentity::generate(), NickIdentity::generate());
+    let (mut rx, mut ry) = (Raw::connect(&url, key).await, Raw::connect(&url, key).await);
+    rx.start(&directory, &x).await;
+    ry.start(&directory, &y).await;
+    // Three public lines, each to both sessions, as a directory passes them on: six copies.
+    for i in 0..3 {
+        for nick in [x.nick(), y.nick()] {
+            assert!(directory.send(
+                nick,
+                wire::PUBMSG,
+                &format!("{SOMEONE}!PUBLIC!orderbook {i}")
+            ));
+        }
+    }
+    let passed = rx.lines().await.len() + ry.lines().await.len();
+    assert_eq!(passed, 4);
+    assert_eq!(bridge.sessions(), 2);
+}
+
+#[tokio::test]
+async fn a_line_too_long_for_the_onion_channel_is_dropped_both_ways() {
+    let relay = MockRelay::run().await.unwrap();
+    let url = relay.url().await.to_string();
+    let directory = TestDirectory::start(NETWORK, None).await;
+    let bridge = bridge(&url, &directory, Admission::None, Timeouts::default()).await;
+    let identity = NickIdentity::generate();
+    let mut raw = Raw::connect(&url, bridge.announcement().bridge).await;
+    raw.start(&directory, &identity).await;
+    let filler = "x".repeat(wire::MAX_SEND_LINE);
+
+    // From the client, in pieces: joined, then dropped; the line after it passes.
+    for body in pieces(PRIVMSG, &format!("{}!{SOMEONE}!{filler}", identity.nick())) {
+        raw.send(body).await;
+    }
+    let short = format!("{}!{SOMEONE}!orderbook", identity.nick());
+    raw.wire(PRIVMSG, &short).await;
+    until("the short line", || {
+        directory.received().iter().any(|r| r.2 == short)
+    })
+    .await;
+    assert_eq!(directory.received().len(), 1);
+
+    // From the directory, one the channel reads but does not send: dropped too.
+    let long = format!("{SOMEONE}!{}!{filler}", identity.nick());
+    assert!(directory.send_unbounded(identity.nick(), PRIVMSG, &long));
+    let short = format!("{SOMEONE}!{}!pubkey", identity.nick());
+    assert!(directory.send(identity.nick(), PRIVMSG, &short));
+    assert_eq!(raw.lines().await, vec![(PRIVMSG, short)]);
+    assert_eq!(bridge.sessions(), 1);
+}
+
+#[tokio::test]
+async fn a_session_ends_at_its_longest_however_alive() {
+    let relay = MockRelay::run().await.unwrap();
+    let url = relay.url().await.to_string();
+    let directory = TestDirectory::start(NETWORK, None).await;
+    let timeouts = Timeouts {
+        session: Duration::from_secs(3),
+        ..Timeouts::default()
+    };
+    let bridge = bridge(&url, &directory, Admission::None, timeouts).await;
+    let mut raw = Raw::connect(&url, bridge.announcement().bridge).await;
+    raw.start(&directory, &NickIdentity::generate()).await;
+    let ended = tokio::time::timeout(WAIT, async {
+        loop {
+            raw.send(Body::Keepalive).await;
+            if let Some(body) = raw.within(Duration::from_secs(1)).await {
+                return body;
+            }
+        }
+    })
+    .await
+    .expect("the session ended");
+    assert_eq!(ended, Body::Close(Close::Done));
+    until("the session closed", || bridge.sessions() == 0).await;
+}
+
+#[tokio::test]
+async fn a_frame_that_stays_missing_closes_the_session() {
+    let relay = MockRelay::run().await.unwrap();
+    let url = relay.url().await.to_string();
+    let directory = TestDirectory::start(NETWORK, None).await;
+    let timeouts = Timeouts {
+        gap: Duration::from_secs(2),
+        ..Timeouts::default()
+    };
+    let bridge = bridge(&url, &directory, Admission::None, timeouts).await;
+    let key = bridge.announcement().bridge;
+
+    // Frame 1 never comes: frame 2 waits for it, then the session closes.
+    let mut raw = Raw::connect(&url, key).await;
+    assert_eq!(
+        raw.open(&location(&directory), &NickIdentity::generate(), 0)
+            .await,
+        Body::Opened
+    );
+    raw.n += 1;
+    raw.send(Body::Keepalive).await;
+    assert_eq!(raw.next().await, Body::Close(Close::Gap));
+    until("the session closed", || bridge.sessions() == 0).await;
+
+    // A frame further ahead than the bridge holds closes it at once: on a bridge that waits 30 seconds for a
+    // missing frame, so that nothing else can close it in time.
+    let bridge = bridge_with(
+        &url,
+        &directory,
+        Admission::None,
+        Timeouts::default(),
+        Limits::default(),
+    )
+    .await;
+    let mut raw = Raw::connect(&url, bridge.announcement().bridge).await;
+    assert_eq!(
+        raw.open(&location(&directory), &NickIdentity::generate(), 0)
+            .await,
+        Body::Opened
+    );
+    raw.n += crate::link::MAX_HELD as u64 + 1;
+    raw.send(Body::Keepalive).await;
+    assert_eq!(raw.next().await, Body::Close(Close::Gap));
     until("the session closed", || bridge.sessions() == 0).await;
 }
 

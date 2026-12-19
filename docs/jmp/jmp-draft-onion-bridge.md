@@ -321,4 +321,9 @@ regtest between a taker that reaches the directory only through a bridge and a m
 The command line runs a bridge (`vortex-ng bridge`) and reaches directories through bridges (`--bridge`, an
 `nprofile` of the bridge key and the relays where its announcement is found; with several, each directory goes
 through one that announces it): `crates/vortex-ng-cli/tests/regtest_bridge.rs` takes a CoinJoin between a
-bridged taker, a bridged maker and a maker connected directly. Tokens are not accepted yet.
+bridged taker, a bridged maker and a maker connected directly. `crates/vortex-ng-bridge/src/tests.rs` trips these
+limits against a relay and a directory in memory: the sessions in total and per directory, a client's lines and
+bytes, the budget for what the directory sends (public lines first) and for public lines across sessions, a line
+too long for the onion channel either way, `idle`, `gap`, a session's longest life, the handshake's deadline,
+one session per nick, and an `open`'s work and date. No test trips the bound on answers to `open` on their way or
+the deadline on each write. Tokens are not accepted yet.

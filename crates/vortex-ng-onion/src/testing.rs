@@ -135,6 +135,19 @@ impl TestDirectory {
         let Ok(encoded) = encode(kind, line) else {
             return false;
         };
+        self.deliver(nick, encoded)
+    }
+
+    /// As [`TestDirectory::send`], but with no bound on the line's length: a directory may send a line that
+    /// the channel reads (up to [`crate::wire::MAX_RECEIVE_LINE`]) but would not send itself.
+    pub fn send_unbounded(&self, nick: &str, kind: u64, line: &str) -> bool {
+        self.deliver(
+            nick,
+            json!({ "type": kind, "line": line }).to_string() + "\r\n",
+        )
+    }
+
+    fn deliver(&self, nick: &str, encoded: String) -> bool {
         self.state
             .lock()
             .ok()
