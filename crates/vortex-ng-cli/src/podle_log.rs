@@ -84,7 +84,19 @@ impl PodleLog {
         if self.used.contains(&line) {
             return Ok(false);
         }
-        file.write_all(format!("{line}\n").as_bytes())
+        // A log whose last line has no newline (written by hand, say) gets one first, or the two would run together.
+        let entry = if text.is_empty() || text.ends_with('\n') {
+            format!("{line}\n")
+        } else {
+            format!("\n{line}\n")
+        };
+        if (text.len() + entry.len()) as u64 > MAX_BYTES {
+            return Err(format!(
+                "{}: too large to be a commitment log",
+                self.path.display()
+            ));
+        }
+        file.write_all(entry.as_bytes())
             .and_then(|()| file.sync_all())
             .map_err(shown)?;
         self.used.insert(line);
@@ -152,6 +164,22 @@ mod tests {
             std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
             0o600
         );
+
+        // A last line without its newline is read, and the next commitment goes on a line of its own.
+        let c = [0x02; 32];
+        std::fs::write(&file, "01".repeat(32)).unwrap();
+        let mut log = PodleLog::open(&wallet).unwrap();
+        assert!(log.contains(&b) && log.record(&c).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            format!("{}\n{}\n", "01".repeat(32), "02".repeat(32))
+        );
+        // A record that would take the log past its size is refused, and writes nothing.
+        let full = format!("{}\n", "ab".repeat(32)).repeat((MAX_BYTES / 65) as usize);
+        std::fs::write(&file, &full).unwrap();
+        let mut log = PodleLog::open(&wallet).unwrap();
+        assert!(log.record(&c).unwrap_err().contains("too large"));
+        assert_eq!(std::fs::metadata(&file).unwrap().len(), full.len() as u64);
 
         // A damaged log is an error: read as empty, it would hand out used commitments again.
         std::fs::write(&file, format!("{}\nnot a commitment\n", "ab".repeat(32))).unwrap();

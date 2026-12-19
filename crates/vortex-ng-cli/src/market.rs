@@ -1184,6 +1184,25 @@ pub(crate) fn coinjoin(rest: &[String]) -> Result<(), Failure> {
             "another command on this wallet has just taken one of these coins: nothing was sent",
         ));
     }
+    // The wallet's own coins were chosen before the channels connected, and a coin can be spent meanwhile (by
+    // another command on this wallet whose hold has ended, say): each must still be unspent, as chosen. (LND's
+    // coins are kept by its lease, taken after the channels connected.)
+    if lnd.is_none() {
+        for (outpoint, txout) in &inputs {
+            let still = chain.utxo(outpoint).map_err(failed);
+            let unspent = matches!(&still, Ok(Some(utxo))
+                if utxo.value == txout.value && utxo.script_pubkey == txout.script_pubkey);
+            if !unspent {
+                let _ = claims.release(&outpoints);
+                return Err(match still {
+                    Err(e) => e,
+                    _ => failed(format!(
+                        "coin {outpoint} was spent since it was chosen: nothing was sent"
+                    )),
+                });
+            }
+        }
+    }
     // From here the commitment counts as used, whatever becomes of the round. Another command on this wallet
     // may have used it since it was picked (while the channels connected, say): then it is not sent.
     let recorded = log.record(&podle.commitment());

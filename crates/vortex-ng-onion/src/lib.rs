@@ -1078,7 +1078,11 @@ impl Channel for OnionChannel {
         Ok(())
     }
 
-    // On the side: a directory that stalls the throwaway nick must not hold up the driver's loop.
+    // On the side: a directory that stalls the throwaway nick must not hold up the driver's loop. The publication
+    // owns its directories' attempts and holds its place among the side tasks until they end: every way through
+    // the tunnel gets its own time, and when the place's time is up the attempts still running end with it. A
+    // publication under way when the channel stops still finishes within that time, if the runtime goes on: it
+    // carries a commitment the other makers should learn of either way.
     async fn publish_unlinked(&self, line: &str) -> Result<(), ChannelError> {
         // A fresh nick on a way out of its own, for each directory; nothing about it leads back to ours.
         let throwaway = NickIdentity::generate();
@@ -1092,8 +1096,15 @@ impl Channel for OnionChannel {
             self.shared.config.network.clone(),
             self.shared.config.timeout,
         );
-        self.unlinked.spawn(async move {
-            let mut tasks = Vec::new();
+        // Each try to reach a directory, then the line itself.
+        let most_tries = directories
+            .iter()
+            .map(|directory| tries(tunnel.as_deref(), directory))
+            .max()
+            .unwrap_or(1);
+        let limit = timeout * (most_tries as u32 + 1);
+        self.unlinked.spawn_within(limit, async move {
+            let mut tasks = tokio::task::JoinSet::new();
             for directory in directories {
                 let (connector, tunnel, throwaway, public, network) = (
                     Arc::clone(&connector),
@@ -1102,7 +1113,7 @@ impl Channel for OnionChannel {
                     public.clone(),
                     network.clone(),
                 );
-                tasks.push(tokio::spawn(async move {
+                tasks.spawn(async move {
                     // Through each of the tunnel's ways in turn, as the channel's own connection goes.
                     let Ok((_reader, mut writer)) = reach(
                         &connector,
@@ -1124,11 +1135,9 @@ impl Channel for OnionChannel {
                         Ok::<(), String>(())
                     };
                     let _ = tokio::time::timeout(timeout, sent).await;
-                }));
+                });
             }
-            for task in tasks {
-                let _ = task.await;
-            }
+            while tasks.join_next().await.is_some() {}
         })
     }
 
