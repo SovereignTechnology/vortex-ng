@@ -1177,8 +1177,10 @@ pub(crate) fn coinjoin(rest: &[String]) -> Result<(), Failure> {
         lightning::check_before_round(lnd, &inputs)?;
     }
     // Held in `<wallet>.claims` for the round, so that a maker or a pool on this wallet puts none of them into
-    // another transaction, until past the round's deadline (`round_window`).
-    let (round_deadline, held_until) = round_window(wait, unix_now(), Instant::now());
+    // another transaction, until past the round's deadline (`round_window`). The checks below and the
+    // commitment's recording must finish inside this first window, while the hold surely stands; the round
+    // then gets a window of its own.
+    let (record_by, held_until) = round_window(wait, unix_now(), Instant::now());
     if !claims.hold_until(&outpoints, held_until).map_err(failed)? {
         return Err(failed(
             "another command on this wallet has just taken one of these coins: nothing was sent",
@@ -1204,8 +1206,9 @@ pub(crate) fn coinjoin(rest: &[String]) -> Result<(), Failure> {
         }
     }
     // From here the commitment counts as used, whatever becomes of the round. Another command on this wallet
-    // may have used it since it was picked (while the channels connected, say): then it is not sent.
-    let recorded = log.record(&podle.commitment());
+    // may have used it since it was picked (while the channels connected, say): then it is not sent. Nor is it
+    // when the checks above, or another command holding the log, took past the hold's window.
+    let recorded = log.record(&podle.commitment(), record_by);
     if !matches!(recorded, Ok(true)) {
         let _ = claims.release(&outpoints);
         return Err(match recorded {
@@ -1215,6 +1218,13 @@ pub(crate) fn coinjoin(rest: &[String]) -> Result<(), Failure> {
                  again to pick another",
             ),
         });
+    }
+    // The round's own window, from now; the hold, still ours, runs on to past its end.
+    let (round_deadline, held_until) = round_window(wait, unix_now(), Instant::now());
+    if !claims.hold_until(&outpoints, held_until).map_err(failed)? {
+        return Err(failed(
+            "another command on this wallet took one of these coins while this one held them: nothing was sent",
+        ));
     }
     let signer: &dyn InputSigner = match &lnd {
         Some(lnd) => lnd,

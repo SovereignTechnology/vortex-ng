@@ -67,8 +67,8 @@ impl SideTasks {
     }
 
     /// Start `work` for at most `limit` instead of [`SIDE_TASK_LIMIT`] (work whose own steps are bounded, and add
-    /// up to more), or refuse it when the room is taken. When the time is up, `work` is dropped; tasks it
-    /// spawned should go with it (a `JoinSet` aborts its tasks when dropped).
+    /// up to more), or refuse it when the room is taken. When the time is up, `work` is dropped, and with it
+    /// whatever it was doing (tasks it spawned are not: keep its work in `work` itself).
     pub fn spawn_within(
         &self,
         limit: Duration,

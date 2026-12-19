@@ -15,6 +15,7 @@ use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use vortex_ng_core::bitcoin::hex::DisplayHex;
 
@@ -59,8 +60,8 @@ impl PodleLog {
     /// Note `commitment` as used, on disk before returning: `true`. If another command recorded it since this
     /// log was read, `false`, and nothing is written (the log then knows every commitment on disk). The file is
     /// read and written under an exclusive lock, so of two commands recording the same commitment one gets
-    /// `false`.
-    pub(crate) fn record(&mut self, commitment: &[u8; 32]) -> Result<bool, String> {
+    /// `false`. Nothing is written at or after `by` either (waiting for the lock included): an error.
+    pub(crate) fn record(&mut self, commitment: &[u8; 32], by: Instant) -> Result<bool, String> {
         let shown = |e: std::io::Error| format!("{}: {e}", self.path.display());
         let line = commitment.to_lower_hex_string();
         let mut file = std::fs::OpenOptions::new()
@@ -71,7 +72,16 @@ impl PodleLog {
             .open(&self.path)
             .map_err(shown)?;
         // The lock goes with the file.
-        file.lock().map_err(shown)?;
+        loop {
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) if Instant::now() < by => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(std::fs::TryLockError::WouldBlock) => return Err(self.late()),
+                Err(std::fs::TryLockError::Error(e)) => return Err(shown(e)),
+            }
+        }
         if file.metadata().map_err(shown)?.len() > MAX_BYTES {
             return Err(format!(
                 "{}: too large to be a commitment log",
@@ -96,11 +106,21 @@ impl PodleLog {
                 self.path.display()
             ));
         }
+        if Instant::now() >= by {
+            return Err(self.late());
+        }
         file.write_all(entry.as_bytes())
             .and_then(|()| file.sync_all())
             .map_err(shown)?;
         self.used.insert(line);
         Ok(true)
+    }
+
+    fn late(&self) -> String {
+        format!(
+            "{}: the commitment could not be recorded in time: nothing was sent",
+            self.path.display()
+        )
     }
 }
 
@@ -128,6 +148,10 @@ mod tests {
 
     use super::*;
 
+    fn later() -> Instant {
+        Instant::now() + Duration::from_secs(60)
+    }
+
     #[test]
     fn commitments_are_remembered_across_runs() {
         let dir = std::env::temp_dir().join(format!(
@@ -143,18 +167,18 @@ mod tests {
         // Another command's view, read before anything was recorded.
         let mut stale = PodleLog::open(&wallet).unwrap();
         assert!(!log.contains(&a));
-        assert!(log.record(&a).unwrap());
+        assert!(log.record(&a, later()).unwrap());
         assert!(log.contains(&a) && !log.contains(&b));
 
         // That command, having picked `a` too, may not send it: and it learns that `a` is used.
         assert!(!stale.contains(&a));
-        assert!(!stale.record(&a).unwrap());
+        assert!(!stale.record(&a, later()).unwrap());
         assert!(stale.contains(&a));
 
         // Another run sees it, and adds to it.
         let mut log = PodleLog::open(&wallet).unwrap();
         assert!(log.contains(&a) && !log.contains(&b));
-        assert!(log.record(&b).unwrap());
+        assert!(log.record(&b, later()).unwrap());
         let file = dir.join("wallet.json.podle");
         assert_eq!(
             std::fs::read_to_string(&file).unwrap(),
@@ -169,7 +193,7 @@ mod tests {
         let c = [0x02; 32];
         std::fs::write(&file, "01".repeat(32)).unwrap();
         let mut log = PodleLog::open(&wallet).unwrap();
-        assert!(log.contains(&b) && log.record(&c).unwrap());
+        assert!(log.contains(&b) && log.record(&c, later()).unwrap());
         assert_eq!(
             std::fs::read_to_string(&file).unwrap(),
             format!("{}\n{}\n", "01".repeat(32), "02".repeat(32))
@@ -178,8 +202,25 @@ mod tests {
         let full = format!("{}\n", "ab".repeat(32)).repeat((MAX_BYTES / 65) as usize);
         std::fs::write(&file, &full).unwrap();
         let mut log = PodleLog::open(&wallet).unwrap();
-        assert!(log.record(&c).unwrap_err().contains("too large"));
+        assert!(log.record(&c, later()).unwrap_err().contains("too large"));
         assert_eq!(std::fs::metadata(&file).unwrap().len(), full.len() as u64);
+
+        // Nothing is recorded past its time: nor while another command holds the log until then.
+        std::fs::write(&file, "").unwrap();
+        let mut log = PodleLog::open(&wallet).unwrap();
+        assert!(
+            log.record(&c, Instant::now())
+                .unwrap_err()
+                .contains("in time")
+        );
+        let holder = std::fs::File::open(&file).unwrap();
+        holder.lock().unwrap();
+        let by = Instant::now() + Duration::from_millis(300);
+        assert!(log.record(&c, by).unwrap_err().contains("in time"));
+        assert!(Instant::now() >= by);
+        drop(holder);
+        assert_eq!(std::fs::metadata(&file).unwrap().len(), 0);
+        assert!(log.record(&c, later()).unwrap());
 
         // A damaged log is an error: read as empty, it would hand out used commitments again.
         std::fs::write(&file, format!("{}\nnot a commitment\n", "ab".repeat(32))).unwrap();
