@@ -1306,6 +1306,18 @@ pub(crate) fn coinjoin(rest: &[String]) -> Result<(), Failure> {
         let _ = claims.release(&claimed);
         return Err(e);
     }
+    // The round, or the node's answers, may have run late: a broadcast after the coins' hold or the node's
+    // lease ended could meet another spend of them. Nothing is broadcast yet, so they can still go back.
+    if unix_now() >= held_until
+        || lease
+            .as_ref()
+            .is_some_and(|lease| Instant::now() >= lease.expires())
+    {
+        let _ = claims.release(&claimed);
+        return Err(failed(
+            "the coins' hold or the node's lease ran out before the broadcast: nothing was broadcast",
+        ));
+    }
     // A failed call does not prove the transaction did not get out, so the coins are never simply given
     // back from here: the node could pick one and conflict with it. The hold in `<wallet>.claims` runs out
     // by itself, and the node's lease is kept (a day, or until the coins are spent).

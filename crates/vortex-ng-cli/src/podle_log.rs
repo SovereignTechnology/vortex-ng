@@ -12,7 +12,7 @@
 //! the file says nothing the relays have not seen, and nothing about which coin a commitment was made from.
 
 use std::collections::HashSet;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -110,9 +110,10 @@ impl PodleLog {
         if Instant::now() >= by {
             return Err(self.late());
         }
-        // A write that fails partway would leave a broken last line, and the log unreadable: it is cut back.
+        // A write that fails partway would leave a broken last line, and the log unreadable: it is cut back,
+        // unless something else was written after the log as read (an older vortex-ng takes no lock).
         if let Err(e) = file.write_all(entry.as_bytes()) {
-            let _ = file.set_len(text.len() as u64);
+            let _ = cut_back(&mut file, text.len() as u64, entry.as_bytes());
             return Err(shown(e));
         }
         file.sync_all().map_err(shown)?;
@@ -134,6 +135,19 @@ impl PodleLog {
             self.path.display()
         )
     }
+}
+
+/// Cut `file` back to `len` if all that follows it is part of `entry`, the line a failed write left. Anything
+/// else there (another writer's line, or all of `entry`, which this write did not finish) is kept: the log
+/// may then be unreadable until it is mended, but no record of a used commitment is lost.
+fn cut_back(file: &mut std::fs::File, len: u64, entry: &[u8]) -> std::io::Result<()> {
+    let mut tail = Vec::new();
+    file.seek(SeekFrom::Start(len))?;
+    (&*file).take(entry.len() as u64).read_to_end(&mut tail)?;
+    if tail.len() < entry.len() && entry.starts_with(&tail) {
+        file.set_len(len)?;
+    }
+    Ok(())
 }
 
 /// The commitments in a log's text. Anything else in it is an error: read as empty, a damaged log would hand
@@ -247,6 +261,29 @@ mod tests {
                 Err(why) if why.contains("in time") => assert!(!on_disk, "{n}"),
                 Err(why) => assert!(why.contains("too late") && on_disk, "{n}: {why}"),
             }
+        }
+
+        // A failed append is cut back only while nothing but its own part line follows the log as read.
+        let entry = format!("{}\n", "cd".repeat(32));
+        for (after, kept) in [
+            (entry[..20].to_string(), false),
+            (format!("{}\n", "ef".repeat(32)), true),
+            (entry.clone(), true),
+            (format!("{}{}\n", &entry[..20], "ef".repeat(32)), true),
+        ] {
+            std::fs::write(&file, format!("{}\n{after}", "ab".repeat(32))).unwrap();
+            let mut handle = std::fs::OpenOptions::new()
+                .read(true)
+                .append(true)
+                .open(&file)
+                .unwrap();
+            cut_back(&mut handle, 65, entry.as_bytes()).unwrap();
+            let length = std::fs::metadata(&file).unwrap().len();
+            assert_eq!(
+                length,
+                if kept { 65 + after.len() as u64 } else { 65 },
+                "{after:?}"
+            );
         }
 
         // A damaged log is an error: read as empty, it would hand out used commitments again.
