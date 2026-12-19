@@ -1184,8 +1184,19 @@ pub(crate) fn coinjoin(rest: &[String]) -> Result<(), Failure> {
             "another command on this wallet has just taken one of these coins: nothing was sent",
         ));
     }
-    // From here the commitment counts as used, whatever becomes of the round.
-    log.record(&podle.commitment()).map_err(failed)?;
+    // From here the commitment counts as used, whatever becomes of the round. Another command on this wallet
+    // may have used it since it was picked (while the channels connected, say): then it is not sent.
+    let recorded = log.record(&podle.commitment());
+    if !matches!(recorded, Ok(true)) {
+        let _ = claims.release(&outpoints);
+        return Err(match recorded {
+            Err(why) => failed(why),
+            _ => failed(
+                "another command on this wallet has just used this commitment: nothing was sent, run it \
+                 again to pick another",
+            ),
+        });
+    }
     let signer: &dyn InputSigner = match &lnd {
         Some(lnd) => lnd,
         None => &pit_wallet,

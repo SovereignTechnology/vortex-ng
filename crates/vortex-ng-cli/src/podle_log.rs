@@ -5,11 +5,14 @@
 //! refused by every maker that saw it. So each commitment is written here, and synced to disk, before it is
 //! sent.
 //!
+//! Commands on the same wallet in different processes share the file: a commitment is recorded only under an
+//! exclusive lock on it, and only if no other command recorded it first (`record`).
+//!
 //! One commitment per line, as makers broadcast it (the SHA-256 of the PoDLE's second point, lowercase hex):
 //! the file says nothing the relays have not seen, and nothing about which coin a commitment was made from.
 
 use std::collections::HashSet;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
@@ -44,19 +47,7 @@ impl PodleLog {
                 std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?
             }
         };
-        let mut used = HashSet::new();
-        for (number, line) in text.lines().enumerate() {
-            let ok =
-                line.len() == 64 && line.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
-            if !ok {
-                return Err(format!(
-                    "{}: line {} is not a commitment",
-                    path.display(),
-                    number + 1
-                ));
-            }
-            used.insert(line.to_string());
-        }
+        let used = parse(&path, &text)?;
         Ok(PodleLog { path, used })
     }
 
@@ -65,22 +56,58 @@ impl PodleLog {
         self.used.contains(&commitment.to_lower_hex_string())
     }
 
-    /// Note `commitment` as used, on disk before returning.
-    pub(crate) fn record(&mut self, commitment: &[u8; 32]) -> Result<(), String> {
+    /// Note `commitment` as used, on disk before returning: `true`. If another command recorded it since this
+    /// log was read, `false`, and nothing is written (the log then knows every commitment on disk). The file is
+    /// read and written under an exclusive lock, so of two commands recording the same commitment one gets
+    /// `false`.
+    pub(crate) fn record(&mut self, commitment: &[u8; 32]) -> Result<bool, String> {
+        let shown = |e: std::io::Error| format!("{}: {e}", self.path.display());
         let line = commitment.to_lower_hex_string();
-        let written = std::fs::OpenOptions::new()
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
             .append(true)
             .create(true)
             .mode(0o600)
             .open(&self.path)
-            .and_then(|mut file| {
-                file.write_all(format!("{line}\n").as_bytes())?;
-                file.sync_all()
-            });
-        written.map_err(|e| format!("{}: {e}", self.path.display()))?;
+            .map_err(shown)?;
+        // The lock goes with the file.
+        file.lock().map_err(shown)?;
+        if file.metadata().map_err(shown)?.len() > MAX_BYTES {
+            return Err(format!(
+                "{}: too large to be a commitment log",
+                self.path.display()
+            ));
+        }
+        let mut text = String::new();
+        file.read_to_string(&mut text).map_err(shown)?;
+        self.used.extend(parse(&self.path, &text)?);
+        if self.used.contains(&line) {
+            return Ok(false);
+        }
+        file.write_all(format!("{line}\n").as_bytes())
+            .and_then(|()| file.sync_all())
+            .map_err(shown)?;
         self.used.insert(line);
-        Ok(())
+        Ok(true)
     }
+}
+
+/// The commitments in a log's text. Anything else in it is an error: read as empty, a damaged log would hand
+/// out used commitments again.
+fn parse(path: &Path, text: &str) -> Result<HashSet<String>, String> {
+    let mut used = HashSet::new();
+    for (number, line) in text.lines().enumerate() {
+        let ok = line.len() == 64 && line.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        if !ok {
+            return Err(format!(
+                "{}: line {} is not a commitment",
+                path.display(),
+                number + 1
+            ));
+        }
+        used.insert(line.to_string());
+    }
+    Ok(used)
 }
 
 #[cfg(test)]
@@ -101,14 +128,21 @@ mod tests {
         let (a, b) = ([0xab; 32], [0x01; 32]);
 
         let mut log = PodleLog::open(&wallet).unwrap();
+        // Another command's view, read before anything was recorded.
+        let mut stale = PodleLog::open(&wallet).unwrap();
         assert!(!log.contains(&a));
-        log.record(&a).unwrap();
+        assert!(log.record(&a).unwrap());
         assert!(log.contains(&a) && !log.contains(&b));
+
+        // That command, having picked `a` too, may not send it: and it learns that `a` is used.
+        assert!(!stale.contains(&a));
+        assert!(!stale.record(&a).unwrap());
+        assert!(stale.contains(&a));
 
         // Another run sees it, and adds to it.
         let mut log = PodleLog::open(&wallet).unwrap();
         assert!(log.contains(&a) && !log.contains(&b));
-        log.record(&b).unwrap();
+        assert!(log.record(&b).unwrap());
         let file = dir.join("wallet.json.podle");
         assert_eq!(
             std::fs::read_to_string(&file).unwrap(),

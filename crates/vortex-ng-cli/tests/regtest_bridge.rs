@@ -337,6 +337,8 @@ async fn bridges_are_refused_outside_regtest_and_checked_before_anything_starts(
         !key.exists(),
         "a key was made for a bridge that did not start"
     );
+    // Let the proxy accept whatever the child dialled before it exited.
+    tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(proxy.accepted(), 0, "{:?}", proxy.seen());
 }
 
