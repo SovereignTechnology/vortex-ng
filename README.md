@@ -141,10 +141,13 @@ can do about it, is tracked in issue #52.
 
 `vortex-ng bridge` runs a bridge: it announces itself on its relays (one to five), reaches only the
 directory nodes `--directories` names, with one connection per nick it carries, each on a Tor circuit of its
-own (directly on regtest), and passes lines through within the limits it announces. Its key is made in
-`--key-file` the first time, readable by its owner only, and kept there. At start it prints the `--bridge`
-value clients give, an `nprofile` of its key and relays. Opening a session costs `--pow` bits of work (default
-24); vortex-ng's clients do up to 28 and leave out a bridge that asks for more, or for a token.
+own (directly on regtest), and passes lines through within the limits it announces. Public lines have one
+more limit, not announced: 600 copies a minute to all its clients together, each session a line goes to
+counting once. Past it a copy is dropped and never sent later, so a public line (an offer, or a taker's
+commitment) can reach some of the bridge's clients and miss others, on any directory. The bridge's key is
+made in `--key-file` the first time, readable by its owner only, and kept there. At start it prints the
+`--bridge` value clients give, an `nprofile` of its key and relays. Opening a session costs `--pow` bits of
+work (default 24); vortex-ng's clients do up to 28 and leave out a bridge that asks for more, or for a token.
 
 A maker's single nick, and the nick key its private lines carry, link its presence on all its channels, as in
 JoinMarket. A taker's nicks differ per channel, so they cannot be linked from one round to the next; within

@@ -1226,6 +1226,18 @@ pub(crate) fn coinjoin(rest: &[String]) -> Result<(), Failure> {
             "another command on this wallet took one of these coins while this one held them: nothing was sent",
         ));
     }
+    // Another command holding the claims file may have kept this one waiting for it. The round starts only if
+    // its hold still stands (one already over is not kept on disk) and it can still gather its offers before
+    // its deadline.
+    if unix_now() >= held_until
+        || Instant::now() + Duration::from_secs(u64::from(wait)) >= round_deadline
+    {
+        let _ = claims.release(&outpoints);
+        return Err(failed(
+            "waiting for the wallet's claims file took up the round's time: nothing was sent, run it again to \
+             pick another commitment",
+        ));
+    }
     let signer: &dyn InputSigner = match &lnd {
         Some(lnd) => lnd,
         None => &pit_wallet,

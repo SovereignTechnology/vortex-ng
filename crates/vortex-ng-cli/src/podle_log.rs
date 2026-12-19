@@ -60,7 +60,8 @@ impl PodleLog {
     /// Note `commitment` as used, on disk before returning: `true`. If another command recorded it since this
     /// log was read, `false`, and nothing is written (the log then knows every commitment on disk). The file is
     /// read and written under an exclusive lock, so of two commands recording the same commitment one gets
-    /// `false`. Nothing is written at or after `by` either (waiting for the lock included): an error.
+    /// `false`. Nothing is written at or after `by` either (waiting for the lock included): an error. A write
+    /// that finishes at or after `by` is an error too; the commitment then counts as used all the same.
     pub(crate) fn record(&mut self, commitment: &[u8; 32], by: Instant) -> Result<bool, String> {
         let shown = |e: std::io::Error| format!("{}: {e}", self.path.display());
         let line = commitment.to_lower_hex_string();
@@ -113,6 +114,14 @@ impl PodleLog {
             .and_then(|()| file.sync_all())
             .map_err(shown)?;
         self.used.insert(line);
+        // On disk, but too late to be used: the caller's time (its coins' hold, say) may be over.
+        if Instant::now() >= by {
+            return Err(format!(
+                "{}: the commitment was recorded too late to be used: nothing was sent, run it again to pick \
+                 another",
+                self.path.display()
+            ));
+        }
         Ok(true)
     }
 
@@ -221,6 +230,21 @@ mod tests {
         drop(holder);
         assert_eq!(std::fs::metadata(&file).unwrap().len(), 0);
         assert!(log.record(&c, later()).unwrap());
+
+        // Deadlines that pass before, while or after the commitment is written: whatever is on disk counts as
+        // used, a record refused before writing leaves nothing, and one written too late is refused too.
+        for n in 0..64u8 {
+            let commitment = [0x40 + n; 32];
+            let by = Instant::now() + Duration::from_micros(u64::from(n) * 50);
+            let result = log.record(&commitment, by);
+            let on_disk = PodleLog::open(&wallet).unwrap().contains(&commitment);
+            assert_eq!(log.contains(&commitment), on_disk, "{n}: {result:?}");
+            match result {
+                Ok(written) => assert!(written && on_disk, "{n}"),
+                Err(why) if why.contains("in time") => assert!(!on_disk, "{n}"),
+                Err(why) => assert!(why.contains("too late") && on_disk, "{n}: {why}"),
+            }
+        }
 
         // A damaged log is an error: read as empty, it would hand out used commitments again.
         std::fs::write(&file, format!("{}\nnot a commitment\n", "ab".repeat(32))).unwrap();

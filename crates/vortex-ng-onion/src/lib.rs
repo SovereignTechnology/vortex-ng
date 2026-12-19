@@ -1087,7 +1087,9 @@ impl Channel for OnionChannel {
     // time, then the line its own, and when the task's time is up whatever it still does ends with it. A full
     // room refuses the line for that directory only; the line is refused when every directory's room is full.
     // A publication under way when the channel stops still finishes within its time, if the runtime goes on: it
-    // carries a commitment the other makers should learn of either way.
+    // carries a commitment the other makers should learn of either way. Through a bridge, the task's time ends
+    // when the line is handed to the session, whose own task then sends it on and closes: the relay client waits
+    // at most ten seconds for each relay's answer to a frame (and as long for its sign-in, when a relay asks).
     async fn publish_unlinked(&self, line: &str) -> Result<(), ChannelError> {
         // A fresh nick on a way out of its own, for each directory; nothing about it leads back to ours.
         let throwaway = NickIdentity::generate();
