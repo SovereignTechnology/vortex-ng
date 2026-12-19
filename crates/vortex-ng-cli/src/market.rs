@@ -1109,6 +1109,22 @@ pub(crate) fn coinjoin(rest: &[String]) -> Result<(), Failure> {
             .map_err(failed)?
             .script_pubkey(),
     };
+    // The round's taker, made before anything is asked or sent: a destination of the wrong kind for the pit is
+    // refused here, before the channels, the coins' hold or the commitment's record.
+    let commitment = podle.commitment();
+    let mut taker = Taker::new(
+        cfg.clone(),
+        mixdepth,
+        inputs.clone(),
+        podle,
+        cj_script,
+        change.clone(),
+    )
+    .and_then(|taker| taker.allow_fewer_makers(min_makers))
+    .map_err(taker_failed)?;
+    if args.flag("strict-routes") {
+        taker = taker.require_first_hand();
+    }
     let total: u64 = inputs.iter().map(|(_, out)| out.value.to_sat()).sum();
     println!(
         "CoinJoin of {amount} sat in the {pit_name} pit with {makers} makers, from {} ({} coin(s), \
@@ -1236,7 +1252,7 @@ pub(crate) fn coinjoin(rest: &[String]) -> Result<(), Failure> {
     // From here the commitment counts as used, whatever becomes of the round. Another command on this wallet
     // may have used it since it was picked (while the channels connected, say): then it is not sent. Nor is it
     // when the steps above, or another command holding the log, took past `ready_by`.
-    let recorded = log.record(&podle.commitment(), ready_by);
+    let recorded = log.record(&commitment, ready_by);
     if !matches!(recorded, Ok(true)) {
         let _ = claims.release(&claimed);
         return Err(match recorded {
@@ -1251,19 +1267,6 @@ pub(crate) fn coinjoin(rest: &[String]) -> Result<(), Failure> {
         Some(lnd) => lnd,
         None => &pit_wallet,
     };
-    let mut taker = Taker::new(
-        cfg.clone(),
-        mixdepth,
-        inputs,
-        podle,
-        cj_script,
-        change.clone(),
-    )
-    .and_then(|taker| taker.allow_fewer_makers(min_makers))
-    .map_err(taker_failed)?;
-    if args.flag("strict-routes") {
-        taker = taker.require_first_hand();
-    }
     let tx = rt.block_on(async {
         let gather = Duration::from_secs(wait.into());
         let round = run_taker(
@@ -1291,11 +1294,17 @@ pub(crate) fn coinjoin(rest: &[String]) -> Result<(), Failure> {
             return Err(e);
         }
     };
-    if let Err(why) = chain.test_accept(&tx).map_err(failed)? {
-        let _ = claims.release(&claimed);
-        return Err(failed(format!(
+    // Nothing is broadcast yet: a refusal, or a failed call, lets the coins go too.
+    let refused = match chain.test_accept(&tx) {
+        Ok(Ok(())) => None,
+        Ok(Err(why)) => Some(failed(format!(
             "the node refuses the transaction ({why}): nothing was broadcast"
-        )));
+        ))),
+        Err(e) => Some(failed(format!("{e}: nothing was broadcast"))),
+    };
+    if let Some(e) = refused {
+        let _ = claims.release(&claimed);
+        return Err(e);
     }
     // A failed call does not prove the transaction did not get out, so the coins are never simply given
     // back from here: the node could pick one and conflict with it. The hold in `<wallet>.claims` runs out
