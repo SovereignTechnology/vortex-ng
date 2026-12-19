@@ -1228,14 +1228,12 @@ pub(crate) fn coinjoin(rest: &[String]) -> Result<(), Failure> {
             "waiting for the wallet's claims file took up the round's time: nothing was sent",
         ));
     }
-    // The wallet's coins were chosen before the channels connected, and a coin can be spent meanwhile (by
-    // another command on this wallet whose hold has ended, say): each must still be unspent, as chosen. (The
-    // node's own coins are kept by its lease, taken after the channels connected.)
-    let own_coins = match &committed {
-        Some(coin) => std::slice::from_ref(coin),
-        None => &inputs[..],
-    };
-    for (outpoint, txout) in own_coins {
+    // The coins were chosen before the channels connected, and a coin can be spent meanwhile: by another command
+    // on this wallet whose hold has ended, or on the LND path by the node itself (its sweeper, say). Its lease
+    // keeps the node from picking them from now on, but does not show they were unspent when it was taken. So
+    // each coin the round spends, and the coin committed to, must still be unspent, as chosen; the node's
+    // mempool counts.
+    for (outpoint, txout) in inputs.iter().chain(committed.iter()) {
         let still = chain.utxo(outpoint).map_err(failed);
         let unspent = matches!(&still, Ok(Some(utxo))
             if utxo.value == txout.value && utxo.script_pubkey == txout.script_pubkey);
