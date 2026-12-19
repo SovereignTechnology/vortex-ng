@@ -288,4 +288,7 @@ frames of a handshake with nick authentication.
 vortex-ng, issue #48: `crates/vortex-ng-bridge` (the client's tunnel, which the onion channel uses as its way to
 the directories, and the bridge service) and `crates/vortex-ng-node/tests/regtest_bridge.rs`, a CoinJoin on
 regtest between a taker that reaches the directory only through a bridge and a maker connected to it directly.
-Tokens are not accepted yet.
+The command line runs a bridge (`vortex-ng bridge`) and reaches directories through bridges (`--bridge`, an
+`nprofile` of the bridge key and the relays where its announcement is found; with several, each directory goes
+through one that announces it): `crates/vortex-ng-cli/tests/regtest_bridge.rs` takes a CoinJoin between a
+bridged taker, a bridged maker and a maker connected directly. Tokens are not accepted yet.

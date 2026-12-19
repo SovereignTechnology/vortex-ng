@@ -63,6 +63,17 @@ impl SideTasks {
         &self,
         work: impl Future<Output = ()> + Send + 'static,
     ) -> Result<(), ChannelError> {
+        self.spawn_within(SIDE_TASK_LIMIT, work)
+    }
+
+    /// Start `work` for at most `limit` instead of [`SIDE_TASK_LIMIT`] (work whose own steps are bounded, and add
+    /// up to more), or refuse it when the room is taken. When the time is up, `work` is dropped, and with it
+    /// whatever it was doing (tasks it spawned are not: keep its work in `work` itself).
+    pub fn spawn_within(
+        &self,
+        limit: Duration,
+        work: impl Future<Output = ()> + Send + 'static,
+    ) -> Result<(), ChannelError> {
         self.running
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
                 (n < self.max).then_some(n + 1)
@@ -71,7 +82,7 @@ impl SideTasks {
         let place = SidePlace(Arc::clone(&self.running));
         tokio::spawn(async move {
             let _place = place;
-            let _ = tokio::time::timeout(SIDE_TASK_LIMIT, work).await;
+            let _ = tokio::time::timeout(limit, work).await;
         });
         Ok(())
     }

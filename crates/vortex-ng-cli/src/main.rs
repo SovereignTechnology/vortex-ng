@@ -6,10 +6,13 @@
 //! taker; `balance` shows what the wallet holds; `coins` lists its coins and marks the ones a Lightning
 //! channel close paid it (`coinjoin --from-closes` spends only those); `lnd-coins` does the same for an LND node's wallet, and
 //! `coinjoin --from-lnd` spends from it with the node signing; `pools`, `pool join` and `pool create` take part
-//! in joinstr pools (ADR 0006). Exit status 0 on success, 1 when the command failed, 2 when it was not
+//! in joinstr pools (ADR 0006); `bridge` carries JoinMarket's onion directory channel over Nostr for peers
+//! that cannot reach Tor, and the commands that meet other peers reach the directories through one with
+//! `--bridge`. Exit status 0 on success, 1 when the command failed, 2 when it was not
 //! understood.
 
 mod args;
+mod bridge;
 mod claims;
 mod lightning;
 mod market;
@@ -62,6 +65,9 @@ Usage:
                         [--pit sw0|tr0] [--mixdepth 0-4] [--fee-rate <sat/vB>] [--expires <seconds>]
                         [--proxy <address> | --direct] [--yes]
   vortex-ng relay-check --relays <url[,url...]> [--proxy <address> | --direct]
+  vortex-ng bridge    --network <network> --relays <url[,url...]> --directories <host:port[,...]>
+                      --key-file <file> [--pow <bits>] [--sessions <n>] [--per-directory <n>]
+                      [--lines-per-min <n>] [--bytes-per-min <n>] [--proxy <address> | --direct]
   vortex-ng --version
 
 where: at least one of these. None is on by default.
@@ -70,13 +76,18 @@ where: at least one of these. None is on by default.
                                    without NIP-40 or below the channel's limits. The pool commands use their
                                    relays as given.
   --directories <host:port[,...]>  JoinMarket's onion directory nodes.
+  --bridge <nprofile[,...]>        One to four bridges that carry the onion directory channel over Nostr,
+                                   for a machine that cannot reach Tor: every directory node is then reached
+                                   through one of them. Without --directories, all those they announce, up
+                                   to sixteen (name them when there are more): the bridges then decide
+                                   which directory nodes you see.
   --irc <host:port[,...]>          JoinMarket's IRC pit. TLS unless the host is an onion or loopback;
                                    `irc://host:port` is plain text, for regtest.
---directories and --irc work on regtest only in this pre-release, and are refused elsewhere; outside regtest
-they also need Tor (no --direct). A maker uses one nick on all its channels, a taker a different nick on
-each. A round stays on the channel its `!fill` came on. `orderbook` shows the channel each offer came from.
+--directories, --bridge and --irc work on regtest only in this pre-release, and are refused elsewhere;
+outside regtest --directories and --irc also need Tor (no --direct). A maker uses one nick on all its
+channels, a taker a different nick on each. A round stays on the channel its `!fill` came on. `orderbook` shows the channel each offer came from.
 
---serve-onion <name>.onion:<port> (maker, with --directories): a v3 onion service your Tor daemon already
+--serve-onion <name>.onion:<port> (maker, with --directories and no --bridge): a v3 onion service your Tor daemon already
 forwards to 127.0.0.1:<port> (torrc: HiddenServicePort <port> 127.0.0.1:<port>). The maker listens there and
 names it to the directory nodes, so takers can connect to it directly.
 
@@ -90,6 +101,8 @@ Who sees what:
                      through it first (and its `!pubkey`) and the answers of a maker that replies through
                      it anyway.
   an IRC server      the same as a relaying directory node, in its own logs.
+  a bridge           what a directory node sees of each nick it carries, plus the relays that nick's tunnel
+                     uses and the timing of its messages there; not the nick's address.
 A maker's one nick and its key link its presence on all its channels. More: the README, 'Command line'.
 
 `relay-check` runs the Nostr draft's relay conformance check against each relay named: its NIP-11 document,
@@ -100,6 +113,12 @@ events from fresh keys: offers, public messages and deletions name the network `
 wraps expire within two minutes.
 It goes through Tor by default, through the SOCKS proxy --proxy names, or directly with --direct. It exits 1
 when a check fails.
+
+`bridge` serves peers that cannot reach Tor (docs/jmp/jmp-draft-onion-bridge.md): it announces itself on its
+relays, holds one connection for each nick it carries to the directory nodes --directories names, and no
+others, and passes their lines through within its limits. Its key is made in --key-file the first time (a
+file only you can read) and kept there; at start it prints the `--bridge` value clients give. A session costs
+its opener --pow bits of work (default 24; vortex-ng's clients do up to 28). Regtest only in this pre-release.
 
 Pools are joinstr's (another protocol, over Nostr relays): one coin worth the denomination plus 500 to 5000 sat
 goes in, one output of the denomination less a share of the mining fee comes out, in the next mixdepth; nobody
@@ -164,6 +183,7 @@ fn run(args: &[String]) -> Result<(), Failure> {
         [command, rest @ ..] if command == "lnd-coins" => lightning::lnd_coins(rest),
         [command, rest @ ..] if command == "pools" => pool::pools(rest),
         [command, rest @ ..] if command == "relay-check" => relay_check::relay_check(rest),
+        [command, rest @ ..] if command == "bridge" => bridge::bridge(rest),
         [group, command, rest @ ..] if group == "pool" && command == "join" => pool::join(rest),
         [group, command, rest @ ..] if group == "pool" && command == "create" => pool::create(rest),
         [group, ..] if group == "pool" => Err(Failure::Usage("pool: join or create?".into())),

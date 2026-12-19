@@ -5769,9 +5769,11 @@ dependencies = [
 name = "vortex-ng-cli"
 version = "0.0.1"
 dependencies = [
+ "nostr",
  "nostr-sdk",
  "rustix",
  "tokio",
+ "vortex-ng-bridge",
  "vortex-ng-chain",
  "vortex-ng-channel",
  "vortex-ng-core",

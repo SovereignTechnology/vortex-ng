@@ -62,8 +62,9 @@ rings (JMP-0014), credential market (JMP-0012/13) · M6 external funding for Ecl
 
 ## Command line
 
-`vortex-ng` has the wallet commands, `orderbook`, `maker`, `coinjoin`, `balance`, `coins` and `lnd-coins`, and
-`pools`, `pool join` and `pool create` for joinstr pools.
+`vortex-ng` has the wallet commands, `orderbook`, `maker`, `coinjoin`, `balance`, `coins` and `lnd-coins`,
+`pools`, `pool join` and `pool create` for joinstr pools, and `bridge`, which carries JoinMarket's onion
+directory channel over Nostr for peers that cannot reach Tor.
 
 ```
 vortex-ng wallet new          --wallet <file> --network <network> [--words 12|24] [--birthday <height>]
@@ -84,6 +85,9 @@ vortex-ng coinjoin  --wallet <file> where node --amount <sats> [--makers <n>]
 vortex-ng balance   --wallet <file> node [--pit sw0|tr0|wsh0]
 vortex-ng coins     --wallet <file> node [--pit sw0|tr0|wsh0] [--mixdepth 0-4] [--closes-only] [--outpoints]
 vortex-ng lnd-coins --network <network> lnd [--closes-only] [--outpoints]
+vortex-ng bridge    --network <network> --relays <url[,url...]> --directories <host:port[,...]>
+                    --key-file <file> [--pow <bits>] [--sessions <n>] [--per-directory <n>]
+                    [--lines-per-min <n>] [--bytes-per-min <n>] [--proxy <address> | --direct]
 ```
 
 `where` is at least one of these, and none is on by default:
@@ -96,17 +100,26 @@ vortex-ng lnd-coins --network <network> lnd [--closes-only] [--outpoints]
   relays run by different operators.
   The pool commands (joinstr, another protocol) use their relays as given. A relay named twice is used once.
 - `--directories <host:port[,...]>`: JoinMarket's onion directory nodes.
+- `--bridge <nprofile[,...]>`: one to four bridges (`docs/jmp/jmp-draft-onion-bridge.md`) that carry the onion
+  directory channel over Nostr, for a machine that cannot reach Tor. Every directory node is then reached
+  through a bridge that announces it, a different one for each connection in turn, and the next one when a
+  connection through one fails. Without `--directories`, all the directory nodes the bridges announce, up to
+  sixteen (with more, the command stops: name the ones to use). That takes the bridges' word for which
+  directory nodes there are, so name them to decide that yourself. Only the relays an `nprofile` names are
+  used for that bridge's sessions, whatever else it announces. A nick behind a bridge connects to nobody else,
+  so `maker --serve-onion` is refused with it.
 - `--irc <host:port[,...]>`: JoinMarket's IRC pit, as joinmarket-clientserver uses it. IRC uses TLS with
   certificate checks unless the host is an onion (Tor encrypts it) or loopback. `irc://host:port` asks for plain
   text and works on regtest only.
 
-`--directories` and `--irc` work on regtest only in this pre-release and are refused on any other network
-(ADR 0007). Outside regtest they also need Tor, so they refuse `--direct`. On several channels at once a
+`--directories`, `--bridge` and `--irc` work on regtest only in this pre-release and are refused on any other
+network (ADR 0007). Outside regtest `--directories` and `--irc` also need Tor, so they refuse `--direct`;
+`--bridge` is for machines without it. On several channels at once a
 maker uses one nick on all of them and a taker a different nick on each, and a round stays on the channel its
 `!fill` came on. An IRC server whose signature domain (its `NETWORK` name) could be mistaken for another
 channel's is refused.
 
-`maker --serve-onion <name>.onion:<port>` (with `--directories`) serves a v3 onion service that your Tor daemon
+`maker --serve-onion <name>.onion:<port>` (with `--directories`, not `--bridge`) serves a v3 onion service that your Tor daemon
 already forwards to `127.0.0.1:<port>` (in torrc, `HiddenServiceDir` and `HiddenServicePort <port>
 127.0.0.1:<port>`). The maker listens there and names it to the directory nodes, so a taker can connect to it
 directly and keep the rest of the round off the directories. Publishing an onion through Tor's control port is
@@ -120,10 +133,21 @@ What each channel shows, and to whom (ADR 0007 has the reasons):
 | onion directory nodes, relaying (a maker that serves no onion: a vortex-ng maker without `--serve-onion`) | every private line's sender, recipient, size and timing; the encrypted steps stay encrypted from an operator that only reads them, but `!fill` (order id, amount, commitment) and `!pubkey` are plain text | offers, `!orderbook`, `!hp2`; a nick's presence |
 | onion directory nodes, when a taker connects to a maker's onion directly | that the two nicks are in contact (the maker's offer to the taker), none of the rest of their round, with two exceptions: a taker that sends its `!fill` through the directories before it connects, as some do, shows them that `!fill` and the maker's `!pubkey`; a maker that answers through the directories anyway, as some do, shows them its answers, `!pubkey` in plain text | the same |
 | an IRC server | everything a relaying directory node sees, in its own logs | the same as on the directories |
+| a bridge (`--bridge`) | for each nick it carries, what a relaying directory node sees, plus the relays that nick's tunnel uses and the timing of its messages there; not the nick's address, which only those relays see | what they see on the directories |
 
 The table describes an operator that reads. A relaying operator that also adds or changes lines can do more,
 because a line's signature covers neither its command nor its recipient; how far that goes, and what vortex-ng
 can do about it, is tracked in issue #52.
+
+`vortex-ng bridge` runs a bridge: it announces itself on its relays (one to five), reaches only the
+directory nodes `--directories` names, with one connection per nick it carries, each on a Tor circuit of its
+own (directly on regtest), and passes lines through within the limits it announces. Public lines have one
+more limit, not announced: 600 copies a minute to all its clients together, each session a line goes to
+counting once. Past it a copy is dropped and never sent later, so a public line (an offer, or a taker's
+commitment) can reach some of the bridge's clients and miss others, on any directory. The bridge's key is
+made in `--key-file` the first time, readable by its owner only, and kept there. At start it prints the
+`--bridge` value clients give, an `nprofile` of its key and relays. Opening a session costs `--pow` bits of
+work (default 24); vortex-ng's clients do up to 28 and leave out a bridge that asks for more, or for a token.
 
 A maker's single nick, and the nick key its private lines carry, link its presence on all its channels, as in
 JoinMarket. A taker's nicks differ per channel, so they cannot be linked from one round to the next; within

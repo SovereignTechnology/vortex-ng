@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use futures::{Stream, StreamExt};
 use nostr::nips::nip13::SingleThreadPow;
-use nostr::prelude::{EventId, Filter, Keys, Kind};
+use nostr::prelude::{EventId, Filter, Keys, Kind, RelayUrl, Timestamp};
 use nostr_sdk::prelude::{Client, ClientNotification};
 use tokio::io::{AsyncWriteExt, BufReader, DuplexStream};
 use tokio::sync::mpsc;
@@ -21,8 +21,8 @@ use vortex_ng_nostr::client::{relay_client, unix_now};
 use vortex_ng_onion::{Directory, Tunnel, TunnelFuture};
 
 use crate::admit::{OpenTerms, prove};
-use crate::announce::Announcement;
-use crate::frame::{Admission, Body, Close, Frame, pieces};
+use crate::announce::{Announcement, BridgeAddress, read_announcement};
+use crate::frame::{Admission, Body, Close, Frame, KIND_ANNOUNCE, pieces};
 use crate::link::{
     Joiner, Reorder, frame_rumor, open_frame, random_hex, read_wire_line, wrap_frame,
     write_wire_line,
@@ -187,8 +187,167 @@ impl Tunnel for BridgeTunnel {
         directory: &'a Directory,
         identity: &'a NickIdentity,
         network: &'a str,
+        _route: usize,
     ) -> TunnelFuture<'a> {
         Box::pin(self.session(directory, identity, network))
+    }
+}
+
+/// How many announcements a client asks each relay for: an addressable event has one current version, so a
+/// few cover relays that keep older ones too.
+const ANNOUNCEMENTS_ASKED: usize = 8;
+
+/// The announcement `address`'s bridge made for `network`, the newest that reads as valid now, fetched from the
+/// relays `address` names on a path of its own from `outbound`. Each step waits up to `wait`. Its relays are
+/// narrowed to those `address` names, so whoever gave the address chooses who sees the client's sessions,
+/// whatever else the bridge announces; none in common is an error.
+pub async fn find_announcement(
+    address: &BridgeAddress,
+    network: &str,
+    outbound: &Outbound,
+    wait: Duration,
+) -> Result<Announcement, String> {
+    let path = outbound.path().await.map_err(|e| e.to_string())?;
+    let client = relay_client(&path, None);
+    for relay in &address.relays {
+        client
+            .add_relay(relay.as_str())
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    client.connect().and_wait(wait).await;
+    let filter = Filter::new()
+        .kind(Kind::Custom(KIND_ANNOUNCE))
+        .author(address.bridge)
+        .identifier(network)
+        .limit(ANNOUNCEMENTS_ASKED);
+    let fetched = client.fetch_events(filter).timeout(wait).await;
+    client.shutdown().await;
+    let events = fetched.map_err(|e| e.to_string())?;
+    let now = unix_now();
+    let mut newest: Option<(Timestamp, Announcement)> = None;
+    let mut why = "no announcement for this network";
+    for event in events.into_iter() {
+        if event.pubkey != address.bridge {
+            continue;
+        }
+        match read_announcement(&event, network, now) {
+            Ok(found) => {
+                if newest.as_ref().is_none_or(|(at, _)| event.created_at > *at) {
+                    newest = Some((event.created_at, found));
+                }
+            }
+            Err(wrong) => why = wrong,
+        }
+    }
+    let (_, mut announcement) = newest.ok_or_else(|| why.to_string())?;
+    let given: Vec<RelayUrl> = address
+        .relays
+        .iter()
+        .filter_map(|relay| RelayUrl::parse(relay).ok())
+        .collect();
+    let named = |relay: &String| RelayUrl::parse(relay).is_ok_and(|url| given.contains(&url));
+    announcement.relays.retain(named);
+    if announcement.relays.is_empty() {
+        return Err("its announcement names none of the relays its address gives".into());
+    }
+    Ok(announcement)
+}
+
+/// Several bridges as one way to the directories: each directory goes through one of the bridges that announce
+/// it, the one the onion channel's route names (it starts each attempt at a random one and tries the next when
+/// one fails), so that no one bridge carries every directory a client uses (the draft's "Choosing bridges").
+#[derive(Debug)]
+pub struct Bridges {
+    /// Each bridge, and the locations it is used for.
+    ways: Vec<(BridgeTunnel, Vec<String>)>,
+    directories: Vec<Directory>,
+}
+
+impl Bridges {
+    /// Through the bridges that made `announcements`, as [`BridgeTunnel::new`] says for each. A directory's
+    /// identity (JMP-0005) is the one the first announcement naming it gives; a bridge that announces another
+    /// identity for the same location is not used for it, so the route and the identity always go together.
+    pub fn new(
+        announcements: &[Announcement],
+        outbound: Outbound,
+        max_pow: u8,
+        step: Duration,
+    ) -> Bridges {
+        let mut ways = Vec::new();
+        let mut directories: Vec<Directory> = Vec::new();
+        for announcement in announcements {
+            let mut locations = Vec::new();
+            for announced in &announcement.directories {
+                let Some(mut directory) = Directory::parse(&announced.location)
+                    .filter(|d| format!("{}:{}", d.host, d.port) == announced.location)
+                else {
+                    continue;
+                };
+                // An onion's identity follows from its name; any other's is the one announced.
+                if directory.id.is_none() {
+                    directory.id = announced.id.clone();
+                }
+                match directories
+                    .iter()
+                    .find(|d| d.host == directory.host && d.port == directory.port)
+                {
+                    Some(known) if known.id != directory.id => continue,
+                    Some(_) => {}
+                    None => directories.push(directory),
+                }
+                if !locations.contains(&announced.location) {
+                    locations.push(announced.location.clone());
+                }
+            }
+            ways.push((
+                BridgeTunnel::new(announcement, outbound.clone(), max_pow, step),
+                locations,
+            ));
+        }
+        Bridges { ways, directories }
+    }
+
+    /// The bridges used for `location`.
+    fn reaching(&self, location: &str) -> Vec<&BridgeTunnel> {
+        self.ways
+            .iter()
+            .filter(|(_, locations)| locations.iter().any(|l| l == location))
+            .map(|(tunnel, _)| tunnel)
+            .collect()
+    }
+
+    /// The directories the bridges reach, each once, in the order they were first announced.
+    pub fn directories(&self) -> &[Directory] {
+        &self.directories
+    }
+}
+
+impl Tunnel for Bridges {
+    fn open<'a>(
+        &'a self,
+        directory: &'a Directory,
+        identity: &'a NickIdentity,
+        network: &'a str,
+        route: usize,
+    ) -> TunnelFuture<'a> {
+        Box::pin(async move {
+            let location = format!("{}:{}", directory.host, directory.port);
+            let reaching = self.reaching(&location);
+            if reaching.is_empty() {
+                return Err(format!("no bridge reaches {location}"));
+            }
+            // One bridge per session: the onion channel names which, and tries the next when this one fails
+            // before the directory accepts the nick (see `routes`).
+            reaching[route % reaching.len()]
+                .session(directory, identity, network)
+                .await
+        })
+    }
+
+    fn routes(&self, directory: &Directory) -> usize {
+        self.reaching(&format!("{}:{}", directory.host, directory.port))
+            .len()
     }
 }
 

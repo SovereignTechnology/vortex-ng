@@ -24,6 +24,8 @@ vortex-ng-maker = { workspace = true }
 vortex-ng-taker = { workspace = true }
 vortex-ng-node = { workspace = true }
 vortex-ng-joinstr = { workspace = true }
+vortex-ng-bridge = { workspace = true }
+nostr = { workspace = true }
 tokio = { workspace = true }
 zeroize = { workspace = true }
 rustix = { workspace = true }
