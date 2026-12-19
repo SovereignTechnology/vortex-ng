@@ -112,10 +112,14 @@ impl PodleLog {
         }
         // A write that fails partway leaves the log as it is: its last line may be broken, and then every command
         // refuses the log until it is mended. Cutting it back could take another writer's line with it (an older
-        // vortex-ng takes no lock), and the log would then hand out a used commitment again.
+        // vortex-ng takes no lock, nor adds a newline first, so its commitment can end up on the broken line),
+        // and the log would then hand out a used commitment again. Nor does the error say to delete that line.
         file.write_all(entry.as_bytes()).map_err(|e| {
             format!(
-                "{}: {e}: nothing was sent; if the log's last line is now broken, remove that line",
+                "{}: {e}: nothing was sent. The log may now end in a broken line, and every command refuses it \
+                 until it is mended by hand. Stop every command on this wallet first. A broken last line longer \
+                 than 64 hex digits ends in another writer's commitment: keep those last 64 digits, on a line of \
+                 their own",
                 self.path.display()
             )
         })?;
