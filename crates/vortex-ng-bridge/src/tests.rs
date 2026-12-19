@@ -913,6 +913,7 @@ async fn a_client_finds_each_bridge_and_reaches_each_directory_through_one_that_
         &third.directory(),
         &NickIdentity::generate(),
         NETWORK,
+        0,
     )
     .await
     {
@@ -947,7 +948,7 @@ async fn a_stopped_bridge_leaves_the_directory_to_the_next_and_routes_keep_their
         vortex_ng_onion::Tunnel::routes(&*bridges, &directory.directory()),
         2
     );
-    // The bridges are taken in turn, so of two connections one starts at the stopped bridge; both get in.
+    // Whichever bridge a connection starts at, it gets in.
     let mut channels = Vec::new();
     for _ in 0..2 {
         let config = OnionConfig {
@@ -969,6 +970,20 @@ async fn a_stopped_bridge_leaves_the_directory_to_the_next_and_routes_keep_their
         channels.push(channel);
     }
     assert_eq!(live.sessions(), 2);
+    // Way 0 is the stopped bridge, way 1 the live one.
+    let identity = NickIdentity::generate();
+    let tunnel = &*bridges as &dyn vortex_ng_onion::Tunnel;
+    assert!(
+        tunnel
+            .open(&directory.directory(), &identity, NETWORK, 0)
+            .await
+            .is_err()
+    );
+    let through_live = tunnel
+        .open(&directory.directory(), &identity, NETWORK, 1)
+        .await;
+    assert!(through_live.is_ok());
+    drop(through_live);
 
     // Another bridge naming another identity for the same location is not a way to it.
     let mut odd = live.announcement().clone();
@@ -1031,4 +1046,55 @@ async fn a_stopped_bridge_leaves_the_directory_to_the_next_and_routes_keep_their
         assert_eq!(found.relays, vec![named.clone()]);
     }
     drop(channels);
+}
+
+/// A tunnel whose every way fails at once, noting which ways it was asked for.
+#[derive(Debug, Default)]
+struct Nowhere {
+    asked: std::sync::Mutex<Vec<usize>>,
+}
+
+impl vortex_ng_onion::Tunnel for Nowhere {
+    fn open<'a>(
+        &'a self,
+        _directory: &'a vortex_ng_onion::Directory,
+        _identity: &'a NickIdentity,
+        _network: &'a str,
+        route: usize,
+    ) -> vortex_ng_onion::TunnelFuture<'a> {
+        if let Ok(mut asked) = self.asked.lock() {
+            asked.push(route);
+        }
+        Box::pin(async { Err("nowhere".to_string()) })
+    }
+
+    fn routes(&self, _directory: &vortex_ng_onion::Directory) -> usize {
+        3
+    }
+}
+
+/// One attempt to reach a directory tries each of the tunnel's ways once, in turn from wherever it starts,
+/// before it counts as failed.
+#[tokio::test]
+async fn one_attempt_tries_each_way_a_tunnel_has_once() {
+    let nowhere = Arc::new(Nowhere::default());
+    let config = OnionConfig {
+        directories: vec![vortex_ng_onion::Directory::parse("directory.test:5222").unwrap()],
+        network: NETWORK.into(),
+        timeout: Duration::from_secs(5),
+        peers: PeerPolicy::Relay,
+        serve: Serve::None,
+        tunnel: Some(Arc::clone(&nowhere) as Arc<dyn vortex_ng_onion::Tunnel>),
+    };
+    assert!(
+        OnionChannel::connect(NickIdentity::generate(), config, &Outbound::Direct)
+            .await
+            .is_err()
+    );
+    let asked = nowhere.asked.lock().unwrap().clone();
+    assert_eq!(asked.len(), 3, "{asked:?}");
+    assert!(
+        asked.windows(2).all(|pair| pair[1] == (pair[0] + 1) % 3),
+        "{asked:?}"
+    );
 }

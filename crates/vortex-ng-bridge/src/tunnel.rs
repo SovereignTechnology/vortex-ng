@@ -5,9 +5,8 @@
 //! carries the onion channel's lines both ways until either end closes; the onion channel reads the end of the
 //! session as a dropped connection and opens a new one.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use futures::{Stream, StreamExt};
@@ -18,7 +17,6 @@ use tokio::io::{AsyncWriteExt, BufReader, DuplexStream};
 use tokio::sync::mpsc;
 use vortex_ng_channel::socks::{BoxedStream, NickPath, Outbound};
 use vortex_ng_core::nick::NickIdentity;
-use vortex_ng_core::tx::random_u64;
 use vortex_ng_nostr::client::{relay_client, unix_now};
 use vortex_ng_onion::{Directory, Tunnel, TunnelFuture};
 
@@ -189,6 +187,7 @@ impl Tunnel for BridgeTunnel {
         directory: &'a Directory,
         identity: &'a NickIdentity,
         network: &'a str,
+        _route: usize,
     ) -> TunnelFuture<'a> {
         Box::pin(self.session(directory, identity, network))
     }
@@ -256,16 +255,13 @@ pub async fn find_announcement(
 }
 
 /// Several bridges as one way to the directories: each directory goes through one of the bridges that announce
-/// it, a different one for each session in turn (starting at random), and the onion channel tries the next
-/// when one fails, so that no one bridge carries every directory a client uses (the draft's "Choosing
-/// bridges").
+/// it, the one the onion channel's route names (it starts each attempt at a random one and tries the next when
+/// one fails), so that no one bridge carries every directory a client uses (the draft's "Choosing bridges").
 #[derive(Debug)]
 pub struct Bridges {
     /// Each bridge, and the locations it is used for.
     ways: Vec<(BridgeTunnel, Vec<String>)>,
     directories: Vec<Directory>,
-    /// Per location, which of the bridges reaching it the next session goes through.
-    next: HashMap<String, AtomicUsize>,
 }
 
 impl Bridges {
@@ -309,18 +305,7 @@ impl Bridges {
                 locations,
             ));
         }
-        let next = directories
-            .iter()
-            .map(|d| {
-                let start = random_u64() as usize;
-                (format!("{}:{}", d.host, d.port), AtomicUsize::new(start))
-            })
-            .collect();
-        Bridges {
-            ways,
-            directories,
-            next,
-        }
+        Bridges { ways, directories }
     }
 
     /// The bridges used for `location`.
@@ -344,17 +329,19 @@ impl Tunnel for Bridges {
         directory: &'a Directory,
         identity: &'a NickIdentity,
         network: &'a str,
+        route: usize,
     ) -> TunnelFuture<'a> {
         Box::pin(async move {
             let location = format!("{}:{}", directory.host, directory.port);
             let reaching = self.reaching(&location);
-            let (Some(next), false) = (self.next.get(&location), reaching.is_empty()) else {
+            if reaching.is_empty() {
                 return Err(format!("no bridge reaches {location}"));
-            };
-            // One bridge per session, the next one each time: the onion channel tries again through the next
-            // when this one fails before the directory accepts the nick (see `routes`).
-            let k = next.fetch_add(1, Ordering::Relaxed) % reaching.len();
-            reaching[k].session(directory, identity, network).await
+            }
+            // One bridge per session: the onion channel names which, and tries the next when this one fails
+            // before the directory accepts the nick (see `routes`).
+            reaching[route % reaching.len()]
+                .session(directory, identity, network)
+                .await
         })
     }
 

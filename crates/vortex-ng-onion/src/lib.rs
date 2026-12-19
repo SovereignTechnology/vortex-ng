@@ -77,6 +77,7 @@ use vortex_ng_core::nick::NickIdentity;
 use vortex_ng_core::offer::{Offer, Pit};
 use vortex_ng_core::protocol::ONION_HOSTID;
 use vortex_ng_core::sigmsg;
+use vortex_ng_core::tx::random_u64;
 
 use crate::wire::{
     DN_HANDSHAKE, GETPEERLIST, HANDSHAKE, NICK_AUTH_CHALLENGE, NICK_AUTH_PROOF, NICK_AUTH_RESULT,
@@ -196,17 +197,19 @@ pub type TunnelFuture<'a> = Pin<Box<dyn Future<Output = Result<BoxedStream, Stri
 /// Another way to a directory than a connection of our own: a stream that carries the onion channel's lines
 /// unchanged, both ways, as a connection would.
 pub trait Tunnel: Send + Sync + std::fmt::Debug + 'static {
-    /// Open a stream to `directory` for `identity`'s nick on `network`.
+    /// Open a stream to `directory` for `identity`'s nick on `network`, by way number `route` (taken modulo
+    /// [`Tunnel::routes`]; a tunnel with one way ignores it).
     fn open<'a>(
         &'a self,
         directory: &'a Directory,
         identity: &'a NickIdentity,
         network: &'a str,
+        route: usize,
     ) -> TunnelFuture<'a>;
 
     /// How many ways the tunnel has to `directory`. An attempt to reach it tries the whole connection (the
-    /// stream, the handshake, nick authentication) up to this many times, each within the timeout, before it
-    /// counts as failed; the tunnel should take another way each time [`Tunnel::open`] is called.
+    /// stream, the handshake, nick authentication) by each way once, from one picked at random, each within
+    /// the timeout, before it counts as failed.
     fn routes(&self, _directory: &Directory) -> usize {
         1
     }
@@ -216,11 +219,8 @@ pub trait Tunnel: Send + Sync + std::fmt::Debug + 'static {
 const MAX_ROUTES: usize = 16;
 
 /// How many tries one attempt to reach `directory` makes: one per way through the tunnel, else one.
-fn tries(config: &OnionConfig, directory: &Directory) -> usize {
-    config
-        .tunnel
-        .as_deref()
-        .map_or(1, |tunnel| tunnel.routes(directory).clamp(1, MAX_ROUTES))
+fn tries(tunnel: Option<&dyn Tunnel>, directory: &Directory) -> usize {
+    tunnel.map_or(1, |tunnel| tunnel.routes(directory).clamp(1, MAX_ROUTES))
 }
 
 /// Whether, and how, a maker serves.
@@ -530,7 +530,48 @@ async fn authenticate_nick(
     Ok(())
 }
 
-/// Connect to `directory` as `identity` (through `tunnel` if there is one) and complete the handshake.
+/// Reach `directory` as `identity` and complete the handshake: by a connection of our own, or through `tunnel`
+/// by each of its ways in turn, from one picked at random, until one gets in. Each try gets `timeout`; a way
+/// that fails anywhere before the directory accepts us (a bridge that never answers, a handshake that
+/// stalls) leaves the next way its own time. `stopped` ends the tries early.
+#[allow(clippy::too_many_arguments)]
+async fn reach(
+    connector: &NickConnector,
+    tunnel: Option<&dyn Tunnel>,
+    directory: &Directory,
+    identity: &NickIdentity,
+    network: &str,
+    location: Option<&str>,
+    timeout: Duration,
+    stopped: &(dyn Fn() -> bool + Sync),
+) -> Result<(Reader, Writer), String> {
+    let count = tries(tunnel, directory);
+    let first = random_u64() as usize % count;
+    let mut why = "no attempt".to_string();
+    for k in 0..count {
+        let route = (first + k) % count;
+        let tried = tokio::time::timeout(
+            timeout,
+            open(
+                connector, tunnel, directory, identity, network, location, route,
+            ),
+        )
+        .await
+        .map_err(|_| "timed out".to_string())
+        .and_then(|r| r);
+        match tried {
+            Ok(io) => return Ok(io),
+            Err(wrong) => why = wrong,
+        }
+        if stopped() {
+            break;
+        }
+    }
+    Err(why)
+}
+
+/// Connect to `directory` as `identity` (through `tunnel`'s way `route` if there is one) and complete the
+/// handshake.
 async fn open(
     connector: &NickConnector,
     tunnel: Option<&dyn Tunnel>,
@@ -538,9 +579,10 @@ async fn open(
     identity: &NickIdentity,
     network: &str,
     location: Option<&str>,
+    route: usize,
 ) -> Result<(Reader, Writer), String> {
     let stream = match tunnel {
-        Some(tunnel) => tunnel.open(directory, identity, network).await?,
+        Some(tunnel) => tunnel.open(directory, identity, network, route).await?,
         None => connector
             .connect(&directory.host, directory.port)
             .await
@@ -575,28 +617,17 @@ async fn session(
     ready: &mut Option<mpsc::Sender<Result<(), String>>>,
 ) -> Result<(), String> {
     let directory = &shared.config.directories[index];
-    // Through a tunnel with several ways, a way that fails anywhere before the directory accepts us (a bridge
-    // that never answers, a handshake that stalls) leaves the next way its own time.
-    let mut opened = Err("no attempt".to_string());
-    for _ in 0..tries(&shared.config, directory) {
-        opened = tokio::time::timeout(
-            shared.config.timeout,
-            open(
-                &shared.connector,
-                shared.config.tunnel.as_deref(),
-                directory,
-                &shared.identity,
-                &shared.config.network,
-                shared.location.as_deref(),
-            ),
-        )
-        .await
-        .map_err(|_| "timed out".to_string())
-        .and_then(|r| r);
-        if opened.is_ok() || shared.stop.load(Ordering::SeqCst) {
-            break;
-        }
-    }
+    let opened = reach(
+        &shared.connector,
+        shared.config.tunnel.as_deref(),
+        directory,
+        &shared.identity,
+        &shared.config.network,
+        shared.location.as_deref(),
+        shared.config.timeout,
+        &|| shared.stop.load(Ordering::SeqCst),
+    )
+    .await;
     let (mut reader, mut writer) = match opened {
         Ok(io) => io,
         Err(e) => {
@@ -692,7 +723,7 @@ impl OnionChannel {
         let most_tries = config
             .directories
             .iter()
-            .map(|directory| tries(&config, directory))
+            .map(|directory| tries(config.tunnel.as_deref(), directory))
             .max()
             .unwrap_or(1);
         let timeout = config.timeout * most_tries as u32;
@@ -1072,16 +1103,22 @@ impl Channel for OnionChannel {
                     network.clone(),
                 );
                 tasks.push(tokio::spawn(async move {
+                    // Through each of the tunnel's ways in turn, as the channel's own connection goes.
+                    let Ok((_reader, mut writer)) = reach(
+                        &connector,
+                        tunnel.as_deref(),
+                        &directory,
+                        &throwaway,
+                        &network,
+                        None,
+                        timeout,
+                        &|| false,
+                    )
+                    .await
+                    else {
+                        return;
+                    };
                     let sent = async {
-                        let (_reader, mut writer) = open(
-                            &connector,
-                            tunnel.as_deref(),
-                            &directory,
-                            &throwaway,
-                            &network,
-                            None,
-                        )
-                        .await?;
                         write_line(&mut writer, PUBMSG, &public).await?;
                         let _ = writer.shutdown().await;
                         Ok::<(), String>(())

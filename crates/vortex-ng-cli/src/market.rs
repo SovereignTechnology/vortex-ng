@@ -1146,6 +1146,27 @@ pub(crate) fn coinjoin(rest: &[String]) -> Result<(), Failure> {
         return Err(failed("not confirmed: nothing was sent"));
     }
 
+    // The channels first. Reaching the directories (through bridges, trying one after another) takes time of
+    // its own, which neither the node's lease, the coins' hold nor the round's deadline should spend; and a
+    // channel that cannot be reached, or a bridge that cannot be used, costs neither the coins nor the
+    // commitment.
+    let channel = channel_network(network);
+    let rt = runtime()?;
+    let _in_runtime = rt.enter();
+    let mut client = rt.block_on(async {
+        let route = route(channel, &meeting.bridges, &meeting.directories, &outbound).await?;
+        let (client, _) = channels(
+            channel,
+            &meeting,
+            &outbound,
+            Role::Taker,
+            Serve::None,
+            route,
+        )
+        .await?;
+        Ok::<_, Failure>(client)
+    })?;
+
     // The node keeps these coins for the round; if the round fails, dropping the lease gives them back.
     let outpoints: Vec<OutPoint> = inputs.iter().map(|(outpoint, _)| *outpoint).collect();
     let lease = match &lnd {
@@ -1155,16 +1176,6 @@ pub(crate) fn coinjoin(rest: &[String]) -> Result<(), Failure> {
     if let Some(lnd) = &lnd {
         lightning::check_before_round(lnd, &inputs)?;
     }
-    // The bridges are looked up before the coins are held and the commitment counts as used: a bridge that
-    // cannot be used, or does not reach a directory asked for, costs neither.
-    let channel = channel_network(network);
-    let rt = runtime()?;
-    let route = rt.block_on(route(
-        channel,
-        &meeting.bridges,
-        &meeting.directories,
-        &outbound,
-    ))?;
     // Held in `<wallet>.claims` for the round, so that a maker or a pool on this wallet puts none of them into
     // another transaction, until past the round's deadline (`round_window`).
     let (round_deadline, held_until) = round_window(wait, unix_now(), Instant::now());
@@ -1193,15 +1204,6 @@ pub(crate) fn coinjoin(rest: &[String]) -> Result<(), Failure> {
         taker = taker.require_first_hand();
     }
     let tx = rt.block_on(async {
-        let (mut client, _) = channels(
-            channel,
-            &meeting,
-            &outbound,
-            Role::Taker,
-            Serve::None,
-            route,
-        )
-        .await?;
         let gather = Duration::from_secs(wait.into());
         let round = run_taker(
             &mut taker,
