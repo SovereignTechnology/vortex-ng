@@ -99,8 +99,6 @@ const OUTBOX: usize = 256;
 const MAX_BACKOFF: Duration = Duration::from_secs(600);
 /// How long a nick-authentication step may take (JoinMarket-NG's limit).
 const NICK_AUTH_TIMEOUT: Duration = Duration::from_secs(30);
-/// The domain JoinMarket-NG's nick-authentication proof ends with (JMP-0005).
-const NICK_AUTH_DOMAIN: &[u8] = b"nick-auth-v1";
 /// Most peer locations remembered from each directory, so one cannot crowd out what the others said.
 const MAX_LOCATIONS: usize = 10_000;
 /// How long a peer location is trusted after a directory named it.
@@ -505,14 +503,7 @@ async fn authenticate_nick(
         return Err("the challenge names another directory".into());
     }
     let pubkey = identity.public().serialize().to_lower_hex_string();
-    let handshake_hash = sha256::Hash::hash(handshake.as_bytes()).to_byte_array();
-    let mut message = format!(
-        "nick-auth|{nonce}|{directory_id}|{}|{}|{pubkey}",
-        handshake_hash.to_lower_hex_string(),
-        identity.nick()
-    )
-    .into_bytes();
-    message.extend_from_slice(NICK_AUTH_DOMAIN);
+    let message = wire::nick_auth_message(nonce, directory_id, handshake, identity.nick(), &pubkey);
     let signature = sigmsg::sign(&Secp256k1::signing_only(), &message, identity.secret());
     let proof = json!({ "pubkey": pubkey, "signature": signature }).to_string();
     write_line(writer, NICK_AUTH_PROOF, &proof).await?;

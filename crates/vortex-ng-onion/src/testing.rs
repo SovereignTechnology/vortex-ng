@@ -21,18 +21,18 @@ use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
-use vortex_ng_core::bitcoin::hashes::{Hash, sha256};
 use vortex_ng_core::bitcoin::hex::{DisplayHex, FromHex};
 use vortex_ng_core::bitcoin::secp256k1::{PublicKey, Secp256k1};
 use vortex_ng_core::nick::nick_from_pubkey;
 use vortex_ng_core::sigmsg;
 use vortex_ng_core::tx::random_bytes;
 
+use crate::wire::nick_auth_message;
 use crate::wire::{
     DN_HANDSHAKE, GETPEERLIST, HANDSHAKE, NICK_AUTH_CHALLENGE, NICK_AUTH_PROOF, NICK_AUTH_RESULT,
     PEERLIST, PING, PONG, PRIVMSG, PUBMSG, encode,
 };
-use crate::{Directory, NICK_AUTH_DOMAIN, read_line};
+use crate::{Directory, read_line};
 
 #[derive(Default)]
 struct State {
@@ -229,14 +229,7 @@ async fn serve(
         let key = Vec::<u8>::from_hex(&pubkey)
             .ok()
             .and_then(|k| PublicKey::from_slice(&k).ok());
-        let transcript = format!(
-            "nick-auth|{challenge}|{id}|{}|{nick}|{pubkey}",
-            sha256::Hash::hash(handshake.as_bytes())
-                .to_byte_array()
-                .to_lower_hex_string()
-        );
-        let mut message = transcript.into_bytes();
-        message.extend_from_slice(NICK_AUTH_DOMAIN);
+        let message = nick_auth_message(&challenge, id, &handshake, &nick, &pubkey);
         let ok = kind == NICK_AUTH_PROOF
             && key.is_some_and(|key| {
                 nick_from_pubkey(&key) == nick

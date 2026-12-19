@@ -280,8 +280,38 @@ source cannot tell bridged peers apart; bridge operators SHOULD stay well inside
 
 ## Test Vectors
 
-To be added with the reference implementation: an `open` with keys, its date and the expected proof, and the
-frames of a handshake with nick authentication.
+The vectors are in [`test-vectors/jmp-draft-onion-bridge.json`](test-vectors/jmp-draft-onion-bridge.json), and
+`crates/vortex-ng-bridge/tests/vectors.rs` computes each value from the inputs there and checks it. The file holds
+two lists of name and value pairs, all strings.
+
+`inputs`:
+
+- `nick secret`, `tunnel secret`, `bridge secret`, `directory nick secret`: 32-byte secret keys, in hex, each one
+  byte repeated
+- `session`: the session id; `created_at`: the `open` rumor's `created_at`
+- `directory`: a v3 onion name in form only, with its port; `network`; `relay`; `work bits`: what `pow` admission asks
+- `challenge`: the directory's JMP-0005 challenge
+
+`vectors`, in this order. An `open`:
+
+- `nick`, and `tunnel key` and `bridge key`, Nostr keys shown x-only; `nick pubkey`, the nick's compressed public key
+- `open message`: what the nick proof signs; `open proof`: the `proof`
+- `open frame`: the frame, the rumor's content
+- `open nonce tag` and `open rumor id`: the rumor is kind 21404, `pubkey` the tunnel key, `created_at` from the
+  inputs, that content, and tags `[["p", "<bridge key>"], <the nonce tag>]`. Counting the nonce up from 1, the one in
+  the tag is the first that gives the id as many leading zero bits as `work bits` asks.
+
+A frame's keys may come in any order; the rumor id covers the bytes sent, so it is the id of this content.
+
+A handshake with nick authentication, after that `open`:
+
+- `handshake sha256`: the SHA-256 of the client's handshake, the `line` of `client 1`
+- `nick-auth message`: the ASCII bytes the client's JMP-0005 proof signs, a Bitcoin signed message by the nick key
+  (JoinMarket-NG's domain `nick-auth-v1` follows the public key with no separator); `nick-auth signature`: its
+  signature
+- `bridge 0`, `client 1`, `bridge 1`, `bridge 2`, `client 2`, `bridge 3`: the session's frames in order (`client 0`
+  is the `open`). Each `line` is the line the client or the directory wrote, unchanged; the directory's hello
+  (`bridge 1`) is from a directory whose nick key is `directory nick secret`.
 
 ## Reference Implementation
 
