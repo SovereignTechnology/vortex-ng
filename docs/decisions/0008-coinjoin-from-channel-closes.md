@@ -83,7 +83,10 @@ Facts that shape it:
    - **After a broadcast the coins are not given back**: the node's lease holds them for two weeks and a day
      (Bitcoin Core's mempool expiry and a day), or for a day if the call failed without saying whether the
      transaction got out. A hold until the spend confirmed would never end for a transaction evicted or
-     replaced, and upstream LND has since retired the field it was asked with.
+     replaced, and upstream LND has since retired the field it was asked with. The time runs from the
+     broadcast, so a node that took the round later, or a rebroadcast, can keep it unconfirmed past the end;
+     the node may then spend one of its coins elsewhere, the two conflict, and at most one confirms. Nothing
+     is lost either way, but that round may not happen.
    - **The macaroon** must be mode 600 and baked by `uri:` for exactly the calls used. `signer:generate` is
      not enough of a limit: it also reaches channel and identity keys through `SignOutputRaw`.
 4. **Other nodes (LDK, CLN, Eclair, Phoenix) use slice 1's route**: the mutual close's delivery address is

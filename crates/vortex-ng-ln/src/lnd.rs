@@ -62,8 +62,9 @@ const LEASE_SECONDS: u64 = 1_200;
 /// How long the coins stay held when a broadcast failed in a way that does not say whether it got out.
 const UNKNOWN_BROADCAST_SECONDS: u64 = 86_400;
 /// How long a broadcast round's coins stay held: Bitcoin Core's mempool expiry (`-mempoolexpiry`, two weeks)
-/// and a day. A round still unconfirmed by then has left the mempools that keep the default, and one that
-/// confirmed has spent the coins.
+/// and a day, from the broadcast. That outlasts the round in the mempools that took it then and keep the
+/// default, but a node that took it later, or a rebroadcast, can keep it past the end. One that confirmed has
+/// spent the coins.
 const BROADCAST_SECONDS: u64 = 15 * 86_400;
 const SIGHASH_ALL: u32 = 1;
 const SIGHASH_DEFAULT: u32 = 0;
@@ -460,7 +461,9 @@ impl Lease<'_> {
     /// The round was broadcast: the node holds the coins for two weeks and a day, so it cannot pick one
     /// while the transaction is unconfirmed, whatever its backend sees of the mempool. The hold has an end
     /// because a hold until the spend confirms would last for good if the transaction were evicted or
-    /// replaced; by its end an unconfirmed round has expired from the mempools that keep the default.
+    /// replaced. A round still unconfirmed when it ends (kept by a node that took it late, or rebroadcast)
+    /// may meet a spend of one of its coins by the node: the two conflict, at most one confirms, and nothing
+    /// is lost either way.
     pub fn hold_past_mempool_expiry(mut self) -> Result<(), LndError> {
         self.renew(BROADCAST_SECONDS)
     }
