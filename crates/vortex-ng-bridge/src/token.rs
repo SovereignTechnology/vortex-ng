@@ -6,13 +6,16 @@
 //! adds to it). A session being opened holds one of its token's sessions ([`TokenBook::reserve`]); once the bridge
 //! has reached the directory, it is spent in a log beside the file, `<tokens file>.spent`, one line per session
 //! (the token's hash, the id of the `open` that spent it and that `open`'s date), synced to disk before the bridge
-//! says the session is open ([`TokenBook::charge`]). A session that does not open gives it back. A restart gives
-//! no spent session back, and a copy of an `open` that a relay hands the restarted bridge spends nothing.
+//! says the session is open ([`TokenBook::charge`]). A session that does not open gives it back, and one charged
+//! whose `opened` surely reached no relay is given back with a line of its own, `<hash> <open id> <date> refund`
+//! ([`TokenBook::refund`]). A restart gives no spent session back, and a copy of an `open` that a relay hands the
+//! restarted bridge spends nothing.
 //! [`mint`] makes the log with a new tokens file, and neither it nor a bridge goes on without the log once the file
 //! issues tokens, since a lost log would give back every session spent. Either file is refused if anyone but its
 //! owner may write it, or if it has another name (a hard link). One bridge uses a tokens file at a time: it holds
-//! a lock on the log while it runs. A tokens file the running bridge cannot read as one accepts no token until it
-//! is fixed.
+//! a lock on the log while it runs; stop it before moving, replacing or restoring the log, since a log put in its
+//! place while it runs makes it accept no token until it is restarted. A tokens file the running bridge cannot
+//! read as one accepts no token until it is fixed.
 //!
 //! A token is a bearer secret. It links every session it pays for at the bridge, and the operator knows whom they
 //! gave it to: a client's sessions through a bridge that asks for tokens are linked there, to each other and maybe
@@ -95,6 +98,11 @@ fn sync_dir(path: &Path) -> std::io::Result<()> {
 /// second name (a hard link) would give the file a second log, and so a second bridge.
 fn owned_file(path: &Path) -> Result<(), String> {
     let meta = std::fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    owned_meta(path, &meta)
+}
+
+/// [`owned_file`]'s checks, on what is already known of the file at `path`.
+fn owned_meta(path: &Path, meta: &std::fs::Metadata) -> Result<(), String> {
     if !meta.file_type().is_file() {
         return Err(format!("{}: not a regular file", path.display()));
     }
@@ -251,11 +259,19 @@ fn read_issued(text: &str) -> Result<HashMap<[u8; 32], u64>, String> {
     Ok(issued)
 }
 
-/// A line of the log: the token's hash, the `open`'s id and its date.
-fn read_spend(line: &[u8]) -> Option<([u8; 32], [u8; 32], u64)> {
+/// The word that ends a line of the log giving a session back.
+const REFUND: &str = "refund";
+
+/// A line of the log: the token's hash, the `open`'s id and its date, and whether it gives that session back.
+fn read_spend(line: &[u8]) -> Option<([u8; 32], [u8; 32], u64, bool)> {
     let text = std::str::from_utf8(line.strip_suffix(b"\n")?).ok()?;
     let mut parts = text.split(' ');
     let (hash, open, dated) = (parts.next()?, parts.next()?, parts.next()?);
+    let refund = match parts.next() {
+        None => false,
+        Some(REFUND) => true,
+        Some(_) => return None,
+    };
     if parts.next().is_some() {
         return None;
     }
@@ -263,6 +279,7 @@ fn read_spend(line: &[u8]) -> Option<([u8; 32], [u8; 32], u64)> {
         <[u8; 32]>::from_hex(hash).ok()?,
         <[u8; 32]>::from_hex(open).ok()?,
         dated.parse().ok()?,
+        refund,
     ))
 }
 
@@ -314,6 +331,17 @@ impl TokenBook {
             .append(true)
             .open(&log_path)
             .map_err(|e| shown(&log_path, e))?;
+        // What was opened must be the file just checked, and still pass: a name changed in between (a link put
+        // in its place) is not read, locked or cut.
+        let opened = log.metadata().map_err(|e| shown(&log_path, e))?;
+        owned_meta(&log_path, &opened)?;
+        let named = std::fs::symlink_metadata(&log_path).map_err(|e| shown(&log_path, e))?;
+        if (opened.dev(), opened.ino()) != (named.dev(), named.ino()) {
+            return Err(format!(
+                "{}: changed while it was opened: not used",
+                log_path.display()
+            ));
+        }
         match log.try_lock() {
             Ok(()) => {}
             Err(std::fs::TryLockError::WouldBlock) => {
@@ -346,8 +374,13 @@ impl TokenBook {
                 whole_to = read_to;
             }
             // A spend cut short by a crash was never answered: its line counts for nothing.
-            if let Some((hash, open, dated)) = read_spend(&line) {
-                *spent.entry(hash).or_default() += 1;
+            if let Some((hash, open, dated, refund)) = read_spend(&line) {
+                let count = spent.entry(hash).or_default();
+                *count = if refund {
+                    count.saturating_sub(1)
+                } else {
+                    *count + 1
+                };
                 if dated >= since {
                     recent.push((open, dated));
                 }
@@ -461,7 +494,51 @@ impl TokenBook {
             return false;
         }
         let _ = self.reload();
-        self.left(presented) > 0
+        self.log_in_place() && self.left(presented) > 0
+    }
+
+    /// Whether the log's name still names the file this book holds locked. A log moved, replaced or restored
+    /// while the bridge runs would take its spends apart from the ones written here: the bridge accepts no token
+    /// until it is restarted, and says so once.
+    fn log_in_place(&mut self) -> bool {
+        if self.broken {
+            return false;
+        }
+        let log = log_path(&self.path);
+        let same = match (self.log.metadata(), std::fs::symlink_metadata(&log)) {
+            (Ok(held), Ok(named)) => (held.dev(), held.ino()) == (named.dev(), named.ino()),
+            _ => false,
+        };
+        if !same {
+            self.broken = true;
+            eprintln!(
+                "vortex-ng bridge: {}: moved or replaced while the bridge ran: no token is accepted until the bridge \
+                 is restarted",
+                log.display()
+            );
+        }
+        same
+    }
+
+    /// Append `line` to the log and sync it. On failure nothing more is spent until a restart, since the log may
+    /// end in a broken line.
+    fn write_log(&mut self, line: &str) -> bool {
+        if !self.log_in_place() {
+            return false;
+        }
+        if let Err(e) = self
+            .log
+            .write_all(line.as_bytes())
+            .and_then(|()| self.log.sync_data())
+        {
+            self.broken = true;
+            eprintln!(
+                "vortex-ng bridge: {}.spent: {e}: no token is accepted until the bridge is restarted",
+                self.path.display()
+            );
+            return false;
+        }
+        true
     }
 
     /// The hash of `presented`, if it is a token with a session left ([`TokenBook::admits`]): what tells its
@@ -491,42 +568,65 @@ impl TokenBook {
         }
     }
 
-    /// Spend the session `held` on the `open` whose id is `open`, dated `dated`: on disk before returning `true`.
-    /// `false`, giving it back, when the token was taken out of the tokens file since it was held, or when the
-    /// spend cannot be written.
-    pub fn charge(&mut self, held: Held, open: &[u8; 32], dated: u64) -> bool {
+    /// Spend the session `held` on the `open` whose id is `open`, dated `dated`: on disk before returning what was
+    /// spent. `None`, giving it back, when the token was taken out of the tokens file since it was held, or when
+    /// the spend cannot be written.
+    pub fn charge(&mut self, held: Held, open: &[u8; 32], dated: u64) -> Option<Spent> {
         let hash = held.0;
         self.release(held);
         let _ = self.reload();
         if self.broken || self.unspent(&hash) == 0 {
-            return false;
+            return None;
         }
         let line = format!(
             "{} {} {dated}\n",
             hash.to_lower_hex_string(),
             open.to_lower_hex_string()
         );
-        if let Err(e) = self
-            .log
-            .write_all(line.as_bytes())
-            .and_then(|()| self.log.sync_data())
-        {
-            self.broken = true;
-            eprintln!(
-                "vortex-ng bridge: {}.spent: {e}: no token is accepted until the bridge is restarted",
-                self.path.display()
-            );
-            return false;
+        if !self.write_log(&line) {
+            return None;
         }
         *self.spent.entry(hash).or_default() += 1;
+        Some(Spent {
+            hash,
+            open: *open,
+            dated,
+        })
+    }
+
+    /// Give back the session `spent`: the client was surely never told it was open. On disk before returning
+    /// `true`; the `open` it was spent on still spends nothing again.
+    pub fn refund(&mut self, spent: Spent) -> bool {
+        let line = format!(
+            "{} {} {} {REFUND}\n",
+            spent.hash.to_lower_hex_string(),
+            spent.open.to_lower_hex_string(),
+            spent.dated
+        );
+        if !self.write_log(&line) {
+            return false;
+        }
+        if let Some(count) = self.spent.get_mut(&spent.hash) {
+            *count = count.saturating_sub(1);
+        }
         true
     }
 
     /// Hold and spend a session of `presented` at once, for a session that opens as soon as it is paid for.
     pub fn spend(&mut self, presented: &str, open: &[u8; 32], dated: u64) -> bool {
         self.reserve(presented)
-            .is_some_and(|held| self.charge(held, open, dated))
+            .and_then(|held| self.charge(held, open, dated))
+            .is_some()
     }
+}
+
+/// One session of a token, spent on disk by [`TokenBook::charge`], that [`TokenBook::refund`] may give back.
+/// Neither copied nor cloned, so it is given back at most once.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Spent {
+    hash: [u8; 32],
+    open: [u8; 32],
+    dated: u64,
 }
 
 /// One session of a token, held by [`TokenBook::reserve`] until [`TokenBook::charge`] spends it or
@@ -729,8 +829,17 @@ mod tests {
         // A session that does not open gives its hold back; one that opens is spent, on disk.
         book.release(first);
         assert_eq!(book.left(a), 1);
-        assert!(book.charge(second, &open_id(1), 100));
+        let spent = book.charge(second, &open_id(1), 100).unwrap();
         assert_eq!(book.left(a), 1);
+        // A session spent on whose `opened` surely went nowhere is given back, on disk; its `open` is still kept,
+        // so a copy of it spends nothing.
+        assert!(book.refund(spent));
+        assert_eq!(book.left(a), 2);
+        drop(book);
+        let mut book = TokenBook::open(&path, 0).unwrap();
+        assert_eq!(book.left(a), 2);
+        assert_eq!(book.recent(), vec![(open_id(1), 100), (open_id(1), 100)]);
+        assert!(book.spend(a, &open_id(3), 300));
         drop(book);
         let mut book = TokenBook::open(&path, 0).unwrap();
         assert_eq!(book.left(a), 1);
@@ -741,8 +850,20 @@ mod tests {
         assert_eq!(book.left(a), 1);
         // A token taken out of the file while its session was held is not charged.
         let held = book.reserve(a).unwrap();
+        let issued = std::fs::read_to_string(&path).unwrap();
         std::fs::write(&path, "").unwrap();
-        assert!(!book.charge(held, &open_id(2), 200));
+        assert!(book.charge(held, &open_id(2), 200).is_none());
+        std::fs::write(&path, &issued).unwrap();
+        assert!(book.admits(a));
+        // A log put in the place of the one the bridge holds, even a copy of it, stops every token until a restart.
+        let log = dir.join("tokens.spent");
+        let copy = dir.join("copy");
+        std::fs::copy(&log, &copy).unwrap();
+        std::fs::rename(&copy, &log).unwrap();
+        assert!(!book.admits(a) && !book.spend(a, &open_id(4), 400));
+        drop(book);
+        let mut book = TokenBook::open(&path, 0).unwrap();
+        assert!(book.admits(a));
         drop(book);
         std::fs::remove_dir_all(&dir).unwrap();
     }

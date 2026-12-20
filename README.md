@@ -167,10 +167,12 @@ writing: the bridge skips it and goes on, so cutting a line short does not stop 
 in `<tokens-file>.spent`, made with a new tokens file and written to disk before the bridge says a session is
 open, with the id of each `open` spent on, so a restart neither gives a session back nor spends one twice. Keep
 the two together: neither the bridge nor `bridge tokens` goes on with a tokens file that issues tokens and has
-lost its log, and restoring an older log gives back the sessions spent since. Only a session that opens costs
-one: a token's session is held while the bridge reaches the directory and given back if it cannot. A refusal
-costs nothing, though a token gets no answer past sixteen `open`s in ten minutes, and a token the bridge did not
-issue or that is spent gets no answer.
+lost its log, and restoring an older log gives back the sessions spent since. Stop the bridge before moving,
+replacing or restoring the log: one put in its place while it runs makes it accept no token until restarted.
+Only a session that opens costs one: a token's session is held while the bridge reaches the directory, given back
+if it cannot, and given back again (a `refund` line in the log) if no relay took the bridge's `opened`. A refusal
+costs nothing, though a token gets no answer past sixteen `open`s in a ten-minute window that starts with its
+first, and a token the bridge did not issue or that is spent gets no answer.
 
 A maker's single nick, and the nick key its private lines carry, link its presence on all its channels, as in
 JoinMarket. A taker's nicks differ per channel, so they cannot be linked from one round to the next; within

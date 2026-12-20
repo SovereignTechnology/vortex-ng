@@ -199,7 +199,8 @@ method, and the client pays it in `open`:
 - `token`: `admission` in `open` carries a bearer token the operator issued out of band (for example a Cashu
   token). A bridge MAY offer it, alone or as an alternative to proof of work. It checks the token before anything
   else, as it checks work, and answers nothing for one it did not issue or that is spent. It spends a session of
-  the token only on a session it opens: once it has reached the directory, before `opened`. It remembers the
+  the token only on a session it opens: once it has reached the directory, before `opened`, giving it back if
+  no relay took `opened`. It remembers the
   `open`s it spent on for as long as their dates are taken, across a restart too, so that a copy of an `open` (a
   relay may hand one to a restarted bridge) spends nothing. A refusal costs the token nothing, so a bridge MAY
   stop answering a token that makes many `open`s in a short time. A client sends a token only to the bridge that

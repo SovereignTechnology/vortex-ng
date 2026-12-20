@@ -30,7 +30,7 @@ use crate::link::{
     Bucket, Joiner, Received, Reorder, frame_rumor, open_frame, read_wire_line, wrap_frame,
     write_wire_line,
 };
-use crate::token::{Held, TokenBook};
+use crate::token::{Held, Spent, TokenBook};
 
 /// Frames waiting for one session's task (at most 20,000 bytes each).
 const SESSION_INBOX: usize = 64;
@@ -41,8 +41,9 @@ const SEEN_CAP: usize = 100_000;
 const OPEN_SKEW: u64 = 300;
 /// Paid `open`s remembered; while this many are, the bridge takes no new one.
 const OPENS_CAP: usize = 100_000;
-/// With token admission, the `open`s one token may make in twice [`OPEN_SKEW`], whatever their answer: a refusal
-/// costs a token nothing, so this keeps one token from filling the `open`s remembered.
+/// With token admission, the `open`s one token may make in a window of twice [`OPEN_SKEW`] that starts with the
+/// first of them, whatever their answers: a refusal costs a token nothing, so this keeps one token from filling the
+/// `open`s remembered. The window is fixed, not rolling: around its end a token may make twice as many.
 const OPENS_PER_TOKEN: u32 = 16;
 /// Answers to `open` on their way to the relays at once; past this one is dropped.
 const REPLIES_IN_FLIGHT: usize = 32;
@@ -218,8 +219,7 @@ impl Bridge {
             return Err("no relay took the announcement".into());
         }
         let live = Arc::new(AtomicUsize::new(0));
-        let (ended_tx, ended) = mpsc::channel(64);
-        let (charge_tx, charges) = mpsc::channel(64);
+        let (reports_tx, reports) = mpsc::channel(64);
         let public_per_min = config.limits.public_per_min;
         let mut opens = HashSet::new();
         let mut opens_by_expiry = BTreeSet::new();
@@ -245,13 +245,13 @@ impl Bridge {
             replies: Arc::new(Semaphore::new(REPLIES_IN_FLIGHT)),
             public: Arc::new(Mutex::new(Bucket::new(public_per_min))),
             live: Arc::clone(&live),
-            ended_tx,
-            charge_tx,
+            reports_tx,
+            serial: 0,
             asked: HashMap::new(),
             announcement: announcement.clone(),
             announced_at: Instant::now(),
         };
-        let task = tokio::spawn(hub.run(ended, charges));
+        let task = tokio::spawn(hub.run(reports));
         Ok(Bridge {
             task,
             live,
@@ -277,13 +277,22 @@ struct Live {
     frames: mpsc::Sender<Frame>,
     nick: String,
     directory: usize,
+    /// Told apart from any later session under the same key.
+    serial: u64,
     /// With token admission, the session held for it until the directory is reached: the hold, and the id and
     /// date of the `open` to spend it on.
     held: Option<(Held, [u8; 32], u64)>,
+    /// What it was charged, until it ends.
+    spent: Option<Spent>,
 }
 
-/// A session that reached its directory asks the hub to spend what it holds; `true` once that is on disk.
-type Charge = (SessionKey, oneshot::Sender<bool>);
+/// What a session's task tells the hub, on one queue, so in the order it happened.
+enum Report {
+    /// It reached its directory: spend what it holds. The answer is `true` once that is on disk.
+    Reached(SessionKey, u64, oneshot::Sender<bool>),
+    /// It ended; `false` if the client was surely never told it was open.
+    Ended(SessionKey, u64, bool),
+}
 
 /// The bridge's main task: one relay connection, every session's state.
 struct Hub {
@@ -309,8 +318,9 @@ struct Hub {
     /// Public lines passed to all sessions together.
     public: Arc<Mutex<Bucket>>,
     live: Arc<AtomicUsize>,
-    ended_tx: mpsc::Sender<SessionKey>,
-    charge_tx: mpsc::Sender<Charge>,
+    reports_tx: mpsc::Sender<Report>,
+    /// The serial of the last session opened.
+    serial: u64,
     /// With token admission, per token (by its hash): when its window of `open`s ends, and how many it made.
     asked: HashMap<[u8; 32], (u64, u32)>,
     announcement: Announcement,
@@ -326,30 +336,35 @@ async fn send_frame(
     session: &str,
     n: u64,
     body: Body,
-) -> Result<(), String> {
+) -> Result<(), Unsent> {
     let now = unix_now();
     let frame = Frame::new(session, n, body);
     let rumor = frame_rumor(keys, to, &frame, now);
-    let wrap = wrap_frame(keys, to, &rumor, now)?;
+    let wrap = wrap_frame(keys, to, &rumor, now).map_err(|_| Unsent::Nowhere)?;
     let sending = client
         .send_event(&wrap)
         .to(relays.iter().map(String::as_str));
     let out = tokio::time::timeout(WRITE_WAIT, sending)
         .await
-        .map_err(|_| "the relays did not answer".to_string())?
-        .map_err(|e| e.to_string())?;
+        .map_err(|_| Unsent::Unknown)?
+        .map_err(|_| Unsent::Unknown)?;
     if out.success.is_empty() {
-        return Err("no relay took the frame".into());
+        return Err(Unsent::Nowhere);
     }
     Ok(())
 }
 
+/// Why a frame was not sent.
+#[derive(Debug)]
+enum Unsent {
+    /// It surely did not get out: it could not be made, or every relay it went to refused it.
+    Nowhere,
+    /// The relays did not answer in time, or the call failed: it may have got out.
+    Unknown,
+}
+
 impl Hub {
-    async fn run(
-        mut self,
-        mut ended: mpsc::Receiver<SessionKey>,
-        mut charges: mpsc::Receiver<Charge>,
-    ) {
+    async fn run(mut self, mut reports: mpsc::Receiver<Report>) {
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         loop {
             tokio::select! {
@@ -358,16 +373,14 @@ impl Hub {
                     Some(ClientNotification::Event { event, .. }) => self.take(&event),
                     Some(_) => {}
                 },
-                key = ended.recv() => {
-                    if let Some(key) = key {
-                        self.end(&key);
+                report = reports.recv() => match report {
+                    // A session that stopped waiting is not charged; its `Ended` follows.
+                    Some(Report::Reached(key, serial, answer)) if !answer.is_closed() => {
+                        let _ = answer.send(self.charge(&key, serial));
                     }
-                }
-                charge = charges.recv() => {
-                    if let Some((key, answer)) = charge {
-                        let _ = answer.send(self.charge(&key));
-                    }
-                }
+                    Some(Report::Ended(key, serial, opened)) => self.end(&key, serial, opened),
+                    _ => {}
+                },
                 _ = tick.tick() => self.upkeep().await,
             }
         }
@@ -515,7 +528,9 @@ impl Hub {
             },
             None => None,
         };
-        let charge = held.is_some().then(|| self.charge_tx.clone());
+        let pays = held.is_some();
+        self.serial += 1;
+        let serial = self.serial;
         let (frames_tx, frames) = mpsc::channel(SESSION_INBOX);
         self.nicks.insert((index, nick.clone()));
         *self.per_directory.entry(index).or_default() += 1;
@@ -525,7 +540,9 @@ impl Hub {
                 frames: frames_tx,
                 nick: nick.clone(),
                 directory: index,
+                serial,
                 held,
+                spent: None,
             },
         );
         self.live.fetch_add(1, Ordering::SeqCst);
@@ -542,7 +559,10 @@ impl Hub {
             limits: self.config.limits,
             timeouts: self.config.timeouts,
             public: Arc::clone(&self.public),
-            charge,
+            reports: self.reports_tx.clone(),
+            serial,
+            pays,
+            opened: true,
             n: 0,
             handshaken: false,
             directory_shook: false,
@@ -550,33 +570,47 @@ impl Hub {
             verdict: false,
             proved: false,
         };
-        let ended = self.ended_tx.clone();
+        let reports = self.reports_tx.clone();
         tokio::spawn(async move {
-            session.run(frames).await;
-            let _ = ended.send(key).await;
+            let opened = session.run(frames).await;
+            let _ = reports.send(Report::Ended(key, serial, opened)).await;
         });
     }
 
-    /// Spend what the session `key` holds, now that it reached its directory: `true` once that is on disk, or if
-    /// it holds nothing.
-    fn charge(&mut self, key: &SessionKey) -> bool {
-        let Some(live) = self.sessions.get_mut(key) else {
+    /// Spend what the session `key` numbered `serial` holds, now that it reached its directory: `true` once that
+    /// is on disk.
+    fn charge(&mut self, key: &SessionKey, serial: u64) -> bool {
+        let Some(live) = self
+            .sessions
+            .get_mut(key)
+            .filter(|live| live.serial == serial)
+        else {
             return false;
         };
-        match (live.held.take(), self.tokens.as_mut()) {
-            (Some((held, open, dated)), Some(book)) => book.charge(held, &open, dated),
-            (None, _) => true,
-            (Some(_), None) => false,
-        }
+        let (Some((held, open, dated)), Some(book)) = (live.held.take(), self.tokens.as_mut())
+        else {
+            return false;
+        };
+        live.spent = book.charge(held, &open, dated);
+        live.spent.is_some()
     }
 
-    /// Forget a session and give back its places, and what it held if it never opened.
-    fn end(&mut self, key: &SessionKey) {
+    /// Forget the session `key` numbered `serial` and give back its places; what it held if it never reached its
+    /// directory, and what it was charged if the client was surely never told it was open.
+    fn end(&mut self, key: &SessionKey, serial: u64, opened: bool) {
+        if self.sessions.get(key).map(|live| live.serial) != Some(serial) {
+            return;
+        }
         let Some(live) = self.sessions.remove(key) else {
             return;
         };
-        if let (Some((held, ..)), Some(book)) = (live.held, self.tokens.as_mut()) {
-            book.release(held);
+        if let Some(book) = self.tokens.as_mut() {
+            if let Some((held, ..)) = live.held {
+                book.release(held);
+            }
+            if let (Some(spent), false) = (live.spent, opened) {
+                book.refund(spent);
+            }
         }
         self.nicks.remove(&(live.directory, live.nick));
         self.live.fetch_sub(1, Ordering::SeqCst);
@@ -625,8 +659,15 @@ struct Session {
     timeouts: Timeouts,
     /// Public lines passed to all sessions together.
     public: Arc<Mutex<Bucket>>,
-    /// With token admission, where to ask for the session's token to be spent once the directory is reached.
-    charge: Option<mpsc::Sender<Charge>>,
+    /// Where to tell the hub the session reached its directory, and that it ended.
+    reports: mpsc::Sender<Report>,
+    /// Which session under its key this is.
+    serial: u64,
+    /// It holds a session of a token, to be spent once the directory is reached.
+    pays: bool,
+    /// The client may have been told the session is open (or the session cost nothing): `false` only while it was
+    /// charged and `opened` surely reached no relay.
+    opened: bool,
     /// The next frame number to the client.
     n: u64,
     handshaken: bool,
@@ -675,7 +716,7 @@ async fn write_line<W: AsyncWrite + Unpin>(
 }
 
 impl Session {
-    async fn send(&mut self, body: Body) -> Result<(), String> {
+    async fn send(&mut self, body: Body) -> Result<(), Unsent> {
         let n = self.n;
         self.n += 1;
         send_frame(
@@ -690,7 +731,8 @@ impl Session {
         .await
     }
 
-    async fn run(mut self, mut frames: mpsc::Receiver<Frame>) {
+    /// Serve the session, then close it; `false` if the client was surely never told it was open.
+    async fn run(mut self, mut frames: mpsc::Receiver<Frame>) -> bool {
         // A bound on the whole session, whatever it waits on.
         let longest = self.timeouts.session + self.timeouts.connect + WRITE_WAIT;
         let close = tokio::time::timeout(longest, self.serve(&mut frames))
@@ -699,6 +741,7 @@ impl Session {
         if let Some(close) = close {
             let _ = self.send(Body::Close(close)).await;
         }
+        self.opened
     }
 
     /// Serve until the session ends; the `close` to send, if the client should be told.
@@ -713,16 +756,26 @@ impl Session {
         let Ok(Ok(stream)) = connected else {
             return Some(Close::Directory);
         };
-        // Paid for only now that it can open: on disk before the client hears so.
-        if let Some(charge) = &self.charge {
+        // Paid for only now that it can open: on disk before the client hears so. A token taken out meanwhile, or
+        // a spend that cannot be written, gets no answer, as an unknown token does.
+        if self.pays {
             let (answer, spent) = oneshot::channel();
-            let key = (self.to, self.id.clone());
-            if charge.send((key, answer)).await.is_err() || spent.await != Ok(true) {
-                return Some(Close::Refused);
+            self.opened = false;
+            let reached = Report::Reached((self.to, self.id.clone()), self.serial, answer);
+            if self.reports.send(reached).await.is_err() || spent.await != Ok(true) {
+                return None;
             }
         }
-        if self.send(Body::Opened).await.is_err() {
-            return None;
+        // From here the client may hear it, even if the session is cut short while it is sent. Surely sent
+        // nowhere: the session it paid for is given back. Not known to be sent: it stays paid for.
+        self.opened = true;
+        match self.send(Body::Opened).await {
+            Ok(()) => {}
+            Err(Unsent::Nowhere) => {
+                self.opened = false;
+                return None;
+            }
+            Err(Unsent::Unknown) => return None,
         }
         let (read, mut write) = tokio::io::split(stream);
         // The directory's lines, read by a task of their own (reading a line is not cancel-safe).
