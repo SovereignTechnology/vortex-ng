@@ -29,6 +29,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use vortex_ng_core::bitcoin::hashes::{Hash, sha256};
 use vortex_ng_core::bitcoin::hex::{DisplayHex, FromHex};
@@ -337,8 +338,13 @@ fn read_spend(line: &[u8]) -> Option<([u8; 32], [u8; 32], u64, bool)> {
     ))
 }
 
-/// What identifies one version of a file: its inode, length, and modification and change times.
-type Stamp = (u64, u64, i64, i64, i64, i64);
+/// What identifies one version of a file: its device and inode, length, modification and change times, mode and
+/// owner.
+type Stamp = (u64, u64, u64, i64, i64, i64, i64, u32, u32);
+
+/// For how long after a change the tokens file is read again at every look, whatever its stamp: file times are
+/// kept coarsely, so a change made in the same tick as a read leaves the stamp as it was.
+const SETTLE_SECONDS: i64 = 2;
 
 /// The tokens a bridge accepts, and what each has left.
 #[derive(Debug)]
@@ -355,6 +361,10 @@ pub struct TokenBook {
     reserved: HashMap<[u8; 32], u64>,
     /// The version of the tokens file last read, whether or not it could be read as one.
     stamp: Option<Stamp>,
+    /// That version was older than [`SETTLE_SECONDS`] when read: a stamp unchanged since means the file is.
+    settled: bool,
+    /// That version could not be read as a tokens file (and it was said).
+    failed: bool,
     /// A write to the log failed: it may end in a broken line, so nothing more is spent until a restart.
     broken: bool,
 }
@@ -456,6 +466,8 @@ impl TokenBook {
             log,
             reserved: HashMap::new(),
             stamp: None,
+            settled: false,
+            failed: false,
             broken: false,
         };
         book.reload()?;
@@ -483,14 +495,18 @@ impl TokenBook {
             }
         };
         let stamp = (
+            meta.dev(),
             meta.ino(),
             meta.len(),
             meta.mtime(),
             meta.mtime_nsec(),
             meta.ctime(),
             meta.ctime_nsec(),
+            meta.mode(),
+            meta.uid(),
         );
-        if self.stamp == Some(stamp) {
+        let changed = self.stamp != Some(stamp);
+        if !changed && self.settled {
             return Ok(());
         }
         let read = owned_file(&self.path).and_then(|()| {
@@ -516,16 +532,25 @@ impl TokenBook {
                 .map_err(shown)?;
             read_issued(&text).map_err(|e| format!("{}: {e}", self.path.display()))
         });
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| {
+                i64::try_from(since.as_secs()).unwrap_or(i64::MAX)
+            });
+        self.settled = now.saturating_sub(meta.mtime().max(meta.ctime())) >= SETTLE_SECONDS;
         match read {
             Ok(issued) => {
                 self.issued = issued;
                 self.stamp = Some(stamp);
+                self.failed = false;
                 Ok(())
             }
             Err(why) => {
-                if self.stamp.is_some() {
+                // Said once for each version that cannot be read.
+                if self.stamp.is_some() && (changed || !self.failed) {
                     self.refuse_all(Some(stamp), &why);
                 }
+                self.failed = true;
                 Err(why)
             }
         }
