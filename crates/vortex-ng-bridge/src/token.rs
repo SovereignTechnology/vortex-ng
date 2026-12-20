@@ -365,8 +365,11 @@ pub struct TokenBook {
     settled: bool,
     /// That version could not be read as a tokens file (and it was said).
     failed: bool,
-    /// A write to the log failed: it may end in a broken line, so nothing more is spent until a restart.
+    /// A write to the log failed and could not be taken back, or the log was moved or replaced: nothing more is
+    /// spent until a restart.
     broken: bool,
+    /// The log failed its checks at the last look (others may write it, or it has another name): said once.
+    log_unfit: bool,
 }
 
 impl TokenBook {
@@ -469,6 +472,7 @@ impl TokenBook {
             settled: false,
             failed: false,
             broken: false,
+            log_unfit: false,
         };
         book.reload()?;
         Ok(book)
@@ -506,10 +510,14 @@ impl TokenBook {
             meta.uid(),
         );
         let changed = self.stamp != Some(stamp);
-        if !changed && self.settled {
+        // The directories are looked at every time, not only when the file changes: one made writable by others
+        // stops every token, and putting it right lets them back. A version that could not be read is read again
+        // at every look, so that a fix to it or around it counts at once.
+        let place = self.path.parent().map_or(Ok(()), trusted_dirs);
+        if place.is_ok() && !changed && self.settled && !self.failed {
             return Ok(());
         }
-        let read = owned_file(&self.path).and_then(|()| {
+        let read = place.and_then(|()| owned_file(&self.path)).and_then(|()| {
             // Read what was checked, through the descriptor: a file swapped in after the check is not read.
             let file = File::open(&self.path).map_err(shown)?;
             let opened = file.metadata().map_err(shown)?;
@@ -591,15 +599,17 @@ impl TokenBook {
         self.log_in_place() && self.left(presented) > 0
     }
 
-    /// Whether the log's name still names the file this book holds locked. A log moved, replaced or restored
-    /// while the bridge runs would take its spends apart from the ones written here: the bridge accepts no token
-    /// until it is restarted, and says so once.
+    /// Whether the log's name still names the file this book holds locked, and that file still passes the checks
+    /// it passed at the start. A log moved, replaced or restored while the bridge runs would take its spends apart
+    /// from the ones written here: the bridge accepts no token until it is restarted. One that others may write, or
+    /// that has another name, takes no spend until that is put right. Each is said once.
     fn log_in_place(&mut self) -> bool {
         if self.broken {
             return false;
         }
         let log = log_path(&self.path);
-        let same = match (self.log.metadata(), std::fs::symlink_metadata(&log)) {
+        let held = self.log.metadata();
+        let same = match (&held, std::fs::symlink_metadata(&log)) {
             (Ok(held), Ok(named)) => (held.dev(), held.ino()) == (named.dev(), named.ino()),
             _ => false,
         };
@@ -610,42 +620,64 @@ impl TokenBook {
                  is restarted",
                 log.display()
             );
+            return false;
         }
-        same
+        let fit = held
+            .map_err(|e| format!("{}: {e}", log.display()))
+            .and_then(|held| owned_meta(&log, &held));
+        match fit {
+            Ok(()) => {
+                self.log_unfit = false;
+                true
+            }
+            Err(why) => {
+                if !self.log_unfit {
+                    eprintln!(
+                        "vortex-ng bridge: {why}: no token is accepted until it is put right"
+                    );
+                }
+                self.log_unfit = true;
+                false
+            }
+        }
     }
 
-    /// Append `line` to the log and sync it. On failure nothing more is spent until a restart, since the log may
-    /// end in a broken line.
+    /// Append `line` to the log and sync it; `false` if it is not there. A line written but not known to be on
+    /// disk would count after a restart for something never answered, so it is taken back: the log is then as it
+    /// was, and later spends and refunds go on. Only a line that cannot be taken back stops every token until a
+    /// restart, since the log may then end in it.
     fn write_log(&mut self, line: &str) -> bool {
         if !self.log_in_place() {
             return false;
         }
-        let written = self.log.metadata().and_then(|meta| {
-            let before = meta.len();
-            self.log
-                .write_all(line.as_bytes())
-                .and_then(|()| self.log.sync_data())
-                .map_err(|e| {
-                    // A line written but not known to be on disk would count after a restart for something
-                    // never answered: it is taken back, if it can be.
-                    let undone = self.log.set_len(before).and_then(|()| self.log.sync_data());
-                    match undone {
-                        Ok(()) => e,
-                        Err(also) => std::io::Error::other(format!(
-                            "{e}; the line could not be taken back: {also}"
-                        )),
-                    }
-                })
-        });
-        if let Err(e) = written {
-            self.broken = true;
-            eprintln!(
-                "vortex-ng bridge: {}.spent: {e}: no token is accepted until the bridge is restarted",
-                self.path.display()
-            );
-            return false;
+        let shown = format!("{}.spent", self.path.display());
+        let before = match self.log.metadata() {
+            Ok(meta) => meta.len(),
+            Err(e) => {
+                eprintln!("vortex-ng bridge: {shown}: {e}: nothing written");
+                return false;
+            }
+        };
+        let Err(e) = self
+            .log
+            .write_all(line.as_bytes())
+            .and_then(|()| self.log.sync_data())
+        else {
+            return true;
+        };
+        match self.log.set_len(before).and_then(|()| self.log.sync_data()) {
+            Ok(()) => {
+                eprintln!("vortex-ng bridge: {shown}: {e}: taken back, so it counts for nothing")
+            }
+            Err(also) => {
+                self.broken = true;
+                eprintln!(
+                    "vortex-ng bridge: {shown}: {e}; the line could not be taken back: {also}: no token is \
+                     accepted until the bridge is restarted"
+                );
+            }
         }
-        true
+        false
     }
 
     /// The hash of `presented`, if it is a token with a session left ([`TokenBook::admits`]): what tells its
@@ -931,6 +963,30 @@ mod tests {
         assert_eq!(text.lines().count(), 2);
         assert!(text.starts_with(&format!("{hash} 5\n")));
         assert_eq!(TokenBook::open(&path, 0).unwrap().left(&a), 3);
+
+        // While a bridge runs, a log others may write or that has a second name, and a directory others may
+        // change, stop every token until they are put right, with neither file touched. Past the time a fresh
+        // change is read again anyway, so that only these checks can tell.
+        let mut book = TokenBook::open(&path, 0).unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(
+            SETTLE_SECONDS.unsigned_abs() + 1,
+        ));
+        assert!(book.admits(&a));
+        std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o622)).unwrap();
+        assert!(!book.admits(&a) && !book.spend(&a, &open_id(10), 1000));
+        std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(book.admits(&a));
+        let second = dir.join("second");
+        std::fs::hard_link(&log, &second).unwrap();
+        assert!(!book.admits(&a));
+        std::fs::remove_file(&second).unwrap();
+        assert!(book.admits(&a));
+        mode(0o777);
+        assert!(!book.admits(&a));
+        mode(0o700);
+        assert!(book.admits(&a) && book.spend(&a, &open_id(10), 1000));
+        assert_eq!(book.left(&a), 2);
+        drop(book);
 
         assert!(mint(&path, 0, 1).is_err() && mint(&path, 1, 0).is_err());
         assert!(mint(&path, 1, MAX_SESSIONS + 1).is_err());
