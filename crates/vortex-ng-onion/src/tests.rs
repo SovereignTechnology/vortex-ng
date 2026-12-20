@@ -223,6 +223,83 @@ async fn an_unlinked_line_comes_from_a_stranger() {
     assert!(matches!(commands.as_slice(), [Command::Hp2(_)]));
 }
 
+/// A tunnel to loopback directories whose task, once both ends are done, waits for `release` before it ends and
+/// closes the channel's stream, as a bridge session's task does while it still carries a line to the relays.
+#[derive(Debug)]
+struct Stalling {
+    release: tokio::sync::watch::Receiver<bool>,
+}
+
+impl Tunnel for Stalling {
+    fn open<'a>(
+        &'a self,
+        directory: &'a Directory,
+        _identity: &'a NickIdentity,
+        _network: &'a str,
+        _route: usize,
+    ) -> TunnelFuture<'a> {
+        Box::pin(async move {
+            let conn = tokio::net::TcpStream::connect((directory.host.as_str(), directory.port))
+                .await
+                .map_err(|e| e.to_string())?;
+            let (ours, theirs) = tokio::io::duplex(4096);
+            let mut release = self.release.clone();
+            tokio::spawn(async move {
+                // Each way copied on its own: the channel's end stays open after the directory's closes, until
+                // the task ends.
+                let (mut from_channel, mut to_channel) = tokio::io::split(theirs);
+                let (mut from_directory, mut to_directory) = conn.into_split();
+                let up = async {
+                    let _ = tokio::io::copy(&mut from_channel, &mut to_directory).await;
+                    let _ = to_directory.shutdown().await;
+                };
+                let down = tokio::io::copy(&mut from_directory, &mut to_channel);
+                let _ = tokio::join!(up, down);
+                let _ = release.wait_for(|go| *go).await;
+            });
+            let stream: BoxedStream = Box::new(ours);
+            Ok(stream)
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_tunneled_publication_keeps_its_place_until_the_tunnel_is_done() {
+    let directory = TestDirectory::start("regtest", None).await;
+    let (release, stalled) = tokio::sync::watch::channel(false);
+    let mut cfg = config(&[&directory], "regtest");
+    cfg.tunnel = Some(Arc::new(Stalling { release: stalled }));
+    let maker = OnionChannel::connect(NickIdentity::generate(), cfg, &Outbound::Direct)
+        .await
+        .unwrap();
+    settled(&[&directory], 1).await;
+    let line = format!("!hp2 {}", "cd".repeat(32));
+    for _ in 0..MAX_UNLINKED {
+        maker.publish_unlinked(&line).await.unwrap();
+    }
+    // Every line reached the directory, and its throwaway nick left; the tunnel's tasks have not ended.
+    let published = || {
+        directory
+            .received()
+            .iter()
+            .filter(|(_, kind, l)| *kind == PUBMSG && l.ends_with(&line))
+            .count()
+    };
+    assert!(eventually(|| published() == MAX_UNLINKED && directory.nicks().len() == 1).await);
+    assert!(maker.publish_unlinked(&line).await.is_err());
+    // Once they end, the places are free again.
+    release.send(true).unwrap();
+    let mut freed = false;
+    for _ in 0..100 {
+        if maker.publish_unlinked(&line).await.is_ok() {
+            freed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert!(freed);
+}
+
 #[tokio::test]
 async fn lines_are_bounded() {
     let long = format!("{}\n", "x".repeat(wire::MAX_RECEIVE_LINE + 10));

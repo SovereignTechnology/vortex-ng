@@ -522,6 +522,12 @@ async fn authenticate_nick(
     Ok(())
 }
 
+/// Read and drop what `reader` brings until its stream closes (or fails).
+async fn until_closed(reader: &mut Reader) {
+    let mut sink = [0u8; 1024];
+    while matches!(reader.read(&mut sink).await, Ok(n) if n > 0) {}
+}
+
 /// Reach `directory` as `identity` and complete the handshake: by a connection of our own, or through `tunnel`
 /// by each of its ways in turn, from one picked at random, until one gets in. Each try gets `timeout`; a way
 /// that fails anywhere before the directory accepts us (a bridge that never answers, a handshake that
@@ -1080,9 +1086,10 @@ impl Channel for OnionChannel {
     // before it starts anywhere, and one full room refuses it everywhere: it goes to every directory, or the
     // caller hears that it went to none.
     // A publication under way when the channel stops still finishes within its time, if the runtime goes on: it
-    // carries a commitment the other makers should learn of either way. Through a bridge, the task's time ends
-    // when the line is handed to the session, whose own task then sends it on and closes: the relay client waits
-    // at most ten seconds for each relay's answer to a frame (and as long for its sign-in, when a relay asks).
+    // carries a commitment the other makers should learn of either way. Through a tunnel, the line written is only
+    // handed over: the tunnel's own task still carries it, and the close, on (a bridge's to the relays). The
+    // place is kept until that task ends and closes the stream, within one time more, so that a way that stalls
+    // after taking the line cannot let more than MAX_UNLINKED publications be under way at once.
     async fn publish_unlinked(&self, line: &str) -> Result<(), ChannelError> {
         // A fresh nick on a way out of its own, for each directory; nothing about it leads back to ours.
         let throwaway = NickIdentity::generate();
@@ -1102,8 +1109,10 @@ impl Channel for OnionChannel {
             .map(SideTasks::take)
             .collect::<Result<Vec<_>, _>>()?;
         for (directory, place) in self.shared.config.directories.iter().zip(places) {
-            // One time for each way to the directory, the line included.
-            let limit = timeout * tries(tunnel.as_deref(), directory) as u32;
+            // One time for each way to the directory, the line included, and one for a tunnel's task to finish.
+            let tunneled = tunnel.is_some();
+            let limit =
+                timeout * (tries(tunnel.as_deref(), directory) + usize::from(tunneled)) as u32;
             let (connector, tunnel, throwaway, public, network, directory) = (
                 Arc::clone(&connector),
                 tunnel.clone(),
@@ -1114,7 +1123,7 @@ impl Channel for OnionChannel {
             );
             let work = async move {
                 // Through each of the tunnel's ways in turn, as the channel's own connection goes.
-                let Ok((_reader, mut writer)) = reach(
+                let Ok((mut reader, mut writer)) = reach(
                     &connector,
                     tunnel.as_deref(),
                     &directory,
@@ -1134,6 +1143,9 @@ impl Channel for OnionChannel {
                     Ok::<(), String>(())
                 };
                 let _ = tokio::time::timeout(timeout, sent).await;
+                if tunneled {
+                    let _ = tokio::time::timeout(timeout, until_closed(&mut reader)).await;
+                }
             };
             place.spawn_within(limit, work);
         }
