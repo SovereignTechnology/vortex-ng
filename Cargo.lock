@@ -5773,6 +5773,7 @@ dependencies = [
  "nostr",
  "nostr-sdk",
  "rustix",
+ "serde_json",
  "tokio",
  "vortex-ng-bridge",
  "vortex-ng-chain",

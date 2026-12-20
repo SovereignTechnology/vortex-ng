@@ -1345,13 +1345,20 @@ pub(crate) fn coinjoin(rest: &[String]) -> Result<(), Failure> {
     }
     // A failed call does not prove the transaction did not get out, so the coins are never simply given
     // back from here: the node could pick one and conflict with it. The hold in `<wallet>.claims` runs out
-    // by itself, and the node's lease is kept (a day, or until the coins are spent).
+    // by itself, and the node's lease is kept (a day, or past the mempool's expiry). If the node does not
+    // take the longer lease, the one it has runs on, and it may offer the coins again sooner.
     let broadcast = chain.broadcast(&tx);
     if let Some(lease) = lease {
-        if broadcast.is_ok() {
-            lease.hold_until_spent();
+        let held = if broadcast.is_ok() {
+            lease.hold_past_mempool_expiry()
         } else {
-            lease.hold_for_a_day();
+            lease.hold_for_a_day()
+        };
+        if let Err(e) = held {
+            eprintln!(
+                "vortex-ng: the node did not extend its lease on the round's coins ({e}): it may offer them \
+                 for another spend within twenty minutes, before the round confirms."
+            );
         }
     }
     let txid = broadcast.map_err(failed)?;

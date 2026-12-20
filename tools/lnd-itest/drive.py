@@ -223,6 +223,11 @@ def scenario(root, core, a, b, lab):
     print(f"A's closed channels: {closed}; tip {core.call('getblockcount')}", flush=True)
     if closed != ["COOPERATIVE_CLOSE", "LOCAL_FORCE_CLOSE"]:
         raise RuntimeError(f"unexpected closes: {closed}")
+    # What A's records say swept each close: the test labels coins by them.
+    for channel in a.cli("closedchannels").get("channels", []):
+        for r in channel.get("resolutions", []):
+            print(f"A's {channel.get('close_type')} resolution: {r.get('resolution_type')} {r.get('outcome')} "
+                  f"swept by {r.get('sweep_txid') or '-'}", flush=True)
     # One channel stays open, so that the node has an anchor reserve to protect.
     lab.open_channel()
 
@@ -241,6 +246,8 @@ def scenario(root, core, a, b, lab):
         "VORTEX_NG_LND_READ_MACAROON": read,
         "VORTEX_NG_LND_NOSIGN_MACAROON": no_sign,
         "VORTEX_NG_LND_OTHER_CERT": f"{b.dir}/tls.cert",
+        # lncli for A, as a JSON list: the test reads the node's leases with it.
+        "VORTEX_NG_LNCLI": json.dumps(a.command()),
     }
 
 
@@ -254,6 +261,11 @@ def main():
         test = subprocess.run(
             ["cargo", "test", "--locked", "-p", "vortex-ng-cli", "--test", "regtest_lnd", "--", "--nocapture"],
             env={**os.environ, **env}, stdin=subprocess.DEVNULL, check=False)
+        if test.returncode:
+            # Which sweeps LND made and which it saw confirmed, to set against the records above.
+            with open(a.log_path, errors="replace") as f:
+                swept = [line for line in f if "sweep" in line.lower() and ("tx" in line.lower())]
+            print("--- LND A's sweep lines:", *swept[-40:], sep="", file=sys.stderr)
         return test.returncode
     except Exception as e:  # pylint: disable=broad-except
         print(f"drive: {e}", file=sys.stderr)
