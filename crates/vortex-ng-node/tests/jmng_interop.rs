@@ -262,6 +262,7 @@ impl Harness {
                 id: directory.id.clone(),
             }],
             admission: Admission::Pow(BRIDGE_POW_BITS),
+            tokens: None,
             limits: Limits::default(),
             relay_outbound: Outbound::Direct,
             directory_outbound: Outbound::Direct,
