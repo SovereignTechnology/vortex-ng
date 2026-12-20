@@ -8,11 +8,14 @@
 //! (the token's hash, the id of the `open` that spent it and that `open`'s date), synced to disk before the bridge
 //! says the session is open ([`TokenBook::charge`]). A session that does not open gives it back, and one charged
 //! whose `opened` surely reached no relay is given back with a line of its own, `<hash> <open id> <date> refund`
-//! ([`TokenBook::refund`]). A restart gives no spent session back, and a copy of an `open` that a relay hands the
-//! restarted bridge spends nothing.
+//! ([`TokenBook::refund`]). A spend whose sync fails is cut from the log again. A restart gives no spent session
+//! back, and a copy of an `open` that a relay hands the restarted bridge spends nothing: a bridge stopped between
+//! a spend and its `opened` keeps the spend, at most one per session opening at that moment.
 //! [`mint`] makes the log with a new tokens file, and neither it nor a bridge goes on without the log once the file
 //! issues tokens, since a lost log would give back every session spent. Either file is refused if anyone but its
-//! owner may write it, or if it has another name (a hard link). One bridge uses a tokens file at a time: it holds
+//! owner may write it, if it belongs to a user other than the bridge's or root, if it has another name (a hard
+//! link), or if a directory above it could be changed by someone else; each is checked through the descriptor
+//! read, so a file swapped in after a check is not used. One bridge uses a tokens file at a time: it holds
 //! a lock on the log while it runs; stop it before moving, replacing or restoring the log, since a log put in its
 //! place while it runs makes it accept no token until it is restarted. A tokens file the running bridge cannot
 //! read as one accepts no token until it is fixed.
@@ -98,7 +101,44 @@ fn sync_dir(path: &Path) -> std::io::Result<()> {
 /// second name (a hard link) would give the file a second log, and so a second bridge.
 fn owned_file(path: &Path) -> Result<(), String> {
     let meta = std::fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    owned_meta(path, &meta)
+    owned_meta(path, &meta)?;
+    match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => trusted_dirs(dir),
+        _ => Ok(()),
+    }
+}
+
+/// Whether `uid` may own a tokens file, its log or a directory above them: the bridge's own user, or root.
+fn trusted_owner(uid: u32) -> bool {
+    uid == 0 || uid == rustix::process::geteuid().as_raw()
+}
+
+/// Refuse a place someone else could change: `dir` and every directory above it must belong to this user or
+/// root, and none may be writable by others unless it is sticky (where only an entry's owner may move it).
+/// Otherwise a file checked here could be swapped for another before it is opened. `dir` is canonical.
+fn trusted_dirs(dir: &Path) -> Result<(), String> {
+    for dir in dir.ancestors().filter(|dir| !dir.as_os_str().is_empty()) {
+        let meta = std::fs::symlink_metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        if !meta.file_type().is_dir() {
+            return Err(format!("{}: not a directory", dir.display()));
+        }
+        if !trusted_owner(meta.uid()) {
+            return Err(format!(
+                "{}: belongs to another user (uid {}): tokens must sit where only you or root can change them",
+                dir.display(),
+                meta.uid()
+            ));
+        }
+        if meta.mode() & 0o022 != 0 && meta.mode() & 0o1000 == 0 {
+            return Err(format!(
+                "{}: others may change what is in it (mode {:03o}); run `chmod go-w {}`",
+                dir.display(),
+                meta.mode() & 0o777,
+                dir.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// [`owned_file`]'s checks, on what is already known of the file at `path`.
@@ -119,6 +159,13 @@ fn owned_meta(path: &Path, meta: &std::fs::Metadata) -> Result<(), String> {
             path.display(),
             meta.mode() & 0o777,
             path.display()
+        ));
+    }
+    if !trusted_owner(meta.uid()) {
+        return Err(format!(
+            "{}: belongs to another user (uid {}); it must be yours or root's",
+            path.display(),
+            meta.uid()
         ));
     }
     Ok(())
@@ -150,6 +197,13 @@ pub fn mint(path: &Path, count: u32, sessions: u32) -> Result<Vec<Token>, String
             "at least one token, each for 1 to {MAX_SESSIONS} sessions"
         ));
     }
+    // Nothing is made in a place someone else could change.
+    let parent = match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    let place = std::fs::canonicalize(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    trusted_dirs(&place)?;
     let mut file = OpenOptions::new()
         .read(true)
         .append(true)
@@ -315,7 +369,7 @@ impl TokenBook {
         owned_file(&canonical)?;
         let log_path = log_path(&canonical);
         let shown = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
-        match std::fs::symlink_metadata(&log_path) {
+        let checked = match std::fs::symlink_metadata(&log_path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Err(format!(
                     "{}: missing: it holds the sessions spent, and without it every one would be given back; \
@@ -324,19 +378,21 @@ impl TokenBook {
                 ));
             }
             Err(e) => return Err(shown(&log_path, e)),
-            Ok(_) => owned_file(&log_path)?,
-        }
+            Ok(meta) => meta,
+        };
+        owned_meta(&log_path, &checked)?;
         let log = OpenOptions::new()
             .read(true)
             .append(true)
             .open(&log_path)
             .map_err(|e| shown(&log_path, e))?;
-        // What was opened must be the file just checked, and still pass: a name changed in between (a link put
-        // in its place) is not read, locked or cut.
+        // What was opened must be the file checked before, and still its name's, and still pass: a name changed
+        // in between (another file or a link put in its place) is not read, locked or cut.
         let opened = log.metadata().map_err(|e| shown(&log_path, e))?;
         owned_meta(&log_path, &opened)?;
         let named = std::fs::symlink_metadata(&log_path).map_err(|e| shown(&log_path, e))?;
-        if (opened.dev(), opened.ino()) != (named.dev(), named.ino()) {
+        let id = |meta: &std::fs::Metadata| (meta.dev(), meta.ino());
+        if id(&opened) != id(&checked) || id(&opened) != id(&named) {
             return Err(format!(
                 "{}: changed while it was opened: not used",
                 log_path.display()
@@ -438,13 +494,26 @@ impl TokenBook {
             return Ok(());
         }
         let read = owned_file(&self.path).and_then(|()| {
-            if meta.len() > MAX_BYTES {
+            // Read what was checked, through the descriptor: a file swapped in after the check is not read.
+            let file = File::open(&self.path).map_err(shown)?;
+            let opened = file.metadata().map_err(shown)?;
+            owned_meta(&self.path, &opened)?;
+            if (opened.dev(), opened.ino()) != (meta.dev(), meta.ino()) {
+                return Err(format!(
+                    "{}: changed while it was read",
+                    self.path.display()
+                ));
+            }
+            if opened.len() > MAX_BYTES {
                 return Err(format!(
                     "{}: too large to be a tokens file",
                     self.path.display()
                 ));
             }
-            let text = std::fs::read_to_string(&self.path).map_err(shown)?;
+            let mut text = String::new();
+            file.take(MAX_BYTES + 1)
+                .read_to_string(&mut text)
+                .map_err(shown)?;
             read_issued(&text).map_err(|e| format!("{}: {e}", self.path.display()))
         });
         match read {
@@ -526,11 +595,24 @@ impl TokenBook {
         if !self.log_in_place() {
             return false;
         }
-        if let Err(e) = self
-            .log
-            .write_all(line.as_bytes())
-            .and_then(|()| self.log.sync_data())
-        {
+        let written = self.log.metadata().and_then(|meta| {
+            let before = meta.len();
+            self.log
+                .write_all(line.as_bytes())
+                .and_then(|()| self.log.sync_data())
+                .map_err(|e| {
+                    // A line written but not known to be on disk would count after a restart for something
+                    // never answered: it is taken back, if it can be.
+                    let undone = self.log.set_len(before).and_then(|()| self.log.sync_data());
+                    match undone {
+                        Ok(()) => e,
+                        Err(also) => std::io::Error::other(format!(
+                            "{e}; the line could not be taken back: {also}"
+                        )),
+                    }
+                })
+        });
+        if let Err(e) = written {
             self.broken = true;
             eprintln!(
                 "vortex-ng bridge: {}.spent: {e}: no token is accepted until the bridge is restarted",
@@ -790,6 +872,24 @@ mod tests {
         std::fs::rename(&log, dir.join("elsewhere")).unwrap();
         assert!(TokenBook::open(&path, 0).unwrap_err().contains("missing"));
         std::fs::rename(dir.join("elsewhere"), &log).unwrap();
+        // So are both, and minting, in a directory others may change: they could swap either file for another.
+        // A sticky one, where only an entry's owner may move it, is not refused.
+        let mode =
+            |bits| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(bits)).unwrap();
+        mode(0o777);
+        assert!(
+            TokenBook::open(&path, 0)
+                .unwrap_err()
+                .contains("others may change what is in it")
+        );
+        assert!(
+            mint(&path, 1, 1)
+                .unwrap_err()
+                .contains("others may change what is in it")
+        );
+        mode(0o1777);
+        drop(TokenBook::open(&path, 0).unwrap());
+        mode(0o700);
 
         // A line still being written is left for later; `mint` drops one a crash cut short.
         let hash = hash_of(&token_bytes(&a).unwrap()).to_lower_hex_string();

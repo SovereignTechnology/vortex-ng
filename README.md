@@ -161,8 +161,9 @@ With `--tokens-file <file>` instead, a session costs one session of a token the 
 1), written to `--out`, a new file only its owner can read, one line per token (the bridge's key and the token)
 to hand to one client. The tokens file keeps only each token's SHA-256 and how many sessions it was issued for;
 a running bridge reads it again when it changes, so new tokens work at once and taking a line out revokes that
-token; a file it cannot read as one (a bad line, writable by others, or with a second name) accepts no token
-until it is fixed, and the bridge says so. A last line without its newline is one `bridge tokens` is still
+token; a file it cannot read as one (a bad line, writable by others, owned by another user, or with a second
+name) accepts no token until it is fixed, and the bridge says so. Both files must sit in a directory, and below
+directories, that only you or root can change (sticky ones like `/tmp` aside). A last line without its newline is one `bridge tokens` is still
 writing: the bridge skips it and goes on, so cutting a line short does not stop the others. The sessions spent go
 in `<tokens-file>.spent`, made with a new tokens file and written to disk before the bridge says a session is
 open, with the id of each `open` spent on, so a restart neither gives a session back nor spends one twice. Keep
@@ -170,7 +171,10 @@ the two together: neither the bridge nor `bridge tokens` goes on with a tokens f
 lost its log, and restoring an older log gives back the sessions spent since. Stop the bridge before moving,
 replacing or restoring the log: one put in its place while it runs makes it accept no token until restarted.
 Only a session that opens costs one: a token's session is held while the bridge reaches the directory, given back
-if it cannot, and given back again (a `refund` line in the log) if no relay took the bridge's `opened`. A refusal
+if it cannot, and given back again (a `refund` line in the log) if every relay refused the bridge's `opened`. It
+stays spent if the bridge does not learn whether `opened` got out (the relays did not answer in time), or stops
+between writing the spend and sending `opened`: a crash costs at most the sessions opening at that moment, and
+the restarted bridge does not answer those `open`s again. A refusal
 costs nothing, though a token gets no answer past sixteen `open`s in a ten-minute window that starts with its
 first, and a token the bridge did not issue or that is spent gets no answer.
 

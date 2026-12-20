@@ -5736,6 +5736,7 @@ dependencies = [
  "futures",
  "nostr",
  "nostr-sdk",
+ "rustix",
  "serde_json",
  "tokio",
  "vortex-ng-channel",
