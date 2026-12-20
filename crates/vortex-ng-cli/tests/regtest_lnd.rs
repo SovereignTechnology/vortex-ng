@@ -215,16 +215,22 @@ async fn a_coinjoin_spends_what_a_close_left_in_an_lnd_wallet() {
                 .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
                 .unwrap()
         };
-        listed["locked_utxos"]
+        // lncli prints the leases as a list, each outpoint as `txid:index`; the RPC's own form is an object with
+        // `locked_utxos`, each outpoint an object. Either is read; anything else is an error, not "no leases".
+        listed
+            .get("locked_utxos")
+            .unwrap_or(&listed)
             .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or_default()
+            .unwrap_or_else(|| panic!("not a list of leases: {listed}"))
             .iter()
             .map(|lease| {
-                let outpoint = OutPoint::new(
-                    Txid::from_str(lease["outpoint"]["txid_str"].as_str().unwrap()).unwrap(),
-                    u32::try_from(number(&lease["outpoint"]["output_index"])).unwrap(),
-                );
+                let outpoint = match &lease["outpoint"] {
+                    serde_json::Value::String(text) => OutPoint::from_str(text).unwrap(),
+                    object => OutPoint::new(
+                        Txid::from_str(object["txid_str"].as_str().unwrap()).unwrap(),
+                        u32::try_from(number(&object["output_index"])).unwrap(),
+                    ),
+                };
                 (outpoint, number(&lease["expiration"]))
             })
             .collect()
