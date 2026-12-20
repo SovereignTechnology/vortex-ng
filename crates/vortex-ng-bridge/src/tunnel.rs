@@ -291,7 +291,8 @@ pub struct Bridges {
     conflicts: Vec<Conflict>,
 }
 
-/// A bridge not used for a directory because it announces another identity (JMP-0005) for it than the one used.
+/// A bridge not used for a directory because it announces another identity (JMP-0005) for it than the one used
+/// (its first `directory` tag for that location; any later one is not read).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Conflict {
     /// The bridge.
@@ -322,7 +323,8 @@ impl Bridges {
 
     /// The same, except that a directory `pins` gives an identity for goes by that one, whichever bridge comes
     /// first: only the bridges that announce it are used for it, and none if no bridge does. (An onion's identity
-    /// follows from its name, so pinning one changes nothing.)
+    /// follows from its name, so pinning one changes nothing.) Only the first `directory` tag an announcement
+    /// gives for a location counts.
     pub fn pinned(
         announcements: &[Announcement],
         pins: &[Directory],
@@ -335,7 +337,14 @@ impl Bridges {
         let mut conflicts = Vec::new();
         for announcement in announcements {
             let mut locations = Vec::new();
+            // Only the first `directory` tag an announcement gives for a location counts, so each bridge is
+            // either used for a directory or left out of it, never both.
+            let mut named: Vec<&str> = Vec::new();
             for announced in &announcement.directories {
+                if named.contains(&announced.location.as_str()) {
+                    continue;
+                }
+                named.push(&announced.location);
                 let Some(mut directory) = Directory::parse(&announced.location)
                     .filter(|d| format!("{}:{}", d.host, d.port) == announced.location)
                 else {

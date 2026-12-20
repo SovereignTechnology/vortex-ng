@@ -1422,6 +1422,19 @@ async fn a_stopped_bridge_leaves_the_directory_to_the_next_and_routes_keep_their
     );
     assert!(unreached.directories().is_empty());
     assert_eq!(unreached.conflicts().len(), 2);
+    // A bridge naming a location twice is read by its first tag: used for it, and not also reported as left out.
+    let mut twice = live.announcement().clone();
+    twice.directories.push(AnnouncedDirectory {
+        location: location(&directory),
+        id: Some("elsewhere.test:5222".into()),
+    });
+    let read_once = Bridges::new(&[twice], Outbound::Direct, 8, step);
+    assert_eq!(read_once.directories(), &[directory.directory()][..]);
+    assert_eq!(
+        vortex_ng_onion::Tunnel::routes(&read_once, &directory.directory()),
+        1
+    );
+    assert!(read_once.conflicts().is_empty());
     // An onion's identity is its name: a pin for one changes nothing.
     let mut onion = odd.clone();
     let onion_location = format!("{}.onion:5222", "b".repeat(56));
