@@ -37,6 +37,13 @@ ignore = [
     { id = "RUSTSEC-2026-0580", reason = "heapless 0.8 via faster-hex: treiber stack (pool) not used" },
     { id = "RUSTSEC-2026-0581", reason = "heapless 0.8 via faster-hex: Deque not used" },
     { id = "RUSTSEC-2026-0582", reason = "heapless 0.8 via faster-hex: IndexMap not used" },
+    # 2026-12-20. curve25519-dalek 4.1.3 reaches us through crypto_box 0.9 (vortex-ng-core's NaCl box) and, with
+    # feature `tor`, arti's tor-llcrypto. The bug is in the AVX-512 backend, which 4.0-4.1.3 compile only on a
+    # nightly rustc (build.rs sets `cfg(nightly)` from the channel); rust-toolchain.toml and CI pin stable 1.98.0.
+    # crypto_box also uses only x-only Montgomery DH plus fixed-base keygen, which the advisory says is unaffected.
+    # The fix is 5.1.0, and crypto_box has no release on dalek 5 (0.10.0-pre.0 pins 5.0.0-pre.1); re-check at
+    # each crypto_box or arti bump and drop this when one takes dalek >= 5.1.
+    { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend compiled only on nightly; toolchain pinned to stable 1.98.0" },
 ]
 
 [licenses]
