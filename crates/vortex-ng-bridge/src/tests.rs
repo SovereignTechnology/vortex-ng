@@ -26,7 +26,7 @@ use crate::frame::{Admission, Body, Close, Frame, MAX_PIECE_COST, pieces};
 use crate::link::{Joiner, Reorder, frame_rumor, open_frame, random_hex, wrap_frame};
 use crate::service::{Bridge, BridgeConfig, Timeouts};
 use crate::token;
-use crate::tunnel::{BridgeTunnel, Bridges, find_announcement};
+use crate::tunnel::{BridgeTunnel, Bridges, Conflict, find_announcement};
 
 const WAIT: Duration = Duration::from_secs(10);
 const NETWORK: &str = "regtest";
@@ -1385,6 +1385,43 @@ async fn a_stopped_bridge_leaves_the_directory_to_the_next_and_routes_keep_their
         vortex_ng_onion::Tunnel::routes(&first, &directory.directory()),
         1
     );
+    // It is said, not left out silently.
+    assert_eq!(
+        first.conflicts(),
+        &[Conflict {
+            bridge: odd.bridge,
+            location: location(&directory),
+            announced: Some("elsewhere.test:5222".into()),
+            used: None,
+            pinned: false,
+        }][..]
+    );
+    // Given with the directory, the identity decides which bridges are used, whatever their order.
+    let mut pin = directory.directory();
+    pin.id = Some("elsewhere.test:5222".into());
+    let pinned = Bridges::pinned(
+        &[live.announcement().clone(), odd.clone()],
+        std::slice::from_ref(&pin),
+        Outbound::Direct,
+        8,
+        step,
+    );
+    assert_eq!(pinned.directories(), std::slice::from_ref(&pin));
+    assert_eq!(vortex_ng_onion::Tunnel::routes(&pinned, &pin), 1);
+    assert_eq!(pinned.conflicts().len(), 1);
+    assert_eq!(pinned.conflicts()[0].bridge, live.announcement().bridge);
+    assert!(pinned.conflicts()[0].pinned);
+    // One no bridge announces leaves the directory unreached.
+    pin.id = Some("nowhere.test:5222".into());
+    let unreached = Bridges::pinned(
+        &[live.announcement().clone(), odd.clone()],
+        std::slice::from_ref(&pin),
+        Outbound::Direct,
+        8,
+        step,
+    );
+    assert!(unreached.directories().is_empty());
+    assert_eq!(unreached.conflicts().len(), 2);
     let other = Bridges::new(
         &[odd, live.announcement().clone()],
         Outbound::Direct,

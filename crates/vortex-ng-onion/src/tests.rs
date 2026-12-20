@@ -324,6 +324,31 @@ async fn lines_are_bounded() {
     assert_eq!(Directory::parse("bad host:1"), None);
 }
 
+#[test]
+fn a_directory_may_be_given_its_identity() {
+    let given = Directory::parse_with_id("127.0.0.1:7000#dir.test:5222").unwrap();
+    assert_eq!(
+        (given.host.as_str(), given.port, given.id.as_deref()),
+        ("127.0.0.1", 7000, Some("dir.test:5222"))
+    );
+    assert_eq!(
+        Directory::parse_with_id("127.0.0.1:7000"),
+        Directory::parse("127.0.0.1:7000")
+    );
+    // An onion's identity is its name; one given for it, an empty one or one with a space is refused.
+    let onion = format!("{}.onion:5222", "a".repeat(56));
+    assert!(Directory::parse(&onion).unwrap().id.is_some());
+    assert_eq!(Directory::parse_with_id(&format!("{onion}#other")), None);
+    assert_eq!(Directory::parse_with_id("127.0.0.1:7000#"), None);
+    assert_eq!(Directory::parse_with_id("127.0.0.1:7000#a b"), None);
+    assert_eq!(
+        Directory::parse_with_id(&format!("127.0.0.1:7000#{}", "i".repeat(256))),
+        None
+    );
+    // `Directory::parse`, which reads announced locations, takes no identity.
+    assert_eq!(Directory::parse("127.0.0.1:7000#dir.test:5222"), None);
+}
+
 /// Wait until `check` holds (connections and forwarding finish in the background).
 async fn eventually(check: impl Fn() -> bool) -> bool {
     for _ in 0..100 {

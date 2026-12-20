@@ -101,7 +101,12 @@ vortex-ng bridge tokens --key-file <file> --tokens-file <file> --out <file> [--c
   content, 4 subscriptions, 32 tags, and no AUTH, payment, restricted writes or proof of work. Use at least three
   relays run by different operators.
   The pool commands (joinstr, another protocol) use their relays as given. A relay named twice is used once.
-- `--directories <host:port[,...]>`: JoinMarket's onion directory nodes.
+- `--directories <host:port[,...]>`: JoinMarket's onion directory nodes. A directory node that is not a v3 onion
+  may be written `host:port#id`, with the identity its nick authentication names (JMP-0005); an onion's follows
+  from its name. A command then authenticates its nick under that identity, `vortex-ng bridge` announces it, and
+  through `--bridge` only the bridges that announce it are used for that node. Without `#id`, the first
+  `--bridge` that announces the node decides its identity; a later one that announces another is not used for
+  it, with a word on stderr.
 - `--bridge <nprofile[,...]>`: one to four bridges (`docs/jmp/jmp-draft-onion-bridge.md`) that carry the onion
   directory channel over Nostr, for a machine that cannot reach Tor. Every directory node is then reached
   through a bridge that announces it, a different one for each connection in turn, and the next one when a

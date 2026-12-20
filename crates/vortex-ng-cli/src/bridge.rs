@@ -209,7 +209,27 @@ pub(crate) async fn tunnel(
     // In the order given, whatever order the lookups ended in.
     found.sort_by_key(|(index, _)| *index);
     let announcements: Vec<Announcement> = found.into_iter().map(|(_, a)| a).collect();
-    let through = Bridges::new(&announcements, outbound.clone(), MAX_POW, STEP).with_tokens(tokens);
+    let through = Bridges::pinned(&announcements, directories, outbound.clone(), MAX_POW, STEP)
+        .with_tokens(tokens);
+    for conflict in through.conflicts() {
+        let named = |id: &Option<String>| {
+            id.as_deref().map_or("no identity".to_string(), |id| {
+                format!("the identity `{id}`")
+            })
+        };
+        let why = if conflict.pinned {
+            "given with `--directories`"
+        } else {
+            "named by an earlier `--bridge`; give one with `--directories host:port#id`"
+        };
+        eprintln!(
+            "vortex-ng: not using bridge {} for the directory node {}: it announces {} for it, not {} ({why})",
+            short_key(&conflict.bridge),
+            conflict.location,
+            named(&conflict.announced),
+            named(&conflict.used),
+        );
+    }
     let reached = through.directories().to_vec();
     let chosen = if directories.is_empty() {
         if reached.len() > crate::market::MAX_DIRECTORIES {
@@ -246,7 +266,12 @@ pub(crate) async fn tunnel(
 
 /// A bridge's key, shortened for messages.
 fn short(address: &BridgeAddress) -> String {
-    let hex = address.bridge.to_hex();
+    short_key(&address.bridge)
+}
+
+/// The same, from the key.
+fn short_key(bridge: &PublicKey) -> String {
+    let hex = bridge.to_hex();
     format!("{}…", &hex[..16])
 }
 
@@ -311,9 +336,10 @@ pub(crate) fn bridge(rest: &[String]) -> Result<(), Failure> {
         Some(given) => {
             let mut parsed = Vec::new();
             for text in given.split(',') {
-                let Some(directory) = Directory::parse(text) else {
+                let Some(directory) = Directory::parse_with_id(text) else {
                     return Err(usage(
-                        "`--directories` is one to sixteen host:port, separated by commas",
+                        "`--directories` is one to sixteen host:port (each with #id for a directory that is not \
+                         a v3 onion and authenticates nicks), separated by commas",
                     ));
                 };
                 let location = format!("{}:{}", directory.host, directory.port);

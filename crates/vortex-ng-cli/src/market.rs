@@ -201,12 +201,14 @@ fn meeting(args: &Args) -> Result<Meeting, Failure> {
     let directories = match args.get("directories") {
         None => Vec::new(),
         Some(given) => {
-            let parsed: Option<Vec<Directory>> = given.split(',').map(Directory::parse).collect();
+            let parsed: Option<Vec<Directory>> =
+                given.split(',').map(Directory::parse_with_id).collect();
             match parsed {
                 Some(list) if !list.is_empty() && list.len() <= MAX_DIRECTORIES => list,
                 _ => {
                     return Err(usage(
-                        "`--directories` is one to sixteen host:port, separated by commas",
+                        "`--directories` is one to sixteen host:port (each with #id for a directory that is not \
+                         a v3 onion and authenticates nicks), separated by commas",
                     ));
                 }
             }

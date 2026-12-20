@@ -288,20 +288,51 @@ pub struct Bridges {
     /// Each bridge, and the locations it is used for.
     ways: Vec<(BridgeTunnel, Vec<String>)>,
     directories: Vec<Directory>,
+    conflicts: Vec<Conflict>,
+}
+
+/// A bridge not used for a directory because it announces another identity (JMP-0005) for it than the one used.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Conflict {
+    /// The bridge.
+    pub bridge: nostr::key::PublicKey,
+    /// The directory's location.
+    pub location: String,
+    /// The identity that bridge announces for it.
+    pub announced: Option<String>,
+    /// The identity used for it.
+    pub used: Option<String>,
+    /// Whether the one used was given ([`Bridges::pinned`]) rather than announced by an earlier bridge.
+    pub pinned: bool,
 }
 
 impl Bridges {
     /// Through the bridges that made `announcements`, as [`BridgeTunnel::new`] says for each. A directory's
     /// identity (JMP-0005) is the one the first announcement naming it gives; a bridge that announces another
-    /// identity for the same location is not used for it, so the route and the identity always go together.
+    /// identity for the same location is not used for it ([`Bridges::conflicts`]), so the route and the
+    /// identity always go together.
     pub fn new(
         announcements: &[Announcement],
         outbound: Outbound,
         max_pow: u8,
         step: Duration,
     ) -> Bridges {
+        Bridges::pinned(announcements, &[], outbound, max_pow, step)
+    }
+
+    /// The same, except that a directory `pins` gives an identity for goes by that one, whichever bridge comes
+    /// first: only the bridges that announce it are used for it, and none if no bridge does. (An onion's identity
+    /// follows from its name, so pinning one changes nothing.)
+    pub fn pinned(
+        announcements: &[Announcement],
+        pins: &[Directory],
+        outbound: Outbound,
+        max_pow: u8,
+        step: Duration,
+    ) -> Bridges {
         let mut ways = Vec::new();
         let mut directories: Vec<Directory> = Vec::new();
+        let mut conflicts = Vec::new();
         for announcement in announcements {
             let mut locations = Vec::new();
             for announced in &announcement.directories {
@@ -314,13 +345,28 @@ impl Bridges {
                 if directory.id.is_none() {
                     directory.id = announced.id.clone();
                 }
-                match directories
-                    .iter()
-                    .find(|d| d.host == directory.host && d.port == directory.port)
+                let here = |d: &&Directory| d.host == directory.host && d.port == directory.port;
+                let pin = pins.iter().find(here).and_then(|p| p.id.clone());
+                let known = directories.iter().find(here).map(|d| d.id.clone());
+                let expected = match (pin, &known) {
+                    (Some(pin), _) => Some((Some(pin), true)),
+                    (None, Some(id)) => Some((id.clone(), false)),
+                    (None, None) => None,
+                };
+                if let Some((used, pinned)) = expected
+                    && used != directory.id
                 {
-                    Some(known) if known.id != directory.id => continue,
-                    Some(_) => {}
-                    None => directories.push(directory),
+                    conflicts.push(Conflict {
+                        bridge: announcement.bridge,
+                        location: announced.location.clone(),
+                        announced: directory.id,
+                        used,
+                        pinned,
+                    });
+                    continue;
+                }
+                if known.is_none() {
+                    directories.push(directory);
                 }
                 if !locations.contains(&announced.location) {
                     locations.push(announced.location.clone());
@@ -331,7 +377,16 @@ impl Bridges {
                 locations,
             ));
         }
-        Bridges { ways, directories }
+        Bridges {
+            ways,
+            directories,
+            conflicts,
+        }
+    }
+
+    /// The bridges left out for a directory because they announce another identity for it, in the order met.
+    pub fn conflicts(&self) -> &[Conflict] {
+        &self.conflicts
     }
 
     /// The same, each bridge `tokens` names paying with its token where it asks for one. A token goes only to
