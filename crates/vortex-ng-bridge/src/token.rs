@@ -17,11 +17,14 @@
 //! link), or if a directory above it could be changed by someone else; each is checked through the descriptor
 //! read, so a file swapped in after a check is not used. These checks see the files as they are now: a log that
 //! others could write at any time may have been opened by them then, and putting its mode right does not take
-//! that back. Treat such a log as changed: restore it from a copy made before, or start a new tokens file.
+//! that back, and neither does copying a backup over it in place (an open descriptor writes the new contents as
+//! well as the old). Treat such a log as changed: with the bridge stopped, restore a copy made before into a new
+//! file only you can read and write, in the same directory, and rename it over the log; or start a new tokens file.
 //!
 //! The spends, refunds and their syncs happen on the bridge's one task, between frames: a disk that stalls stalls
 //! a bridge that asks for tokens, which could not answer rightly without its log anyway. A refund the log does not
-//! take at once is kept and written at a later look; a restart before that leaves that session spent. One bridge uses a tokens file at a time: it holds
+//! take at once is kept and written at a later look; a restart before that leaves that session spent. A tokens
+//! file that is settling, or that cannot be read, is read again at most every [`REREAD_EVERY`]. One bridge uses a tokens file at a time: it holds
 //! a lock on the log while it runs; stop it before moving, replacing or restoring the log, since a log put in its
 //! place while it runs makes it accept no token until it is restarted. A tokens file the running bridge cannot
 //! read as one accepts no token until it is fixed.
@@ -352,6 +355,10 @@ type Stamp = (u64, u64, u64, i64, i64, i64, i64, u32, u32);
 /// kept coarsely, so a change made in the same tick as a read leaves the stamp as it was.
 const SETTLE_SECONDS: i64 = 2;
 
+/// How often a tokens file whose stamp did not change is read again while it settles or cannot be read: anyone who
+/// reaches the bridge can make it look, so the looks that read are bounded.
+const REREAD_EVERY: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// The tokens a bridge accepts, and what each has left.
 #[derive(Debug)]
 pub struct TokenBook {
@@ -371,6 +378,9 @@ pub struct TokenBook {
     settled: bool,
     /// That version could not be read as a tokens file (and it was said).
     failed: bool,
+    /// When the tokens file was last read: one settling or that could not be read is read again at most every
+    /// [`REREAD_EVERY`], however many `open`s come.
+    read_at: Option<std::time::Instant>,
     /// A write to the log failed and could not be taken back, or the log was moved or replaced: nothing more is
     /// spent until a restart.
     broken: bool,
@@ -480,6 +490,7 @@ impl TokenBook {
             stamp: None,
             settled: false,
             failed: false,
+            read_at: None,
             broken: false,
             log_unfit: false,
             owed: Vec::new(),
@@ -524,9 +535,12 @@ impl TokenBook {
         // stops every token, and putting it right lets them back. A version that could not be read is read again
         // at every look, so that a fix to it or around it counts at once.
         let place = self.path.parent().map_or(Ok(()), trusted_dirs);
-        if place.is_ok() && !changed && self.settled && !self.failed {
+        let lately = self.read_at.is_some_and(|at| at.elapsed() < REREAD_EVERY);
+        // Unchanged, and either settled and read as a tokens file, or read too lately to read again yet.
+        if place.is_ok() && !changed && (lately || (self.settled && !self.failed)) {
             return Ok(());
         }
+        self.read_at = Some(std::time::Instant::now());
         let read = place.and_then(|()| owned_file(&self.path)).and_then(|()| {
             // Read what was checked, through the descriptor: a file swapped in after the check is not read.
             let file = File::open(&self.path).map_err(shown)?;
@@ -610,7 +624,7 @@ impl TokenBook {
             return false;
         }
         self.pay_owed();
-        self.left(presented) > 0
+        !self.broken && self.left(presented) > 0
     }
 
     /// Whether the log's name still names the file this book holds locked, and that file still passes the checks
@@ -622,23 +636,21 @@ impl TokenBook {
             return false;
         }
         let log = log_path(&self.path);
-        let held = self.log.metadata();
-        let same = match (&held, std::fs::symlink_metadata(&log)) {
-            (Ok(held), Ok(named)) => (held.dev(), held.ino()) == (named.dev(), named.ino()),
-            _ => false,
+        // Only a log shown to be another file stops every token for good; one that cannot be looked at now is
+        // refused until it can.
+        let fit = match (self.log.metadata(), std::fs::symlink_metadata(&log)) {
+            (Ok(held), Ok(named)) if (held.dev(), held.ino()) != (named.dev(), named.ino()) => {
+                self.broken = true;
+                eprintln!(
+                    "vortex-ng bridge: {}: moved or replaced while the bridge ran: no token is accepted until the \
+                     bridge is restarted",
+                    log.display()
+                );
+                return false;
+            }
+            (Ok(held), Ok(_)) => owned_meta(&log, &held),
+            (Err(e), _) | (_, Err(e)) => Err(format!("{}: {e}", log.display())),
         };
-        if !same {
-            self.broken = true;
-            eprintln!(
-                "vortex-ng bridge: {}: moved or replaced while the bridge ran: no token is accepted until the bridge \
-                 is restarted",
-                log.display()
-            );
-            return false;
-        }
-        let fit = held
-            .map_err(|e| format!("{}: {e}", log.display()))
-            .and_then(|held| owned_meta(&log, &held));
         match fit {
             Ok(()) => {
                 self.log_unfit = false;
@@ -1016,6 +1028,8 @@ mod tests {
         mode(0o777);
         assert!(!book.admits(&a));
         mode(0o700);
+        // Read again at most every REREAD_EVERY, however many look.
+        std::thread::sleep(REREAD_EVERY);
         assert!(book.admits(&a) && book.spend(&a, &open_id(10), 1000));
         assert_eq!(book.left(&a), 2);
         drop(book);

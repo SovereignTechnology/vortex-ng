@@ -170,13 +170,16 @@ open, with the id of each `open` spent on, so a restart neither gives a session 
 the two together: neither the bridge nor `bridge tokens` goes on with a tokens file that issues tokens and has
 lost its log, and restoring an older log gives back the sessions spent since. Stop the bridge before moving,
 replacing or restoring the log: one put in its place while it runs makes it accept no token until restarted. A
-log that others could write, even for a while, may have been opened by them then: restore it from a copy made
-before, or start a new tokens file.
+log that others could write, even for a while, may have been opened by them then, and a descriptor opened then
+writes whatever is put in that file later: with the bridge stopped, restore a copy made before into a new file only
+you can read and write, in the same directory, and rename it over the log (never copy over the log in place); or
+start a new tokens file.
 Only a session that opens costs one: a token's session is held while the bridge reaches the directory, given back
 if it cannot, and given back again (a `refund` line in the log) if every relay refused the bridge's `opened`. It
 stays spent if the bridge does not learn whether `opened` got out (the relays did not answer in time), or stops
-between writing the spend and sending `opened`: a crash costs at most the sessions opening at that moment, and
-the restarted bridge does not answer those `open`s again. A refusal
+between writing the spend and sending `opened`, or stops while a refund it owes is not written yet (a log that
+did not take it then is written to at the next look that finds it fit): a crash costs at most the sessions opening
+at that moment and the refunds still owed, and the restarted bridge does not answer those `open`s again. A refusal
 costs nothing, though a token gets no answer past sixteen `open`s in a ten-minute window that starts with its
 first, and a token the bridge did not issue or that is spent gets no answer.
 
