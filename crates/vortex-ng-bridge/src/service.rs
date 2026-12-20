@@ -631,6 +631,9 @@ impl Hub {
             self.opens.remove(&rumor);
         }
         self.asked.retain(|_, (until, _)| *until >= now);
+        if let Some(book) = self.tokens.as_mut() {
+            book.retry();
+        }
         if self.announced_at.elapsed() >= self.config.timeouts.announce / 2 {
             self.announced_at = Instant::now();
             self.announcement.expires = now + self.config.timeouts.announce.as_secs();

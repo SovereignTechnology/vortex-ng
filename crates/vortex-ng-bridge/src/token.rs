@@ -15,7 +15,13 @@
 //! issues tokens, since a lost log would give back every session spent. Either file is refused if anyone but its
 //! owner may write it, if it belongs to a user other than the bridge's or root, if it has another name (a hard
 //! link), or if a directory above it could be changed by someone else; each is checked through the descriptor
-//! read, so a file swapped in after a check is not used. One bridge uses a tokens file at a time: it holds
+//! read, so a file swapped in after a check is not used. These checks see the files as they are now: a log that
+//! others could write at any time may have been opened by them then, and putting its mode right does not take
+//! that back. Treat such a log as changed: restore it from a copy made before, or start a new tokens file.
+//!
+//! The spends, refunds and their syncs happen on the bridge's one task, between frames: a disk that stalls stalls
+//! a bridge that asks for tokens, which could not answer rightly without its log anyway. A refund the log does not
+//! take at once is kept and written at a later look; a restart before that leaves that session spent. One bridge uses a tokens file at a time: it holds
 //! a lock on the log while it runs; stop it before moving, replacing or restoring the log, since a log put in its
 //! place while it runs makes it accept no token until it is restarted. A tokens file the running bridge cannot
 //! read as one accepts no token until it is fixed.
@@ -370,6 +376,9 @@ pub struct TokenBook {
     broken: bool,
     /// The log failed its checks at the last look (others may write it, or it has another name): said once.
     log_unfit: bool,
+    /// Sessions owed back whose `refund` line the log did not take yet, oldest first: written at the next look
+    /// that finds the log fit, and lost only with the bridge.
+    owed: Vec<Spent>,
 }
 
 impl TokenBook {
@@ -473,6 +482,7 @@ impl TokenBook {
             failed: false,
             broken: false,
             log_unfit: false,
+            owed: Vec::new(),
         };
         book.reload()?;
         Ok(book)
@@ -596,7 +606,11 @@ impl TokenBook {
             return false;
         }
         let _ = self.reload();
-        self.log_in_place() && self.left(presented) > 0
+        if !self.log_in_place() {
+            return false;
+        }
+        self.pay_owed();
+        self.left(presented) > 0
     }
 
     /// Whether the log's name still names the file this book holds locked, and that file still passes the checks
@@ -735,20 +749,38 @@ impl TokenBook {
 
     /// Give back the session `spent`: the client was surely never told it was open. On disk before returning
     /// `true`; the `open` it was spent on still spends nothing again.
+    /// A refund the log does not take now (a write that failed and was taken back, or a log that fails its checks)
+    /// is kept and written at a later look ([`TokenBook::retry`]); `true` once nothing is owed.
     pub fn refund(&mut self, spent: Spent) -> bool {
-        let line = format!(
-            "{} {} {} {REFUND}\n",
-            spent.hash.to_lower_hex_string(),
-            spent.open.to_lower_hex_string(),
-            spent.dated
-        );
-        if !self.write_log(&line) {
-            return false;
+        self.owed.push(spent);
+        self.pay_owed();
+        self.owed.is_empty()
+    }
+
+    /// Write what is owed back, if the log takes it now.
+    pub fn retry(&mut self) {
+        if !self.owed.is_empty() && self.log_in_place() {
+            self.pay_owed();
         }
-        if let Some(count) = self.spent.get_mut(&spent.hash) {
-            *count = count.saturating_sub(1);
+    }
+
+    /// Write the `refund` lines owed, oldest first, until one is not taken.
+    fn pay_owed(&mut self) {
+        while let Some(spent) = self.owed.first() {
+            let line = format!(
+                "{} {} {} {REFUND}\n",
+                spent.hash.to_lower_hex_string(),
+                spent.open.to_lower_hex_string(),
+                spent.dated
+            );
+            if !self.write_log(&line) {
+                return;
+            }
+            let paid = self.owed.remove(0);
+            if let Some(count) = self.spent.get_mut(&paid.hash) {
+                *count = count.saturating_sub(1);
+            }
         }
-        true
     }
 
     /// Hold and spend a session of `presented` at once, for a session that opens as soon as it is paid for.
@@ -1013,8 +1045,15 @@ mod tests {
         let spent = book.charge(second, &open_id(1), 100).unwrap();
         assert_eq!(book.left(a), 1);
         // A session spent on whose `opened` surely went nowhere is given back, on disk; its `open` is still kept,
-        // so a copy of it spends nothing.
-        assert!(book.refund(spent));
+        // so a copy of it spends nothing. A log that does not take the refund now (here, one with a second name)
+        // owes it, and the next look that finds the log fit writes it.
+        let link = dir.join("link");
+        std::fs::hard_link(dir.join("tokens.spent"), &link).unwrap();
+        assert!(!book.refund(spent));
+        book.retry();
+        assert_eq!(book.left(a), 1);
+        std::fs::remove_file(&link).unwrap();
+        book.retry();
         assert_eq!(book.left(a), 2);
         drop(book);
         let mut book = TokenBook::open(&path, 0).unwrap();

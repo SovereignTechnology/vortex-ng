@@ -169,7 +169,9 @@ in `<tokens-file>.spent`, made with a new tokens file and written to disk before
 open, with the id of each `open` spent on, so a restart neither gives a session back nor spends one twice. Keep
 the two together: neither the bridge nor `bridge tokens` goes on with a tokens file that issues tokens and has
 lost its log, and restoring an older log gives back the sessions spent since. Stop the bridge before moving,
-replacing or restoring the log: one put in its place while it runs makes it accept no token until restarted.
+replacing or restoring the log: one put in its place while it runs makes it accept no token until restarted. A
+log that others could write, even for a while, may have been opened by them then: restore it from a copy made
+before, or start a new tokens file.
 Only a session that opens costs one: a token's session is held while the bridge reaches the directory, given back
 if it cannot, and given back again (a `refund` line in the log) if every relay refused the bridge's `opened`. It
 stays spent if the bridge does not learn whether `opened` got out (the relays did not answer in time), or stops
