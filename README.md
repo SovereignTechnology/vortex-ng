@@ -113,7 +113,8 @@ vortex-ng bridge tokens --key-file <file> --tokens-file <file> --out <file> [--c
   `--bridge-tokens <file>`: a file only you can read, one line per bridge with its key and token, as its
   operator hands them out. Each token goes to its own bridge only, and pays for every session through it, so
   that bridge can link all your nicks there (a maker's throwaway `!hp2` nick with its own), and its operator
-  may know whom the token went to. Use bridges that ask for work to keep nicks apart.
+  may know whom the token went to. Bridges that ask for work have no token to link nicks by, though any bridge
+  still sees when each session comes and goes.
 - `--irc <host:port[,...]>`: JoinMarket's IRC pit, as joinmarket-clientserver uses it. IRC uses TLS with
   certificate checks unless the host is an onion (Tor encrypts it) or loopback. `irc://host:port` asks for plain
   text and works on regtest only.
@@ -160,12 +161,16 @@ With `--tokens-file <file>` instead, a session costs one session of a token the 
 1), written to `--out`, a new file only its owner can read, one line per token (the bridge's key and the token)
 to hand to one client. The tokens file keeps only each token's SHA-256 and how many sessions it was issued for;
 a running bridge reads it again when it changes, so new tokens work at once and taking a line out revokes that
-token; a file it cannot read as one (a bad line, or writable by others) accepts no token until it is fixed, and
-the bridge says so. The sessions spent go in `<tokens-file>.spent`, made with the tokens file and written to disk
-before the bridge answers, with the id of each `open` spent on, so a restart neither gives a session back nor
-spends one twice. Keep the two together: a bridge refuses a tokens file without its log, and restoring an older
-log gives back the sessions spent since. Only a session that opens costs one; a refusal costs nothing, and a
-token the bridge did not issue or that is spent gets no answer.
+token; a file it cannot read as one (a bad line, writable by others, or with a second name) accepts no token
+until it is fixed, and the bridge says so. A last line without its newline is one `bridge tokens` is still
+writing: the bridge skips it and goes on, so cutting a line short does not stop the others. The sessions spent go
+in `<tokens-file>.spent`, made with a new tokens file and written to disk before the bridge says a session is
+open, with the id of each `open` spent on, so a restart neither gives a session back nor spends one twice. Keep
+the two together: neither the bridge nor `bridge tokens` goes on with a tokens file that issues tokens and has
+lost its log, and restoring an older log gives back the sessions spent since. Only a session that opens costs
+one: a token's session is held while the bridge reaches the directory and given back if it cannot. A refusal
+costs nothing, though a token gets no answer past sixteen `open`s in ten minutes, and a token the bridge did not
+issue or that is spent gets no answer.
 
 A maker's single nick, and the nick key its private lines carry, link its presence on all its channels, as in
 JoinMarket. A taker's nicks differ per channel, so they cannot be linked from one round to the next; within

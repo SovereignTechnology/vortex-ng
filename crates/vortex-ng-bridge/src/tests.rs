@@ -1637,6 +1637,87 @@ async fn a_token_pays_for_the_sessions_that_open_and_nothing_else_is_answered() 
 }
 
 #[tokio::test]
+async fn a_token_pays_only_once_the_directory_is_reached() {
+    let relay = MockRelay::run().await.unwrap();
+    let url = relay.url().await.to_string();
+    let directory = TestDirectory::start(NETWORK, None).await;
+    // A directory the bridge announces and cannot reach: nothing listens there.
+    let gone = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("127.0.0.1:{}", listener.local_addr().unwrap().port())
+    };
+    let scratch = Scratch::new();
+    let path = scratch.0.join("tokens");
+    let token = token::mint(&path, 1, 1).unwrap().remove(0);
+    let mut config = token_config(&url, &directory, &path);
+    config.directories.push(AnnouncedDirectory {
+        location: gone.clone(),
+        id: None,
+    });
+    let bridge = Bridge::start(config).await.unwrap();
+    let key = bridge.announcement().bridge;
+
+    // Its one session is held while the bridge tries, and given back each time.
+    for _ in 0..2 {
+        let mut raw = Raw::connect(&url, key).await;
+        raw.admission = token.as_str().to_string();
+        assert_eq!(
+            raw.open(&gone, &NickIdentity::generate(), 0).await,
+            Body::Close(Close::Directory)
+        );
+        until("the session ends", || bridge.sessions() == 0).await;
+    }
+    assert_eq!(spent(&path), 0);
+    let mut raw = Raw::connect(&url, key).await;
+    raw.admission = token.as_str().to_string();
+    raw.start(&directory, &NickIdentity::generate()).await;
+    assert_eq!((bridge.sessions(), spent(&path)), (1, 1));
+}
+
+#[tokio::test]
+async fn a_token_makes_only_so_many_opens_at_a_time() {
+    let relay = MockRelay::run().await.unwrap();
+    let url = relay.url().await.to_string();
+    let directory = TestDirectory::start(NETWORK, None).await;
+    let scratch = Scratch::new();
+    let path = scratch.0.join("tokens");
+    let minted = token::mint(&path, 2, 1).unwrap();
+    let bridge = Bridge::start(token_config(&url, &directory, &path))
+        .await
+        .unwrap();
+    let key = bridge.announcement().bridge;
+
+    // Refusals cost a token nothing, but past sixteen `open`s in ten minutes it is not answered.
+    for _ in 0..16 {
+        let mut raw = Raw::connect(&url, key).await;
+        raw.admission = minted[0].as_str().to_string();
+        assert_eq!(
+            raw.open("elsewhere.onion:5222", &NickIdentity::generate(), 0)
+                .await,
+            Body::Close(Close::Refused)
+        );
+    }
+    let mut raw = Raw::connect(&url, key).await;
+    raw.admission = minted[0].as_str().to_string();
+    let identity = NickIdentity::generate();
+    raw.send_open(
+        &location(&directory),
+        &identity,
+        identity.nick(),
+        0,
+        false,
+        unix_now(),
+    )
+    .await;
+    assert!(raw.silence().await, "a seventeenth open was answered");
+    // Another token is not held back by it.
+    let mut raw = Raw::connect(&url, key).await;
+    raw.admission = minted[1].as_str().to_string();
+    raw.start(&directory, &NickIdentity::generate()).await;
+    assert_eq!(spent(&path), 1);
+}
+
+#[tokio::test]
 async fn the_tunnel_pays_only_the_bridge_its_token_is_for() {
     let relay = MockRelay::run().await.unwrap();
     let url = relay.url().await.to_string();

@@ -2,9 +2,10 @@
 //! (`docs/jmp/jmp-draft-onion-bridge.md`, issue #48), and `--bridge`, how the other commands reach the
 //! directories through bridges instead of connections of their own.
 
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -415,6 +416,37 @@ const MAX_MINT: u32 = 10_000;
 /// `--tokens-file` (which the bridge reads, even while it runs) and writing the tokens, one line each with the
 /// bridge's key, to `--out`, a new file only its owner can read. Each line is for one client, who gives it with
 /// `--bridge-tokens`.
+/// Refused unless the key file, the handout, and the tokens file and its log (those that exist) are different
+/// files: a handout written over the tokens file, or a tokens file cut back over the key, would lose them.
+fn distinct(key_file: &str, out: &str, tokens_file: &str) -> Result<(), String> {
+    // The log sits beside the file a tokens file names, as `token::mint` finds it.
+    let mut log = std::fs::canonicalize(tokens_file)
+        .unwrap_or_else(|_| PathBuf::from(tokens_file))
+        .into_os_string();
+    log.push(".spent");
+    let mut seen: Vec<((u64, u64), &str)> = Vec::new();
+    for (path, name) in [
+        (Path::new(key_file), "--key-file"),
+        (Path::new(out), "--out"),
+        (Path::new(tokens_file), "--tokens-file"),
+        (Path::new(&log), "the tokens file's log"),
+    ] {
+        let meta = match std::fs::metadata(path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        };
+        let id = (meta.dev(), meta.ino());
+        if let Some((_, other)) = seen.iter().find(|(seen, _)| *seen == id) {
+            return Err(format!(
+                "{name} and {other} are the same file: nothing was minted"
+            ));
+        }
+        seen.push((id, name));
+    }
+    Ok(())
+}
+
 pub(crate) fn mint(rest: &[String]) -> Result<(), Failure> {
     let args = parse(
         rest,
@@ -442,7 +474,11 @@ pub(crate) fn mint(rest: &[String]) -> Result<(), Failure> {
         .mode(0o600)
         .open(out)
         .map_err(|e| failed(format!("{out}: {e}")))?;
-    let minted = match token::mint(std::path::Path::new(tokens_file), count, sessions) {
+    if let Err(why) = distinct(key_file, out, tokens_file) {
+        let _ = std::fs::remove_file(out);
+        return Err(failed(why));
+    }
+    let minted = match token::mint(Path::new(tokens_file), count, sessions) {
         Ok(minted) => minted,
         Err(why) => {
             let _ = std::fs::remove_file(out);
@@ -456,8 +492,14 @@ pub(crate) fn mint(rest: &[String]) -> Result<(), Failure> {
         lines.push_str(token.as_str());
         lines.push('\n');
     }
+    // The handout's name too must survive a crash: its directory is synced as well as the file.
+    let dir = Path::new(out)
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     file.write_all(lines.as_bytes())
         .and_then(|()| file.sync_all())
+        .and_then(|()| File::open(dir)?.sync_all())
         .map_err(|e| {
             failed(format!(
                 "{out}: {e}: the tokens were added to {tokens_file} but not written out; mint others"
@@ -609,6 +651,49 @@ mod tests {
             Err(Failure::Failed(why)) => assert!(why.contains("not a bridge key"), "{why}"),
             _ => panic!("a file that holds no key was taken"),
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn tokens_are_minted_only_into_files_that_are_not_one() {
+        let dir = std::env::temp_dir().join(format!(
+            "vortex-ng-bridge-mint-{}",
+            vortex_ng_core::tx::random_u64()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let name = |file: &str| dir.join(file).to_str().unwrap().to_string();
+        let (key, tokens, out) = (name("bridge.key"), name("tokens"), name("handout"));
+        ok(bridge_key(&key));
+        // A key without a newline at its end, as one written by hand may be.
+        let written = std::fs::read_to_string(&key).unwrap();
+        std::fs::write(&key, written.trim_end()).unwrap();
+        let key_text = std::fs::read_to_string(&key).unwrap();
+        let minting = |key: &str, tokens: &str, out: &str| {
+            let given: Vec<String> = ["--key-file", key, "--tokens-file", tokens, "--out", out]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+            mint(&given)
+        };
+        let same_file = |minted: Result<(), Failure>| match minted {
+            Err(Failure::Failed(why)) => assert!(why.contains("same file"), "{why}"),
+            _ => panic!("minted into a file named twice"),
+        };
+        // The tokens file named as the key: the key is left as it was, and no handout.
+        same_file(minting(&key, &key, &out));
+        assert_eq!(std::fs::read_to_string(&key).unwrap(), key_text);
+        assert!(!Path::new(&out).exists());
+        // The handout named as the tokens file, or as its log: neither is made.
+        same_file(minting(&key, &tokens, &tokens));
+        assert!(!Path::new(&tokens).exists());
+        same_file(minting(&key, &tokens, &format!("{tokens}.spent")));
+        assert!(!Path::new(&tokens).exists() && !Path::new(&format!("{tokens}.spent")).exists());
+        // Four files: one token, in the tokens file as a hash and in the handout with the bridge's key.
+        assert!(minting(&key, &tokens, &out).is_ok());
+        assert_eq!(std::fs::read_to_string(&tokens).unwrap().lines().count(), 1);
+        let handout = std::fs::read_to_string(&out).unwrap();
+        assert_eq!(handout.lines().count(), 1);
+        assert!(handout.starts_with("npub1"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

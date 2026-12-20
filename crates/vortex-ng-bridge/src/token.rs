@@ -3,13 +3,16 @@
 //!
 //! A token is 32 random bytes, written as 64 lower-case hex characters. The bridge never keeps a token, only its
 //! SHA-256 and how many sessions it was issued for, one `<hash> <sessions>` line each in a tokens file ([`mint`]
-//! adds to it). Each session a token pays for is spent in a log beside the file, `<tokens file>.spent`, one line
-//! per session (the token's hash, the id of the `open` that spent it and that `open`'s date), synced to disk before
-//! the bridge answers: a restart gives no session back, and a copy of an `open` that a relay hands the restarted
-//! bridge spends nothing. [`mint`] makes the log with the file, and a bridge refuses a tokens file whose log is
-//! missing, since a lost log would give back every session spent; it also refuses either file if anyone but its
-//! owner may write it. One bridge uses a tokens file at a time: it holds a lock on the log while it runs. A tokens
-//! file the running bridge cannot read as one accepts no token until it is fixed.
+//! adds to it). A session being opened holds one of its token's sessions ([`TokenBook::reserve`]); once the bridge
+//! has reached the directory, it is spent in a log beside the file, `<tokens file>.spent`, one line per session
+//! (the token's hash, the id of the `open` that spent it and that `open`'s date), synced to disk before the bridge
+//! says the session is open ([`TokenBook::charge`]). A session that does not open gives it back. A restart gives
+//! no spent session back, and a copy of an `open` that a relay hands the restarted bridge spends nothing.
+//! [`mint`] makes the log with a new tokens file, and neither it nor a bridge goes on without the log once the file
+//! issues tokens, since a lost log would give back every session spent. Either file is refused if anyone but its
+//! owner may write it, or if it has another name (a hard link). One bridge uses a tokens file at a time: it holds
+//! a lock on the log while it runs. A tokens file the running bridge cannot read as one accepts no token until it
+//! is fixed.
 //!
 //! A token is a bearer secret. It links every session it pays for at the bridge, and the operator knows whom they
 //! gave it to: a client's sessions through a bridge that asks for tokens are linked there, to each other and maybe
@@ -88,11 +91,19 @@ fn sync_dir(path: &Path) -> std::io::Result<()> {
     File::open(dir)?.sync_all()
 }
 
-/// Refused unless `path` is a regular file, not a link, that only its owner may write.
+/// Refused unless `path` is a regular file, not a link, with no other name, that only its owner may write. A
+/// second name (a hard link) would give the file a second log, and so a second bridge.
 fn owned_file(path: &Path) -> Result<(), String> {
     let meta = std::fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if !meta.file_type().is_file() {
         return Err(format!("{}: not a regular file", path.display()));
+    }
+    if meta.nlink() != 1 {
+        return Err(format!(
+            "{}: has {} names (hard links); give it one",
+            path.display(),
+            meta.nlink()
+        ));
     }
     if meta.mode() & 0o022 != 0 {
         return Err(format!(
@@ -105,9 +116,25 @@ fn owned_file(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether `tail`, the end of a tokens file after its last newline, is what a crash leaves of a line being added:
+/// the start of `<sha-256 hex> <sessions>`.
+fn unfinished_line(tail: &str) -> bool {
+    let lower_hex = |text: &str| text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    match tail.split_once(' ') {
+        None => tail.len() <= TOKEN_HEX && lower_hex(tail),
+        Some((hash, sessions)) => {
+            hash.len() == TOKEN_HEX
+                && lower_hex(hash)
+                && sessions.len() <= MAX_SESSIONS.to_string().len()
+                && sessions.bytes().all(|b| b.is_ascii_digit())
+        }
+    }
+}
+
 /// Make `count` new tokens, each good for `sessions` sessions, and add their hashes to the tokens file `path`
 /// (made with its log, readable by its owner only, if there is none). The tokens themselves are returned, to hand
-/// out, and kept nowhere. A running bridge takes them up at the next `open`.
+/// out, and kept nowhere. A running bridge takes them up at the next `open`. Nothing is changed for a file that
+/// does not read as a tokens file, or that issues tokens and has lost its log.
 pub fn mint(path: &Path, count: u32, sessions: u32) -> Result<Vec<Token>, String> {
     let shown = |e: std::io::Error| format!("{}: {e}", path.display());
     if count == 0 || sessions == 0 || sessions > MAX_SESSIONS {
@@ -126,23 +153,47 @@ pub fn mint(path: &Path, count: u32, sessions: u32) -> Result<Vec<Token>, String
     file.lock().map_err(shown)?;
     let canonical = std::fs::canonicalize(path).map_err(shown)?;
     owned_file(&canonical)?;
+    if file.metadata().map_err(shown)?.len() > MAX_BYTES {
+        return Err(format!("{}: too large to be a tokens file", path.display()));
+    }
     let mut text = String::new();
     file.read_to_string(&mut text).map_err(shown)?;
-    // A last line without its newline was cut short by a crash before it was synced, so never handed out: it goes.
+    let issued = read_issued(&text).map_err(|e| format!("{}: {e}", path.display()))?;
     let whole = text.rfind('\n').map_or(0, |end| end + 1);
+    if !unfinished_line(&text[whole..]) {
+        return Err(format!(
+            "{}: ends in a line that is not a token's (`<sha-256 hex> <sessions>`) and has no newline: not changed",
+            path.display()
+        ));
+    }
+    let log = log_path(&canonical);
+    match std::fs::symlink_metadata(&log) {
+        Ok(_) => owned_file(&log)?,
+        // A new tokens file gets its log; one that issues tokens never gets a new, empty one.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && issued.is_empty() => {
+            OpenOptions::new()
+                .append(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&log)
+                .map_err(|e| format!("{}: {e}", log.display()))?;
+            owned_file(&log)?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(format!(
+                "{}: missing, while {} issues tokens: it holds the sessions they spent, and a new one would give \
+                 every one back; restore it, or start a new tokens file. Nothing was changed",
+                log.display(),
+                path.display()
+            ));
+        }
+        Err(e) => return Err(format!("{}: {e}", log.display())),
+    }
+    // A last line without its newline was cut short by a crash before it was synced, so never handed out: it goes.
     if whole < text.len() {
         file.set_len(whole as u64).map_err(shown)?;
         text.truncate(whole);
     }
-    read_issued(&text).map_err(|e| format!("{}: {e}", path.display()))?;
-    let log = log_path(&canonical);
-    OpenOptions::new()
-        .append(true)
-        .create(true)
-        .mode(0o600)
-        .open(&log)
-        .map_err(|e| format!("{}: {e}", log.display()))?;
-    owned_file(&log)?;
     let mut tokens = Vec::new();
     let mut lines = Zeroizing::new(String::new());
     for _ in 0..count {
@@ -160,6 +211,16 @@ pub fn mint(path: &Path, count: u32, sessions: u32) -> Result<Vec<Token>, String
     file.write_all(lines.as_bytes()).map_err(shown)?;
     file.sync_all().map_err(shown)?;
     sync_dir(&canonical).map_err(shown)?;
+    // They count only if this is still the file a bridge reads by that name: one put in its place meanwhile (to
+    // revoke tokens, say) does not have them.
+    let written = file.metadata().map_err(shown)?;
+    let named = std::fs::metadata(&canonical).map_err(shown)?;
+    if (written.dev(), written.ino()) != (named.dev(), named.ino()) {
+        return Err(format!(
+            "{}: replaced while these tokens were minted, so they were not issued: mint them again",
+            path.display()
+        ));
+    }
     Ok(tokens)
 }
 
@@ -219,6 +280,8 @@ pub struct TokenBook {
     recent: Vec<([u8; 32], u64)>,
     /// The log, open for appending and locked while the book lives.
     log: File,
+    /// Sessions held for sessions being opened, per token: not spent yet, but not to be had either.
+    reserved: HashMap<[u8; 32], u64>,
     /// The version of the tokens file last read, whether or not it could be read as one.
     stamp: Option<Stamp>,
     /// A write to the log failed: it may end in a broken line, so nothing more is spent until a restart.
@@ -246,7 +309,7 @@ impl TokenBook {
             Err(e) => return Err(shown(&log_path, e)),
             Ok(_) => owned_file(&log_path)?,
         }
-        let mut log = OpenOptions::new()
+        let log = OpenOptions::new()
             .read(true)
             .append(true)
             .open(&log_path)
@@ -266,7 +329,8 @@ impl TokenBook {
         let mut recent = Vec::new();
         let mut reader = BufReader::new(&log);
         let mut line = Vec::new();
-        let mut ends_whole = true;
+        // How far the log was read, and up to where its lines are whole.
+        let (mut read_to, mut whole_to) = (0u64, 0u64);
         loop {
             line.clear();
             let read = reader
@@ -277,7 +341,10 @@ impl TokenBook {
             if read == 0 {
                 break;
             }
-            ends_whole = line.last() == Some(&b'\n');
+            read_to += read as u64;
+            if line.last() == Some(&b'\n') {
+                whole_to = read_to;
+            }
             // A spend cut short by a crash was never answered: its line counts for nothing.
             if let Some((hash, open, dated)) = read_spend(&line) {
                 *spent.entry(hash).or_default() += 1;
@@ -286,9 +353,9 @@ impl TokenBook {
                 }
             }
         }
-        // The next spend starts on a line of its own.
-        if !ends_whole {
-            log.write_all(b"\n")
+        // A spend cut short goes, so that no later reading takes it for whole, and the next starts a line.
+        if whole_to < read_to {
+            log.set_len(whole_to)
                 .and_then(|()| log.sync_data())
                 .map_err(|e| shown(&log_path, e))?;
         }
@@ -298,6 +365,7 @@ impl TokenBook {
             spent,
             recent,
             log,
+            reserved: HashMap::new(),
             stamp: None,
             broken: false,
         };
@@ -369,14 +437,20 @@ impl TokenBook {
     }
 
     /// How many sessions `presented` has left, as of when the tokens file was last read: none for anything that
-    /// is not a token it issues.
+    /// is not a token it issues. A session reserved is not left.
     pub fn left(&self, presented: &str) -> u64 {
         let Some(bytes) = token_bytes(presented) else {
             return 0;
         };
         let hash = hash_of(&bytes);
-        let issued = self.issued.get(&hash).copied().unwrap_or(0);
-        issued.saturating_sub(self.spent.get(&hash).copied().unwrap_or(0))
+        self.unspent(&hash)
+            .saturating_sub(self.reserved.get(&hash).copied().unwrap_or(0))
+    }
+
+    /// Sessions issued to the token whose hash is `hash` and not spent, reserved ones included.
+    fn unspent(&self, hash: &[u8; 32]) -> u64 {
+        let issued = self.issued.get(hash).copied().unwrap_or(0);
+        issued.saturating_sub(self.spent.get(hash).copied().unwrap_or(0))
     }
 
     /// Whether `presented` is a token with a session left, spending nothing. The tokens file is read again first
@@ -390,17 +464,43 @@ impl TokenBook {
         self.left(presented) > 0
     }
 
-    /// Spend one session of `presented` on the `open` whose id is `open`, dated `dated`: on disk before returning
-    /// `true`. `false`, spending nothing, for anything [`TokenBook::admits`] would refuse, or when the spend cannot
-    /// be written.
-    pub fn spend(&mut self, presented: &str, open: &[u8; 32], dated: u64) -> bool {
+    /// The hash of `presented`, if it is a token with a session left ([`TokenBook::admits`]): what tells its
+    /// `open`s apart from other tokens' without keeping the token.
+    pub fn holder(&mut self, presented: &str) -> Option<[u8; 32]> {
         if !self.admits(presented) {
+            return None;
+        }
+        token_bytes(presented).map(|bytes| hash_of(&bytes))
+    }
+
+    /// Hold one session of `presented` for a session being opened, if it has one left ([`TokenBook::admits`]).
+    /// Nothing is written: until [`TokenBook::charge`], a restart gives it back.
+    pub fn reserve(&mut self, presented: &str) -> Option<Held> {
+        let hash = self.holder(presented)?;
+        *self.reserved.entry(hash).or_default() += 1;
+        Some(Held(hash))
+    }
+
+    /// Give back the session `held`: the session it was held for did not open.
+    pub fn release(&mut self, held: Held) {
+        if let Some(count) = self.reserved.get_mut(&held.0) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.reserved.remove(&held.0);
+            }
+        }
+    }
+
+    /// Spend the session `held` on the `open` whose id is `open`, dated `dated`: on disk before returning `true`.
+    /// `false`, giving it back, when the token was taken out of the tokens file since it was held, or when the
+    /// spend cannot be written.
+    pub fn charge(&mut self, held: Held, open: &[u8; 32], dated: u64) -> bool {
+        let hash = held.0;
+        self.release(held);
+        let _ = self.reload();
+        if self.broken || self.unspent(&hash) == 0 {
             return false;
         }
-        let Some(bytes) = token_bytes(presented) else {
-            return false;
-        };
-        let hash = hash_of(&bytes);
         let line = format!(
             "{} {} {dated}\n",
             hash.to_lower_hex_string(),
@@ -421,7 +521,18 @@ impl TokenBook {
         *self.spent.entry(hash).or_default() += 1;
         true
     }
+
+    /// Hold and spend a session of `presented` at once, for a session that opens as soon as it is paid for.
+    pub fn spend(&mut self, presented: &str, open: &[u8; 32], dated: u64) -> bool {
+        self.reserve(presented)
+            .is_some_and(|held| self.charge(held, open, dated))
+    }
 }
+
+/// One session of a token, held by [`TokenBook::reserve`] until [`TokenBook::charge`] spends it or
+/// [`TokenBook::release`] gives it back. Neither copied nor cloned, so it is settled once.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Held([u8; 32]);
 
 #[cfg(test)]
 mod tests {
@@ -545,12 +656,20 @@ mod tests {
         assert!(book.admits(&b));
         drop(book);
 
-        // A spend cut short by a crash counts for nothing, and the next spend is a line of its own.
-        let mut cut = std::fs::read_to_string(&log).unwrap();
-        cut.push_str("0123");
-        std::fs::write(&log, &cut).unwrap();
+        // A spend cut short by a crash counts for nothing, even one cut just before its newline, at this start or
+        // any later one; and the next spend is a line of its own.
+        let whole = std::fs::read_to_string(&log).unwrap();
+        let b_hash = hash_of(&token_bytes(&b).unwrap()).to_lower_hex_string();
+        for cut in [
+            "0123".to_string(),
+            format!("{b_hash} {} 850", open_id(9).to_lower_hex_string()),
+        ] {
+            std::fs::write(&log, format!("{whole}{cut}")).unwrap();
+            assert_eq!(TokenBook::open(&path, 0).unwrap().left(&b), 1);
+            assert_eq!(std::fs::read_to_string(&log).unwrap(), whole);
+            assert_eq!(TokenBook::open(&path, 0).unwrap().left(&b), 1);
+        }
         let mut book = TokenBook::open(&path, 0).unwrap();
-        assert_eq!(book.left(&b), 1);
         assert!(book.spend(&b, &open_id(8), 800));
         drop(book);
         let book = TokenBook::open(&path, 0).unwrap();
@@ -590,6 +709,87 @@ mod tests {
 
         assert!(mint(&path, 0, 1).is_err() && mint(&path, 1, 0).is_err());
         assert!(mint(&path, 1, MAX_SESSIONS + 1).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_session_is_held_while_it_opens_and_spent_only_once_it_does() {
+        let dir = scratch();
+        let path = dir.join("tokens");
+        let token = mint(&path, 1, 2).unwrap().remove(0);
+        let a = token.as_str();
+        let mut book = TokenBook::open(&path, 0).unwrap();
+        let first = book.reserve(a).unwrap();
+        let second = book.reserve(a).unwrap();
+        assert_eq!(book.left(a), 0);
+        assert!(
+            book.reserve(a).is_none() && !book.admits(a),
+            "both sessions held"
+        );
+        // A session that does not open gives its hold back; one that opens is spent, on disk.
+        book.release(first);
+        assert_eq!(book.left(a), 1);
+        assert!(book.charge(second, &open_id(1), 100));
+        assert_eq!(book.left(a), 1);
+        drop(book);
+        let mut book = TokenBook::open(&path, 0).unwrap();
+        assert_eq!(book.left(a), 1);
+        // A hold not charged when the bridge stops is not spent.
+        let _held = book.reserve(a).unwrap();
+        drop(book);
+        let mut book = TokenBook::open(&path, 0).unwrap();
+        assert_eq!(book.left(a), 1);
+        // A token taken out of the file while its session was held is not charged.
+        let held = book.reserve(a).unwrap();
+        std::fs::write(&path, "").unwrap();
+        assert!(!book.charge(held, &open_id(2), 200));
+        drop(book);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn mint_changes_nothing_it_cannot_add_to_safely() {
+        let dir = scratch();
+        let path = dir.join("tokens");
+        let log = dir.join("tokens.spent");
+        mint(&path, 1, 1).unwrap();
+        let before = std::fs::read_to_string(&path).unwrap();
+        // A tokens file that issues tokens and lost its log gets no new, empty one.
+        std::fs::rename(&log, dir.join("lost")).unwrap();
+        let refused = mint(&path, 1, 1).unwrap_err();
+        assert!(refused.contains("missing"), "{refused}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        assert!(!log.exists());
+        std::fs::rename(dir.join("lost"), &log).unwrap();
+        // A last line that a crash could not have left, such as a key with no newline, is not cut off.
+        for tail in [
+            "nsec1qqqq",
+            "ABCD",
+            &format!("{} 1x", "ab".repeat(32)),
+            "abcd 1",
+        ] {
+            std::fs::write(&path, format!("{before}{tail}")).unwrap();
+            let refused = mint(&path, 1, 1).unwrap_err();
+            assert!(refused.contains("not changed"), "{tail}: {refused}");
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                format!("{before}{tail}")
+            );
+        }
+        std::fs::write(&path, &before).unwrap();
+        // A second name for either file would give a second bridge: both are refused while it has one.
+        for file in [&path, &log] {
+            let second = dir.join("second");
+            std::fs::hard_link(file, &second).unwrap();
+            let refused = mint(&path, 1, 1).unwrap_err();
+            assert!(refused.contains("hard links"), "{refused}");
+            let refused = TokenBook::open(&path, 0).unwrap_err();
+            assert!(refused.contains("hard links"), "{refused}");
+            std::fs::remove_file(&second).unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        mint(&path, 1, 1).unwrap();
+        TokenBook::open(&path, 0).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

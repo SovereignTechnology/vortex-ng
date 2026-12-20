@@ -12,7 +12,7 @@ use nostr::prelude::{Event, EventId, Filter, Keys, Kind, Timestamp};
 use nostr_sdk::prelude::{Client, ClientNotification};
 use serde_json::Value;
 use tokio::io::{AsyncWrite, BufReader};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use vortex_ng_channel::socks::{NickPath, Outbound};
 use vortex_ng_nostr::client::{relay_client, unix_now};
@@ -30,7 +30,7 @@ use crate::link::{
     Bucket, Joiner, Received, Reorder, frame_rumor, open_frame, read_wire_line, wrap_frame,
     write_wire_line,
 };
-use crate::token::TokenBook;
+use crate::token::{Held, TokenBook};
 
 /// Frames waiting for one session's task (at most 20,000 bytes each).
 const SESSION_INBOX: usize = 64;
@@ -41,6 +41,9 @@ const SEEN_CAP: usize = 100_000;
 const OPEN_SKEW: u64 = 300;
 /// Paid `open`s remembered; while this many are, the bridge takes no new one.
 const OPENS_CAP: usize = 100_000;
+/// With token admission, the `open`s one token may make in twice [`OPEN_SKEW`], whatever their answer: a refusal
+/// costs a token nothing, so this keeps one token from filling the `open`s remembered.
+const OPENS_PER_TOKEN: u32 = 16;
 /// Answers to `open` on their way to the relays at once; past this one is dropped.
 const REPLIES_IN_FLIGHT: usize = 32;
 /// How long one write to the directory, or one frame to the relays, may take.
@@ -216,6 +219,7 @@ impl Bridge {
         }
         let live = Arc::new(AtomicUsize::new(0));
         let (ended_tx, ended) = mpsc::channel(64);
+        let (charge_tx, charges) = mpsc::channel(64);
         let public_per_min = config.limits.public_per_min;
         let mut opens = HashSet::new();
         let mut opens_by_expiry = BTreeSet::new();
@@ -242,10 +246,12 @@ impl Bridge {
             public: Arc::new(Mutex::new(Bucket::new(public_per_min))),
             live: Arc::clone(&live),
             ended_tx,
+            charge_tx,
+            asked: HashMap::new(),
             announcement: announcement.clone(),
             announced_at: Instant::now(),
         };
-        let task = tokio::spawn(hub.run(ended));
+        let task = tokio::spawn(hub.run(ended, charges));
         Ok(Bridge {
             task,
             live,
@@ -271,7 +277,13 @@ struct Live {
     frames: mpsc::Sender<Frame>,
     nick: String,
     directory: usize,
+    /// With token admission, the session held for it until the directory is reached: the hold, and the id and
+    /// date of the `open` to spend it on.
+    held: Option<(Held, [u8; 32], u64)>,
 }
+
+/// A session that reached its directory asks the hub to spend what it holds; `true` once that is on disk.
+type Charge = (SessionKey, oneshot::Sender<bool>);
 
 /// The bridge's main task: one relay connection, every session's state.
 struct Hub {
@@ -298,6 +310,9 @@ struct Hub {
     public: Arc<Mutex<Bucket>>,
     live: Arc<AtomicUsize>,
     ended_tx: mpsc::Sender<SessionKey>,
+    charge_tx: mpsc::Sender<Charge>,
+    /// With token admission, per token (by its hash): when its window of `open`s ends, and how many it made.
+    asked: HashMap<[u8; 32], (u64, u32)>,
     announcement: Announcement,
     announced_at: Instant,
 }
@@ -330,7 +345,11 @@ async fn send_frame(
 }
 
 impl Hub {
-    async fn run(mut self, mut ended: mpsc::Receiver<SessionKey>) {
+    async fn run(
+        mut self,
+        mut ended: mpsc::Receiver<SessionKey>,
+        mut charges: mpsc::Receiver<Charge>,
+    ) {
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         loop {
             tokio::select! {
@@ -342,6 +361,11 @@ impl Hub {
                 key = ended.recv() => {
                     if let Some(key) = key {
                         self.end(&key);
+                    }
+                }
+                charge = charges.recv() => {
+                    if let Some((key, answer)) = charge {
+                        let _ = answer.send(self.charge(&key));
                     }
                 }
                 _ = tick.tick() => self.upkeep().await,
@@ -412,21 +436,36 @@ impl Hub {
             return;
         }
         // A token is checked here and spent only on a session that opens.
-        let paid = match self.config.admission {
-            Admission::Pow(bits) => admission == "pow" && work(&received.rumor) >= bits,
-            Admission::None => true,
-            Admission::Token => self
-                .tokens
-                .as_mut()
-                .is_some_and(|book| book.admits(admission)),
+        let (paid, holder) = match self.config.admission {
+            Admission::Pow(bits) => (admission == "pow" && work(&received.rumor) >= bits, None),
+            Admission::None => (true, None),
+            Admission::Token => {
+                match self.tokens.as_mut().and_then(|book| book.holder(admission)) {
+                    Some(hash) => (true, Some(hash)),
+                    None => (false, None),
+                }
+            }
         };
         if !paid {
             return;
         }
         let rumor = received.rumor.compute_id();
-        if !self.opens.insert(rumor) {
+        if self.opens.contains(&rumor) {
             return;
         }
+        // Refusals cost a token nothing, so each token makes only so many `open`s at a time.
+        if let Some(hash) = holder {
+            let now = unix_now();
+            let (until, made) = self.asked.entry(hash).or_insert((0, 0));
+            if now > *until {
+                (*until, *made) = (now + 2 * OPEN_SKEW, 0);
+            }
+            if *made >= OPENS_PER_TOKEN {
+                return;
+            }
+            *made += 1;
+        }
+        self.opens.insert(rumor);
         self.opens_by_expiry.insert((dated + OPEN_SKEW, rumor));
         let mut set = relays.clone();
         set.sort();
@@ -466,13 +505,17 @@ impl Hub {
             self.reply(key.0, set, key.1, Body::Close(close));
             return;
         }
-        // A refusal costs a token nothing (the bridge holds nothing for it, and the client may try again); the
-        // session costs it one, spent on disk before anything is answered.
-        if let Some(book) = self.tokens.as_mut()
-            && !book.spend(admission, rumor.as_bytes(), dated)
-        {
-            return;
-        }
+        // A refusal costs a token nothing (the bridge holds nothing for it, and the client may try again). The
+        // session holds one of its sessions, spent on disk once the directory is reached and before `opened`,
+        // and given back if it is not.
+        let held = match self.tokens.as_mut() {
+            Some(book) => match book.reserve(admission) {
+                Some(held) => Some((held, *rumor.as_bytes(), dated)),
+                None => return,
+            },
+            None => None,
+        };
+        let charge = held.is_some().then(|| self.charge_tx.clone());
         let (frames_tx, frames) = mpsc::channel(SESSION_INBOX);
         self.nicks.insert((index, nick.clone()));
         *self.per_directory.entry(index).or_default() += 1;
@@ -482,6 +525,7 @@ impl Hub {
                 frames: frames_tx,
                 nick: nick.clone(),
                 directory: index,
+                held,
             },
         );
         self.live.fetch_add(1, Ordering::SeqCst);
@@ -498,6 +542,7 @@ impl Hub {
             limits: self.config.limits,
             timeouts: self.config.timeouts,
             public: Arc::clone(&self.public),
+            charge,
             n: 0,
             handshaken: false,
             directory_shook: false,
@@ -512,11 +557,27 @@ impl Hub {
         });
     }
 
-    /// Forget a session and give back its places.
+    /// Spend what the session `key` holds, now that it reached its directory: `true` once that is on disk, or if
+    /// it holds nothing.
+    fn charge(&mut self, key: &SessionKey) -> bool {
+        let Some(live) = self.sessions.get_mut(key) else {
+            return false;
+        };
+        match (live.held.take(), self.tokens.as_mut()) {
+            (Some((held, open, dated)), Some(book)) => book.charge(held, &open, dated),
+            (None, _) => true,
+            (Some(_), None) => false,
+        }
+    }
+
+    /// Forget a session and give back its places, and what it held if it never opened.
     fn end(&mut self, key: &SessionKey) {
         let Some(live) = self.sessions.remove(key) else {
             return;
         };
+        if let (Some((held, ..)), Some(book)) = (live.held, self.tokens.as_mut()) {
+            book.release(held);
+        }
         self.nicks.remove(&(live.directory, live.nick));
         self.live.fetch_sub(1, Ordering::SeqCst);
         if let Some(count) = self.per_directory.get_mut(&live.directory) {
@@ -535,6 +596,7 @@ impl Hub {
             self.opens_by_expiry.pop_first();
             self.opens.remove(&rumor);
         }
+        self.asked.retain(|_, (until, _)| *until >= now);
         if self.announced_at.elapsed() >= self.config.timeouts.announce / 2 {
             self.announced_at = Instant::now();
             self.announcement.expires = now + self.config.timeouts.announce.as_secs();
@@ -563,6 +625,8 @@ struct Session {
     timeouts: Timeouts,
     /// Public lines passed to all sessions together.
     public: Arc<Mutex<Bucket>>,
+    /// With token admission, where to ask for the session's token to be spent once the directory is reached.
+    charge: Option<mpsc::Sender<Charge>>,
     /// The next frame number to the client.
     n: u64,
     handshaken: bool,
@@ -649,6 +713,14 @@ impl Session {
         let Ok(Ok(stream)) = connected else {
             return Some(Close::Directory);
         };
+        // Paid for only now that it can open: on disk before the client hears so.
+        if let Some(charge) = &self.charge {
+            let (answer, spent) = oneshot::channel();
+            let key = (self.to, self.id.clone());
+            if charge.send((key, answer)).await.is_err() || spent.await != Ok(true) {
+                return Some(Close::Refused);
+            }
+        }
         if self.send(Body::Opened).await.is_err() {
             return None;
         }
