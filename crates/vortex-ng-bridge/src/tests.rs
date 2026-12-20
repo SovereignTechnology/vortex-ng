@@ -883,11 +883,13 @@ async fn a_client_past_its_line_or_byte_budget_is_closed() {
     let relay = MockRelay::run().await.unwrap();
     let url = relay.url().await.to_string();
 
-    // Two lines a minute, bursts of four, the handshake among them: the fifth line closes the session, and
-    // never reaches the directory.
+    // The budgets refill on the clock, so each is small enough that a minute would pass before the refill
+    // changed what is tested.
+    // One line a minute, bursts of two, the handshake among them: the third line closes the session, and never
+    // reaches the directory.
     let directory = TestDirectory::start(NETWORK, None).await;
     let limits = Limits {
-        lines_per_min: 2,
+        lines_per_min: 1,
         ..Limits::default()
     };
     let bridge = bridge_with(
@@ -902,19 +904,19 @@ async fn a_client_past_its_line_or_byte_budget_is_closed() {
     let line = |i: usize| format!("{}!{SOMEONE}!orderbook {i}", identity.nick());
     let mut raw = Raw::connect(&url, bridge.announcement().bridge).await;
     raw.start(&directory, &identity).await;
-    for i in 0..4 {
+    for i in 0..2 {
         raw.wire(PRIVMSG, &line(i)).await;
     }
     assert_eq!(raw.next().await, Body::Close(Close::Limit));
     until("the session closed", || bridge.sessions() == 0).await;
-    let passed: Vec<String> = directory.received().into_iter().map(|r| r.2).collect();
-    assert_eq!(passed, (0..3).map(line).collect::<Vec<_>>());
+    let passed = gone(&directory, &identity).await;
+    assert_eq!(passed, vec![line(0)]);
 
-    // 1,000 bytes a minute, bursts of 2,000, the handshake among them: a line of 1,950, which alone would fit,
-    // closes the session.
+    // 100 bytes a minute, bursts of 200, the handshake (166 bytes) among them: a line of 200, which alone would
+    // fit, closes the session.
     let directory = TestDirectory::start(NETWORK, None).await;
     let limits = Limits {
-        bytes_per_min: 1_000,
+        bytes_per_min: 100,
         ..Limits::default()
     };
     let bridge = bridge_with(
@@ -926,24 +928,37 @@ async fn a_client_past_its_line_or_byte_budget_is_closed() {
     )
     .await;
     let identity = NickIdentity::generate();
+    let handshake = wire::client_handshake(identity.nick(), NETWORK, &["ping"], None);
+    assert!(handshake.len() <= 200, "the handshake fits the burst");
     let mut raw = Raw::connect(&url, bridge.announcement().bridge).await;
     raw.start(&directory, &identity).await;
     let to = format!("{}!{SOMEONE}!", identity.nick());
-    let long = format!("{to}{}", "x".repeat(1_950 - to.len()));
+    let long = format!("{to}{}", "x".repeat(200 - to.len()));
     raw.wire(PRIVMSG, &long).await;
     assert_eq!(raw.next().await, Body::Close(Close::Limit));
     until("the session closed", || bridge.sessions() == 0).await;
-    assert!(directory.received().is_empty());
+    assert!(gone(&directory, &identity).await.is_empty());
+}
+
+/// What the directory received, once it has let `identity`'s nick go: its connection is closed and every line
+/// on it read.
+async fn gone(directory: &TestDirectory, identity: &NickIdentity) -> Vec<String> {
+    until("the directory let the nick go", || {
+        !directory.nicks().iter().any(|n| n == identity.nick())
+    })
+    .await;
+    directory.received().into_iter().map(|r| r.2).collect()
 }
 
 #[tokio::test]
 async fn what_the_directory_sends_past_a_sessions_budget_is_dropped_public_lines_first() {
-    // Two lines a minute, bursts of four: public lines may use only half of it, private lines the rest.
+    // One line a minute, bursts of two: public lines may use only half of it, private lines the rest. (Small, so
+    // that the refill, on the clock, would change nothing for a minute.)
     let relay = MockRelay::run().await.unwrap();
     let url = relay.url().await.to_string();
     let directory = TestDirectory::start(NETWORK, None).await;
     let limits = Limits {
-        lines_per_min: 2,
+        lines_per_min: 1,
         ..Limits::default()
     };
     let bridge = bridge_with(
@@ -959,20 +974,15 @@ async fn what_the_directory_sends_past_a_sessions_budget_is_dropped_public_lines
     raw.start(&directory, &identity).await;
     let public = |i: usize| format!("{SOMEONE}!PUBLIC!orderbook {i}");
     let private = |i: usize| format!("{SOMEONE}!{}!pubkey {i}", identity.nick());
-    for i in 0..4 {
+    for i in 0..3 {
         assert!(directory.send(identity.nick(), wire::PUBMSG, &public(i)));
     }
-    for i in 0..4 {
+    for i in 0..3 {
         assert!(directory.send(identity.nick(), PRIVMSG, &private(i)));
     }
     assert_eq!(
         raw.lines().await,
-        vec![
-            (wire::PUBMSG, public(0)),
-            (wire::PUBMSG, public(1)),
-            (PRIVMSG, private(0)),
-            (PRIVMSG, private(1)),
-        ]
+        vec![(wire::PUBMSG, public(0)), (PRIVMSG, private(0))]
     );
     // Dropped, not closed.
     assert_eq!(bridge.sessions(), 1);
@@ -980,12 +990,13 @@ async fn what_the_directory_sends_past_a_sessions_budget_is_dropped_public_lines
 
 #[tokio::test]
 async fn public_lines_for_all_sessions_together_are_bounded() {
-    // Two copies a minute for every session together, bursts of four; each session's own budget is far above.
+    // One copy a minute for every session together, bursts of two (small, so that the refill would change nothing
+    // for a minute); each session's own budget is far above.
     let relay = MockRelay::run().await.unwrap();
     let url = relay.url().await.to_string();
     let directory = TestDirectory::start(NETWORK, None).await;
     let limits = Limits {
-        public_per_min: 2,
+        public_per_min: 1,
         ..Limits::default()
     };
     let bridge = bridge_with(
@@ -1012,7 +1023,7 @@ async fn public_lines_for_all_sessions_together_are_bounded() {
         }
     }
     let passed = rx.lines().await.len() + ry.lines().await.len();
-    assert_eq!(passed, 4);
+    assert_eq!(passed, 2);
     assert_eq!(bridge.sessions(), 2);
 }
 
