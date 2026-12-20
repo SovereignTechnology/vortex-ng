@@ -30,6 +30,7 @@ use crate::link::{
     Bucket, Joiner, Received, Reorder, frame_rumor, open_frame, read_wire_line, wrap_frame,
     write_wire_line,
 };
+use crate::token::TokenBook;
 
 /// Frames waiting for one session's task (at most 20,000 bytes each).
 const SESSION_INBOX: usize = 64;
@@ -99,6 +100,8 @@ pub struct BridgeConfig {
     pub directories: Vec<AnnouncedDirectory>,
     /// What a session costs.
     pub admission: Admission,
+    /// With [`Admission::Token`], the tokens file ([`crate::token`]); otherwise none.
+    pub tokens: Option<std::path::PathBuf>,
     /// What it enforces.
     pub limits: Limits,
     /// How it reaches its relays.
@@ -153,6 +156,17 @@ impl Bridge {
         if directories.is_empty() {
             return Err("at least one directory".into());
         }
+        // Before anything is announced: a bridge that cannot spend tokens must not ask for them.
+        // The `open`s spent on that could still be taken count as seen: a relay hands the restarted bridge the
+        // wraps of the last [`OPEN_SKEW`] again.
+        let mut tokens = match (config.admission, &config.tokens) {
+            (Admission::Token, Some(path)) => {
+                Some(TokenBook::open(path, unix_now().saturating_sub(OPEN_SKEW))?)
+            }
+            (Admission::Token, None) => return Err("token admission needs a tokens file".into()),
+            (_, Some(_)) => return Err("a tokens file is for token admission only".into()),
+            (_, None) => None,
+        };
         // A path shared by all sessions would let a directory link every nick the bridge carries.
         let isolating = match &config.directory_outbound {
             Outbound::Direct => config.network == "regtest",
@@ -203,8 +217,17 @@ impl Bridge {
         let live = Arc::new(AtomicUsize::new(0));
         let (ended_tx, ended) = mpsc::channel(64);
         let public_per_min = config.limits.public_per_min;
+        let mut opens = HashSet::new();
+        let mut opens_by_expiry = BTreeSet::new();
+        for (id, dated) in tokens.as_mut().map(TokenBook::recent).unwrap_or_default() {
+            let id = EventId::from_byte_array(id);
+            if opens.insert(id) {
+                opens_by_expiry.insert((dated + OPEN_SKEW, id));
+            }
+        }
         let hub = Hub {
             config,
+            tokens,
             directories,
             client,
             _path: path,
@@ -213,8 +236,8 @@ impl Bridge {
             nicks: HashSet::new(),
             per_directory: HashMap::new(),
             seen: HashSet::new(),
-            opens: HashSet::new(),
-            opens_by_expiry: BTreeSet::new(),
+            opens,
+            opens_by_expiry,
             replies: Arc::new(Semaphore::new(REPLIES_IN_FLIGHT)),
             public: Arc::new(Mutex::new(Bucket::new(public_per_min))),
             live: Arc::clone(&live),
@@ -253,6 +276,8 @@ struct Live {
 /// The bridge's main task: one relay connection, every session's state.
 struct Hub {
     config: BridgeConfig,
+    /// With token admission, the tokens it accepts.
+    tokens: Option<TokenBook>,
     directories: Vec<Directory>,
     client: Client,
     _path: NickPath,
@@ -378,19 +403,24 @@ impl Hub {
         if received.frame.n != 0 {
             return;
         }
-        let paid = match self.config.admission {
-            Admission::Pow(bits) => admission == "pow" && work(&received.rumor) >= bits,
-            Admission::None => true,
-            // No token is accepted yet.
-            Admission::Token => false,
-        };
         let dated = received.rumor.created_at.as_secs();
         // Answers go only to the bridge's own relays: it never connects where a client points it.
-        if !paid
-            || unix_now().abs_diff(dated) > OPEN_SKEW
+        if unix_now().abs_diff(dated) > OPEN_SKEW
             || !relays.iter().all(|r| self.config.relays.contains(r))
             || self.opens.len() >= OPENS_CAP
         {
+            return;
+        }
+        // A token is checked here and spent only on a session that opens.
+        let paid = match self.config.admission {
+            Admission::Pow(bits) => admission == "pow" && work(&received.rumor) >= bits,
+            Admission::None => true,
+            Admission::Token => self
+                .tokens
+                .as_mut()
+                .is_some_and(|book| book.admits(admission)),
+        };
+        if !paid {
             return;
         }
         let rumor = received.rumor.compute_id();
@@ -434,6 +464,13 @@ impl Hub {
         };
         if let Some(close) = close {
             self.reply(key.0, set, key.1, Body::Close(close));
+            return;
+        }
+        // A refusal costs a token nothing (the bridge holds nothing for it, and the client may try again); the
+        // session costs it one, spent on disk before anything is answered.
+        if let Some(book) = self.tokens.as_mut()
+            && !book.spend(admission, rumor.as_bytes(), dated)
+        {
             return;
         }
         let (frames_tx, frames) = mpsc::channel(SESSION_INBOX);

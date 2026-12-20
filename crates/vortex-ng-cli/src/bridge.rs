@@ -8,12 +8,15 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::sync::Arc;
 use std::time::Duration;
 
+use nostr::key::PublicKey;
+use nostr::nips::nip19::ToBech32;
 use nostr::prelude::Keys;
 use tokio::task::JoinSet;
 use vortex_ng_bridge::Limits;
 use vortex_ng_bridge::announce::{AnnouncedDirectory, Announcement, BridgeAddress};
 use vortex_ng_bridge::frame::Admission;
 use vortex_ng_bridge::service::{Bridge, BridgeConfig, Timeouts};
+use vortex_ng_bridge::token::{self, Token};
 use vortex_ng_bridge::tunnel::{Bridges, find_announcement};
 use vortex_ng_core::bitcoin::Network;
 use vortex_ng_node::channel_network;
@@ -51,12 +54,13 @@ pub(crate) struct Route {
     pub(crate) directories: Vec<Directory>,
 }
 
-/// The route for `bridges` and `directories`: without bridges, the directories as given; with them, as
-/// [`tunnel`] finds. Done before anything about a round is recorded or sent, so that a bridge that cannot be
-/// used costs nothing.
+/// The route for `bridges` (paying with `tokens` those that ask for one) and `directories`: without bridges,
+/// the directories as given; with them, as [`tunnel`] finds. Done before anything about a round is recorded or
+/// sent, so that a bridge that cannot be used costs nothing.
 pub(crate) async fn route(
     network: &str,
     bridges: &[BridgeAddress],
+    tokens: &[(PublicKey, Token)],
     directories: &[Directory],
     outbound: &Outbound,
 ) -> Result<Route, Failure> {
@@ -66,7 +70,7 @@ pub(crate) async fn route(
             directories: directories.to_vec(),
         });
     }
-    let (through, directories) = tunnel(network, bridges, directories, outbound).await?;
+    let (through, directories) = tunnel(network, bridges, tokens, directories, outbound).await?;
     Ok(Route {
         tunnel: Some(Arc::new(through)),
         directories,
@@ -98,23 +102,76 @@ pub(crate) fn addresses(args: &Args) -> Result<Vec<BridgeAddress>, Failure> {
     Ok(bridges)
 }
 
-/// Why a client cannot use a bridge that announced `admission`, if it cannot.
-fn unusable(admission: Admission) -> Option<String> {
+/// The tokens `--bridge-tokens` gives: a file only its owner can read, one line per bridge, the bridge's key
+/// (`npub` or hex) and its token, as `vortex-ng bridge tokens` writes them. Only with `--bridge`.
+pub(crate) fn tokens(args: &Args) -> Result<Vec<(PublicKey, Token)>, Failure> {
+    let Some(path) = args.get("bridge-tokens") else {
+        return Ok(Vec::new());
+    };
+    if args.get("bridge").is_none() {
+        return Err(usage("`--bridge-tokens` goes with `--bridge`"));
+    }
+    let text = secret::from_file(path).map_err(failed)?;
+    read_tokens(&text).map_err(|why| failed(format!("{path}: {why}")))
+}
+
+/// The lines of a client's tokens file. Errors name the line, never what is on it.
+fn read_tokens(text: &str) -> Result<Vec<(PublicKey, Token)>, String> {
+    let mut tokens: Vec<(PublicKey, Token)> = Vec::new();
+    for (number, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let parsed = match (parts.next(), parts.next(), parts.next()) {
+            (Some(bridge), Some(token), None) => {
+                PublicKey::parse(bridge).ok().zip(Token::parse(token))
+            }
+            _ => None,
+        };
+        let Some((bridge, token)) = parsed else {
+            return Err(format!(
+                "line {}: not a bridge's key and a token, as `vortex-ng bridge tokens` writes them",
+                number + 1
+            ));
+        };
+        if tokens.iter().any(|(known, _)| *known == bridge) {
+            return Err(format!(
+                "line {}: a second token for the same bridge (one per bridge: ask its operator for one good for \
+                 more sessions)",
+                number + 1
+            ));
+        }
+        tokens.push((bridge, token));
+    }
+    if tokens.is_empty() {
+        return Err("no token".into());
+    }
+    Ok(tokens)
+}
+
+/// Why a client cannot use a bridge that announced `admission`, if it cannot: `token` says whether a token was
+/// given for it.
+fn unusable(admission: Admission, token: bool) -> Option<String> {
     match admission {
         Admission::Pow(bits) if bits > MAX_POW => Some(format!(
             "it asks for {bits} bits of work per session, more than the {MAX_POW} vortex-ng does"
         )),
-        Admission::Token => Some("it asks for a token, which vortex-ng does not offer yet".into()),
-        Admission::Pow(_) | Admission::None => None,
+        Admission::Token if !token => Some(
+            "it asks for a token, and `--bridge-tokens` gives none for it (its operator issues them)".into(),
+        ),
+        Admission::Pow(_) | Admission::Token | Admission::None => None,
     }
 }
 
 /// The way to the directories through `bridges` for `network`, and the directories to reach that way: those
 /// `directories` names, each of which some bridge must announce, or else every directory the bridges announce.
-/// A bridge whose announcement cannot be found or used is left out, with a word on stderr.
+/// A bridge that asks for a token pays with the one `tokens` gives for it, and only that bridge sees it. A
+/// bridge whose announcement cannot be found or used is left out, with a word on stderr.
 pub(crate) async fn tunnel(
     network: &str,
     bridges: &[BridgeAddress],
+    tokens: &[(PublicKey, Token)],
     directories: &[Directory],
     outbound: &Outbound,
 ) -> Result<(Bridges, Vec<Directory>), Failure> {
@@ -131,7 +188,12 @@ pub(crate) async fn tunnel(
         let (index, result) = joined.map_err(failed)?;
         let name = short(&bridges[index]);
         match result {
-            Ok(announcement) => match unusable(announcement.admission) {
+            Ok(announcement) => match unusable(
+                announcement.admission,
+                tokens
+                    .iter()
+                    .any(|(bridge, _)| *bridge == announcement.bridge),
+            ) {
                 Some(why) => eprintln!("vortex-ng: not using bridge {name}: {why}"),
                 None => found.push((index, announcement)),
             },
@@ -146,7 +208,7 @@ pub(crate) async fn tunnel(
     // In the order given, whatever order the lookups ended in.
     found.sort_by_key(|(index, _)| *index);
     let announcements: Vec<Announcement> = found.into_iter().map(|(_, a)| a).collect();
-    let through = Bridges::new(&announcements, outbound.clone(), MAX_POW, STEP);
+    let through = Bridges::new(&announcements, outbound.clone(), MAX_POW, STEP).with_tokens(tokens);
     let reached = through.directories().to_vec();
     let chosen = if directories.is_empty() {
         if reached.len() > crate::market::MAX_DIRECTORIES {
@@ -228,6 +290,7 @@ pub(crate) fn bridge(rest: &[String]) -> Result<(), Failure> {
         "directories",
         "key-file",
         "pow",
+        "tokens-file",
         "sessions",
         "per-directory",
         "lines-per-min",
@@ -272,9 +335,19 @@ pub(crate) fn bridge(rest: &[String]) -> Result<(), Failure> {
         ));
     }
     let key_file = args.required("key-file").map_err(Failure::Usage)?;
+    let tokens = args.get("tokens-file").map(std::path::PathBuf::from);
+    if tokens.is_some() && args.get("pow").is_some() {
+        return Err(usage(
+            "a bridge asks for `--pow` or for `--tokens-file`, not both",
+        ));
+    }
     let pow = args
         .number("pow", 24, 1..=u32::from(MAX_POW))
         .map_err(Failure::Usage)?;
+    let (admission, price) = match tokens {
+        Some(_) => (Admission::Token, "a token's session".to_string()),
+        None => (Admission::Pow(pow as u8), format!("{pow} bits of work")),
+    };
     let defaults = Limits::default();
     let sessions = args
         .number("sessions", defaults.sessions as u32, 1..=10_000)
@@ -320,7 +393,8 @@ pub(crate) fn bridge(rest: &[String]) -> Result<(), Failure> {
         network: channel.to_string(),
         relays,
         directories,
-        admission: Admission::Pow(pow as u8),
+        admission,
+        tokens,
         limits,
         relay_outbound: outbound.clone(),
         // One path per session: a Tor daemon's SOCKS port gives each its own credentials.
@@ -328,10 +402,72 @@ pub(crate) fn bridge(rest: &[String]) -> Result<(), Failure> {
         timeouts: Timeouts::default(),
     };
     let banner = format!(
-        "bridge on {} to {count} directory node(s), {pow} bits of work per session: --bridge {nprofile}",
+        "bridge on {} to {count} directory node(s), {price} per session: --bridge {nprofile}",
         network_name(network)
     );
     runtime()?.block_on(serve(config, banner))
+}
+
+/// Tokens minted at most at once.
+const MAX_MINT: u32 = 10_000;
+
+/// `vortex-ng bridge tokens`: mint tokens for the bridge whose key is in `--key-file`, adding their hashes to
+/// `--tokens-file` (which the bridge reads, even while it runs) and writing the tokens, one line each with the
+/// bridge's key, to `--out`, a new file only its owner can read. Each line is for one client, who gives it with
+/// `--bridge-tokens`.
+pub(crate) fn mint(rest: &[String]) -> Result<(), Failure> {
+    let args = parse(
+        rest,
+        &["key-file", "tokens-file", "out", "count", "sessions"],
+        &[],
+    )?;
+    let key_file = args.required("key-file").map_err(Failure::Usage)?;
+    let tokens_file = args.required("tokens-file").map_err(Failure::Usage)?;
+    let out = args.required("out").map_err(Failure::Usage)?;
+    let count = args
+        .number("count", 1, 1..=MAX_MINT)
+        .map_err(Failure::Usage)?;
+    let sessions = args
+        .number("sessions", 1, 1..=token::MAX_SESSIONS)
+        .map_err(Failure::Usage)?;
+    // The key must exist: tokens for a key made here by mistake would be for no bridge.
+    let text = secret::from_file(key_file).map_err(failed)?;
+    let bridge = Keys::parse(text.trim())
+        .map_err(|_| failed(format!("{key_file}: not a bridge key")))?
+        .public_key();
+    let npub = bridge.to_bech32().map_err(failed)?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(out)
+        .map_err(|e| failed(format!("{out}: {e}")))?;
+    let minted = match token::mint(std::path::Path::new(tokens_file), count, sessions) {
+        Ok(minted) => minted,
+        Err(why) => {
+            let _ = std::fs::remove_file(out);
+            return Err(failed(why));
+        }
+    };
+    let mut lines = Zeroizing::new(String::new());
+    for token in &minted {
+        lines.push_str(&npub);
+        lines.push(' ');
+        lines.push_str(token.as_str());
+        lines.push('\n');
+    }
+    file.write_all(lines.as_bytes())
+        .and_then(|()| file.sync_all())
+        .map_err(|e| {
+            failed(format!(
+                "{out}: {e}: the tokens were added to {tokens_file} but not written out; mint others"
+            ))
+        })?;
+    println!(
+        "minted {count} token(s), each good for {sessions} session(s), into {out}: hand each line to one client, \
+         who gives it with --bridge-tokens <file>. A client's sessions on one token are linked at the bridge."
+    );
+    Ok(())
 }
 
 /// Start the bridge, say so, and serve until stopped, saying how many sessions it holds when that changes.
@@ -401,11 +537,44 @@ mod tests {
     }
 
     #[test]
-    fn a_bridge_asking_too_much_is_not_used() {
-        assert_eq!(unusable(Admission::Pow(MAX_POW)), None);
-        assert_eq!(unusable(Admission::None), None);
-        assert!(unusable(Admission::Pow(MAX_POW + 1)).is_some());
-        assert!(unusable(Admission::Token).is_some());
+    fn a_bridge_asking_too_much_or_a_token_not_given_is_not_used() {
+        assert_eq!(unusable(Admission::Pow(MAX_POW), false), None);
+        assert_eq!(unusable(Admission::None, false), None);
+        assert!(unusable(Admission::Pow(MAX_POW + 1), true).is_some());
+        assert!(unusable(Admission::Token, false).is_some());
+        assert_eq!(unusable(Admission::Token, true), None);
+    }
+
+    #[test]
+    fn a_clients_tokens_are_one_per_bridge_and_errors_never_show_them() {
+        let (one, two) = (Keys::generate().public_key(), Keys::generate().public_key());
+        let (a, b) = ("ab".repeat(32), "cd".repeat(32));
+        let text = format!("{} {a}\n\n{} {b}\n", one.to_bech32().unwrap(), two.to_hex());
+        let read = read_tokens(&text).unwrap();
+        assert_eq!(read.len(), 2);
+        assert_eq!((read[0].0, read[0].1.as_str()), (one, a.as_str()));
+        assert_eq!((read[1].0, read[1].1.as_str()), (two, b.as_str()));
+        for wrong in [
+            String::new(),
+            format!("{} {a}\n{} {b}\n", one.to_hex(), one.to_hex()),
+            format!("{} {a} extra\n", one.to_hex()),
+            format!("{} {}\n", one.to_hex(), a.to_uppercase()),
+            format!("not-a-key {a}\n"),
+            a.clone(),
+        ] {
+            let why = read_tokens(&wrong).unwrap_err();
+            assert!(
+                !why.contains(&a) && !why.contains(&a.to_uppercase()),
+                "{why}"
+            );
+        }
+        // Only with --bridge.
+        let given: Vec<String> = ["--bridge-tokens", "/nonexistent"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let args = Args::parse(&given, &["bridge", "bridge-tokens"], &[]).unwrap();
+        assert!(matches!(tokens(&args), Err(Failure::Usage(_))));
     }
 
     #[test]

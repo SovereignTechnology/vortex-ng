@@ -1,7 +1,7 @@
 //! The client's end: a [`Tunnel`] for the onion channel that reaches a directory through a bridge.
 //!
 //! Each [`Tunnel::open`] is one session: a fresh tunnel key and session id, its own path to the bridge's
-//! relays, `open` with the nick proof and the work the bridge announced, then `opened`. From there a task
+//! relays, `open` with the nick proof and the work or token the bridge asks, then `opened`. From there a task
 //! carries the onion channel's lines both ways until either end closes; the onion channel reads the end of the
 //! session as a dropped connection and opens a new one.
 
@@ -27,6 +27,7 @@ use crate::link::{
     Joiner, Reorder, frame_rumor, open_frame, random_hex, read_wire_line, wrap_frame,
     write_wire_line,
 };
+use crate::token::Token;
 use crate::{GAP_WAIT, KEEPALIVE, MAX_SESSION};
 use vortex_ng_onion::wire;
 
@@ -45,6 +46,8 @@ pub struct BridgeTunnel {
     relays: Vec<String>,
     admission: Admission,
     max_pow: u8,
+    /// The token for this bridge, if it was given one: it pays every session, and links them at the bridge.
+    token: Option<Token>,
     outbound: Outbound,
     step: Duration,
 }
@@ -64,9 +67,17 @@ impl BridgeTunnel {
             relays: announcement.relays.clone(),
             admission: announcement.admission,
             max_pow,
+            token: None,
             outbound,
             step,
         }
+    }
+
+    /// The same, paying with `token` where the bridge asks for one. A token goes only to the bridge it is
+    /// given for: any bridge it reaches could spend it.
+    pub fn with_token(mut self, token: Token) -> BridgeTunnel {
+        self.token = Some(token);
+        self
     }
 
     async fn session(
@@ -75,6 +86,10 @@ impl BridgeTunnel {
         identity: &NickIdentity,
         network: &str,
     ) -> Result<BoxedStream, String> {
+        // Nothing goes out for a bridge that asks for a token not given.
+        if self.admission == Admission::Token && self.token.is_none() {
+            return Err("the bridge asks for a token, and none was given for it".into());
+        }
         let location = format!("{}:{}", directory.host, directory.port);
         let tunnel = Keys::generate();
         let path = self.outbound.path().await.map_err(|e| e.to_string())?;
@@ -147,9 +162,10 @@ impl BridgeTunnel {
                     self.max_pow
                 ));
             }
-            Admission::Token => {
-                return Err("the bridge asks for a token, which is not offered".into());
-            }
+            Admission::Token => match &self.token {
+                Some(token) => (0, token.as_str()),
+                None => return Err("the bridge asks for a token, and none was given for it".into()),
+            },
             Admission::None => (0, "none"),
         };
         let dated = unix_now();
@@ -173,7 +189,17 @@ impl BridgeTunnel {
             admission: paid.to_string(),
         };
         link.out.send_dated(open, bits, dated).await?;
-        match link.inbox.expect(self.step).await?.body {
+        let answer = link
+            .inbox
+            .expect(self.step)
+            .await
+            .map_err(|e| match self.admission {
+                Admission::Token => {
+                    format!("{e} (a bridge does not answer a token it did not issue or has spent)")
+                }
+                _ => e,
+            })?;
+        match answer.body {
             Body::Opened => Ok(()),
             Body::Close(close) => Err(format!("the bridge closed the session: {}", close.code())),
             _ => Err("the bridge did not open the session".into()),
@@ -306,6 +332,17 @@ impl Bridges {
             ));
         }
         Bridges { ways, directories }
+    }
+
+    /// The same, each bridge `tokens` names paying with its token where it asks for one. A token goes only to
+    /// the bridge it is named for.
+    pub fn with_tokens(mut self, tokens: &[(nostr::key::PublicKey, Token)]) -> Bridges {
+        for (tunnel, _) in &mut self.ways {
+            if let Some((_, token)) = tokens.iter().find(|(bridge, _)| *bridge == tunnel.bridge) {
+                tunnel.token = Some(token.clone());
+            }
+        }
+        self
     }
 
     /// The bridges used for `location`.

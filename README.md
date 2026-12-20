@@ -86,8 +86,10 @@ vortex-ng balance   --wallet <file> node [--pit sw0|tr0|wsh0]
 vortex-ng coins     --wallet <file> node [--pit sw0|tr0|wsh0] [--mixdepth 0-4] [--closes-only] [--outpoints]
 vortex-ng lnd-coins --network <network> lnd [--closes-only] [--outpoints]
 vortex-ng bridge    --network <network> --relays <url[,url...]> --directories <host:port[,...]>
-                    --key-file <file> [--pow <bits>] [--sessions <n>] [--per-directory <n>]
-                    [--lines-per-min <n>] [--bytes-per-min <n>] [--proxy <address> | --direct]
+                    --key-file <file> [--pow <bits> | --tokens-file <file>] [--sessions <n>]
+                    [--per-directory <n>] [--lines-per-min <n>] [--bytes-per-min <n>]
+                    [--proxy <address> | --direct]
+vortex-ng bridge tokens --key-file <file> --tokens-file <file> --out <file> [--count <n>] [--sessions <n>]
 ```
 
 `where` is at least one of these, and none is on by default:
@@ -107,7 +109,11 @@ vortex-ng bridge    --network <network> --relays <url[,url...]> --directories <h
   sixteen (with more, the command stops: name the ones to use). That takes the bridges' word for which
   directory nodes there are, so name them to decide that yourself. Only the relays an `nprofile` names are
   used for that bridge's sessions, whatever else it announces. A nick behind a bridge connects to nobody else,
-  so `maker --serve-onion` is refused with it.
+  so `maker --serve-onion` is refused with it. A bridge that asks for a token is used only with
+  `--bridge-tokens <file>`: a file only you can read, one line per bridge with its key and token, as its
+  operator hands them out. Each token goes to its own bridge only, and pays for every session through it, so
+  that bridge can link all your nicks there (a maker's throwaway `!hp2` nick with its own), and its operator
+  may know whom the token went to. Use bridges that ask for work to keep nicks apart.
 - `--irc <host:port[,...]>`: JoinMarket's IRC pit, as joinmarket-clientserver uses it. IRC uses TLS with
   certificate checks unless the host is an onion (Tor encrypts it) or loopback. `irc://host:port` asks for plain
   text and works on regtest only.
@@ -147,7 +153,19 @@ counting once. Past it a copy is dropped and never sent later, so a public line 
 commitment) can reach some of the bridge's clients and miss others, on any directory. The bridge's key is
 made in `--key-file` the first time, readable by its owner only, and kept there. At start it prints the
 `--bridge` value clients give, an `nprofile` of its key and relays. Opening a session costs `--pow` bits of
-work (default 24); vortex-ng's clients do up to 28 and leave out a bridge that asks for more, or for a token.
+work (default 24); vortex-ng's clients do up to 28 and leave out a bridge that asks for more.
+
+With `--tokens-file <file>` instead, a session costs one session of a token the operator issued.
+`vortex-ng bridge tokens` mints them: `--count` tokens (default 1), each good for `--sessions` sessions (default
+1), written to `--out`, a new file only its owner can read, one line per token (the bridge's key and the token)
+to hand to one client. The tokens file keeps only each token's SHA-256 and how many sessions it was issued for;
+a running bridge reads it again when it changes, so new tokens work at once and taking a line out revokes that
+token; a file it cannot read as one (a bad line, or writable by others) accepts no token until it is fixed, and
+the bridge says so. The sessions spent go in `<tokens-file>.spent`, made with the tokens file and written to disk
+before the bridge answers, with the id of each `open` spent on, so a restart neither gives a session back nor
+spends one twice. Keep the two together: a bridge refuses a tokens file without its log, and restoring an older
+log gives back the sessions spent since. Only a session that opens costs one; a refusal costs nothing, and a
+token the bridge did not issue or that is spent gets no answer.
 
 A maker's single nick, and the nick key its private lines carry, link its presence on all its channels, as in
 JoinMarket. A taker's nicks differ per channel, so they cannot be linked from one round to the next; within
