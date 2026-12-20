@@ -341,12 +341,19 @@ impl Bridges {
                 else {
                     continue;
                 };
-                // An onion's identity follows from its name; any other's is the one announced.
-                if directory.id.is_none() {
+                // An onion's identity follows from its name, so nothing can pin another; any other's is the one
+                // announced.
+                let onion = directory.id.is_some();
+                if !onion {
                     directory.id = announced.id.clone();
                 }
                 let here = |d: &&Directory| d.host == directory.host && d.port == directory.port;
-                let pin = pins.iter().find(here).and_then(|p| p.id.clone());
+                // The first identity given for the location, wherever it was given.
+                let pin = pins
+                    .iter()
+                    .filter(here)
+                    .find_map(|p| p.id.clone())
+                    .filter(|_| !onion);
                 let known = directories.iter().find(here).map(|d| d.id.clone());
                 let expected = match (pin, &known) {
                     (Some(pin), _) => Some((Some(pin), true)),

@@ -1422,6 +1422,22 @@ async fn a_stopped_bridge_leaves_the_directory_to_the_next_and_routes_keep_their
     );
     assert!(unreached.directories().is_empty());
     assert_eq!(unreached.conflicts().len(), 2);
+    // An onion's identity is its name: a pin for one changes nothing.
+    let mut onion = odd.clone();
+    let onion_location = format!("{}.onion:5222", "b".repeat(56));
+    onion.directories[0].location = onion_location.clone();
+    let named = vortex_ng_onion::Directory::parse(&onion_location).unwrap();
+    let mut onion_pin = named.clone();
+    onion_pin.id = Some("other.test:5222".into());
+    let ignored = Bridges::pinned(
+        &[onion],
+        std::slice::from_ref(&onion_pin),
+        Outbound::Direct,
+        8,
+        step,
+    );
+    assert_eq!(ignored.directories(), std::slice::from_ref(&named));
+    assert!(ignored.conflicts().is_empty());
     let other = Bridges::new(
         &[odd, live.announcement().clone()],
         Outbound::Direct,

@@ -212,11 +212,6 @@ pub(crate) async fn tunnel(
     let through = Bridges::pinned(&announcements, directories, outbound.clone(), MAX_POW, STEP)
         .with_tokens(tokens);
     for conflict in through.conflicts() {
-        let named = |id: &Option<String>| {
-            id.as_deref().map_or("no identity".to_string(), |id| {
-                format!("the identity `{id}`")
-            })
-        };
         let why = if conflict.pinned {
             "given with `--directories`"
         } else {
@@ -226,8 +221,8 @@ pub(crate) async fn tunnel(
             "vortex-ng: not using bridge {} for the directory node {}: it announces {} for it, not {} ({why})",
             short_key(&conflict.bridge),
             conflict.location,
-            named(&conflict.announced),
-            named(&conflict.used),
+            identity_shown(conflict.announced.as_deref()),
+            identity_shown(conflict.used.as_deref()),
         );
     }
     let reached = through.directories().to_vec();
@@ -243,10 +238,11 @@ pub(crate) async fn tunnel(
     } else {
         let mut chosen = Vec::new();
         for wanted in directories {
-            let Some(directory) = reached
-                .iter()
-                .find(|d| d.host == wanted.host && d.port == wanted.port)
-            else {
+            let Some(directory) = reached.iter().find(|d| {
+                d.host == wanted.host
+                    && d.port == wanted.port
+                    && (wanted.id.is_none() || d.id == wanted.id)
+            }) else {
                 return Err(failed(format!(
                     "no bridge given reaches the directory node {}:{}",
                     wanted.host, wanted.port
@@ -262,6 +258,24 @@ pub(crate) async fn tunnel(
         ));
     }
     Ok((through, chosen))
+}
+
+/// Most characters of a bridge's text a message shows.
+const MAX_SHOWN: usize = 80;
+
+/// An identity for a message. An announced one is the bridge's text: shown escaped and cut short, so that it
+/// cannot write lines of its own.
+fn identity_shown(id: Option<&str>) -> String {
+    id.map_or("no identity".to_string(), |id| {
+        let escaped = id.escape_default().to_string();
+        let shown: String = escaped.chars().take(MAX_SHOWN).collect();
+        let cut = if shown.len() < escaped.len() {
+            "…"
+        } else {
+            ""
+        };
+        format!("the identity `{shown}{cut}`")
+    })
 }
 
 /// A bridge's key, shortened for messages.
@@ -333,28 +347,13 @@ pub(crate) fn bridge(rest: &[String]) -> Result<(), Failure> {
     }
     let directories: Vec<AnnouncedDirectory> = match args.get("directories") {
         None => Vec::new(),
-        Some(given) => {
-            let mut parsed = Vec::new();
-            for text in given.split(',') {
-                let Some(directory) = Directory::parse_with_id(text) else {
-                    return Err(usage(
-                        "`--directories` is one to sixteen host:port (each with #id for a directory that is not \
-                         a v3 onion and authenticates nicks), separated by commas",
-                    ));
-                };
-                let location = format!("{}:{}", directory.host, directory.port);
-                if !parsed
-                    .iter()
-                    .any(|d: &AnnouncedDirectory| d.location == location)
-                {
-                    parsed.push(AnnouncedDirectory {
-                        location,
-                        id: directory.id,
-                    });
-                }
-            }
-            parsed
-        }
+        Some(given) => crate::market::directories(given)?
+            .into_iter()
+            .map(|directory| AnnouncedDirectory {
+                location: format!("{}:{}", directory.host, directory.port),
+                id: directory.id,
+            })
+            .collect(),
     };
     if directories.is_empty() || directories.len() > crate::market::MAX_DIRECTORIES {
         return Err(usage(
@@ -577,6 +576,21 @@ mod tests {
         }
         .to_nprofile()
         .unwrap()
+    }
+
+    #[test]
+    fn an_announced_identity_cannot_write_a_line_of_its_own() {
+        assert_eq!(identity_shown(None), "no identity");
+        assert_eq!(
+            identity_shown(Some("dir.test:5222")),
+            "the identity `dir.test:5222`"
+        );
+        let forged = identity_shown(Some("x\nvortex-ng: forged\u{1b}[2J"));
+        assert!(
+            !forged.contains('\n') && !forged.contains('\u{1b}'),
+            "{forged}"
+        );
+        assert!(identity_shown(Some(&"i".repeat(500))).ends_with("…`"));
     }
 
     #[test]
