@@ -20,7 +20,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::str::FromStr;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nostr_sdk::prelude::MockRelay;
 use vortex_ng_chain::{Auth, CoreRpc};
@@ -190,6 +190,44 @@ async fn a_coinjoin_spends_what_a_close_left_in_an_lnd_wallet() {
     else {
         println!("skipped: tools/lnd-itest/run.sh sets the environment");
         return;
+    };
+    let lncli: Vec<String> = serde_json::from_str(
+        &env("VORTEX_NG_LNCLI").expect("tools/lnd-itest/drive.py sets VORTEX_NG_LNCLI"),
+    )
+    .unwrap();
+    // The node's leases: each one's outpoint and when it ends (unix seconds).
+    let leases = || -> Vec<(OutPoint, u64)> {
+        let output = Command::new(&lncli[0])
+            .args(&lncli[1..])
+            .args(["wallet", "listleases"])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let listed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let number = |value: &serde_json::Value| {
+            value
+                .as_u64()
+                .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
+                .unwrap()
+        };
+        listed["locked_utxos"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+            .iter()
+            .map(|lease| {
+                let outpoint = OutPoint::new(
+                    Txid::from_str(lease["outpoint"]["txid_str"].as_str().unwrap()).unwrap(),
+                    u32::try_from(number(&lease["outpoint"]["output_index"])).unwrap(),
+                );
+                (outpoint, number(&lease["expiration"]))
+            })
+            .collect()
     };
     let rpc = CoreRpc::new(
         &url,
@@ -439,6 +477,31 @@ async fn a_coinjoin_spends_what_a_close_left_in_an_lnd_wallet() {
             .find_map(|line| line.strip_prefix("Broadcast "))
             .expect("the broadcast txid");
         let txid = Txid::from_str(txid).unwrap();
+        // While the round is unconfirmed, the node holds each of its coins in it for two weeks and a day
+        // (past the mempool's expiry), not until a spend that might never come.
+        let unconfirmed = rpc
+            .raw_transaction(&txid)
+            .unwrap()
+            .expect("the round, in the mempool");
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let held: Vec<(OutPoint, u64)> = leases()
+            .into_iter()
+            .filter(|(outpoint, _)| {
+                unconfirmed
+                    .input
+                    .iter()
+                    .any(|input| input.previous_output == *outpoint)
+            })
+            .collect();
+        let hold = 15 * 86_400;
+        assert!(
+            held.iter()
+                .all(|(_, until)| (now + hold - 600..=now + hold + 60).contains(until)),
+            "now {now}: {held:?}"
+        );
         rpc.generate_to_address(1, &sink).unwrap();
         let tx = rpc.raw_transaction(&txid).unwrap().expect("the round");
 
@@ -449,6 +512,11 @@ async fn a_coinjoin_spends_what_a_close_left_in_an_lnd_wallet() {
             .filter(|coin| inputs.contains(&coin.outpoint))
             .collect();
         assert!(!spent.is_empty(), "no coin of LND's in the round");
+        assert_eq!(
+            held.len(),
+            spent.len(),
+            "every coin of LND's in the round is held"
+        );
         assert!(
             spent
                 .iter()

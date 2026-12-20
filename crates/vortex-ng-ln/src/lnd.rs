@@ -61,8 +61,10 @@ const MAX_CERT: u64 = 64 * 1024;
 const LEASE_SECONDS: u64 = 1_200;
 /// How long the coins stay held when a broadcast failed in a way that does not say whether it got out.
 const UNKNOWN_BROADCAST_SECONDS: u64 = 86_400;
-/// Confirmations of the spending transaction after which the node may forget a broadcast round's lease.
-const HOLD_UNTIL_SPEND_CONFS: u32 = 6;
+/// How long a broadcast round's coins stay held: Bitcoin Core's mempool expiry (`-mempoolexpiry`, two weeks)
+/// and a day. A round still unconfirmed by then has left the mempools that keep the default, and one that
+/// confirmed has spent the coins.
+const BROADCAST_SECONDS: u64 = 15 * 86_400;
 const SIGHASH_ALL: u32 = 1;
 const SIGHASH_DEFAULT: u32 = 0;
 
@@ -418,7 +420,7 @@ impl Lnd {
 }
 
 /// Coins the node holds back for a round. Dropping it gives them back, which is right only while nothing
-/// has been broadcast: after that, [`Lease::hold_until_spent`] or [`Lease::hold_for_a_day`].
+/// has been broadcast: after that, [`Lease::hold_past_mempool_expiry`] or [`Lease::hold_for_a_day`].
 #[derive(Debug)]
 pub struct Lease<'a> {
     lnd: &'a Lnd,
@@ -429,37 +431,44 @@ pub struct Lease<'a> {
 
 impl Lease<'_> {
     /// The earliest the node may give the coins back on its own, counted from before the lease was asked
-    /// for (until [`Lease::hold_until_spent`] or [`Lease::hold_for_a_day`] renews it).
+    /// for (until [`Lease::hold_past_mempool_expiry`] or [`Lease::hold_for_a_day`] renews it).
     pub fn expires(&self) -> Instant {
         self.expires
     }
 
-    fn renew(&mut self, terms: &Value) {
+    /// Every coin is asked for, whatever an earlier one's answer; the first failure is returned. A coin
+    /// whose renewal failed keeps the lease it had, which runs on until [`Lease::expires`].
+    fn renew(&mut self, seconds: u64) -> Result<(), LndError> {
+        let mut first = Ok(());
         for outpoint in std::mem::take(&mut self.outpoints) {
-            let mut request = json!({
-                "id": STANDARD.encode(self.id),
-                "outpoint": outpoint_json(&outpoint),
-            });
-            if let (Some(request), Some(terms)) = (request.as_object_mut(), terms.as_object()) {
-                request.extend(terms.clone());
+            let renewed = self.lnd.call(
+                "POST",
+                "/v2/wallet/utxos/lease",
+                Some(&json!({
+                    "id": STANDARD.encode(self.id),
+                    "outpoint": outpoint_json(&outpoint),
+                    "expiration_seconds": seconds.to_string(),
+                })),
+            );
+            if let (Err(e), Ok(())) = (renewed, &first) {
+                first = Err(e);
             }
-            // Best effort: the lease already held runs on until its time.
-            let _ = self
-                .lnd
-                .call("POST", "/v2/wallet/utxos/lease", Some(&request));
         }
+        first
     }
 
-    /// The round was broadcast: the node holds the coins until the spend is buried, so it cannot pick one
-    /// while the transaction is unconfirmed, whatever its backend sees of the mempool.
-    pub fn hold_until_spent(mut self) {
-        self.renew(&json!({"release_after_spend_confs": HOLD_UNTIL_SPEND_CONFS}));
+    /// The round was broadcast: the node holds the coins for two weeks and a day, so it cannot pick one
+    /// while the transaction is unconfirmed, whatever its backend sees of the mempool. The hold has an end
+    /// because a hold until the spend confirms would last for good if the transaction were evicted or
+    /// replaced; by its end an unconfirmed round has expired from the mempools that keep the default.
+    pub fn hold_past_mempool_expiry(mut self) -> Result<(), LndError> {
+        self.renew(BROADCAST_SECONDS)
     }
 
     /// The broadcast failed without saying whether the transaction got out. A spend that never comes must
-    /// not hold the coins for good, so this one has a time limit.
-    pub fn hold_for_a_day(mut self) {
-        self.renew(&json!({"expiration_seconds": UNKNOWN_BROADCAST_SECONDS.to_string()}));
+    /// not hold the coins for long, so this one is shorter.
+    pub fn hold_for_a_day(mut self) -> Result<(), LndError> {
+        self.renew(UNKNOWN_BROADCAST_SECONDS)
     }
 }
 

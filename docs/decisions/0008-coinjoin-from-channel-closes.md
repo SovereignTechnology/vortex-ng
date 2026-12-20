@@ -80,8 +80,10 @@ Facts that shape it:
      CoinJoin's output, and serves one round: a maker in two rounds could otherwise link two channels.
    - **Nothing reaches a maker until the node has shown it will sign**, on a throwaway transaction that states
      each amount one satoshi too high, so its signatures can never be valid.
-   - **After a broadcast the coins are not given back**: held until the spend has six confirmations, or for a
-     day if the call failed without saying whether the transaction got out.
+   - **After a broadcast the coins are not given back**: the node's lease holds them for two weeks and a day
+     (Bitcoin Core's mempool expiry and a day), or for a day if the call failed without saying whether the
+     transaction got out. A hold until the spend confirmed would never end for a transaction evicted or
+     replaced, and LND after 0.21 no longer takes the field it was asked with.
    - **The macaroon** must be mode 600 and baked by `uri:` for exactly the calls used. `signer:generate` is
      not enough of a limit: it also reaches channel and identity keys through `SignOutputRaw`.
 4. **Other nodes (LDK, CLN, Eclair, Phoenix) use slice 1's route**: the mutual close's delivery address is

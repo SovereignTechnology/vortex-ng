@@ -241,6 +241,8 @@ def scenario(root, core, a, b, lab):
         "VORTEX_NG_LND_READ_MACAROON": read,
         "VORTEX_NG_LND_NOSIGN_MACAROON": no_sign,
         "VORTEX_NG_LND_OTHER_CERT": f"{b.dir}/tls.cert",
+        # lncli for A, as a JSON list: the test reads the node's leases with it.
+        "VORTEX_NG_LNCLI": json.dumps(a.command()),
     }
 
 
