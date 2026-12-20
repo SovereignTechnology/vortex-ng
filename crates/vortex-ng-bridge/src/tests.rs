@@ -1070,7 +1070,10 @@ async fn a_session_ends_at_its_longest_however_alive() {
     };
     let bridge = bridge(&url, &directory, Admission::None, timeouts).await;
     let mut raw = Raw::connect(&url, bridge.announcement().bridge).await;
+    // The bridge starts the session's clock after the first and before the second.
+    let asked = std::time::Instant::now();
     raw.start(&directory, &NickIdentity::generate()).await;
+    let opened = std::time::Instant::now();
     let ended = tokio::time::timeout(WAIT, async {
         loop {
             raw.send(Body::Keepalive).await;
@@ -1082,6 +1085,17 @@ async fn a_session_ends_at_its_longest_however_alive() {
     .await
     .expect("the session ended");
     assert_eq!(ended, Body::Close(Close::Done));
+    // Not before its three seconds, and within a tick of the bridge's (one second) and a relay's delivery after.
+    assert!(
+        asked.elapsed() >= Duration::from_secs(3),
+        "{:?}",
+        asked.elapsed()
+    );
+    assert!(
+        opened.elapsed() <= Duration::from_secs(6),
+        "{:?}",
+        opened.elapsed()
+    );
     until("the session closed", || bridge.sessions() == 0).await;
 }
 
