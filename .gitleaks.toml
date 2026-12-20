@@ -1,0 +1,22 @@
+# gitleaks config: the default rules plus named exceptions (repo-scan 2026-12, R-15).
+# Each allowlist names its rule AND its file, so a real secret anywhere else still fails the scan.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Cargo.lock holds only crate names, versions and sha256 checksums"
+targetRules = ["generic-api-key"]
+paths = ['''^Cargo\.lock$''']
+
+[[allowlists]]
+description = "onion-bridge test vectors: synthetic secrets (0x11.., 0x22.., 0x33..) and the public values derived from them"
+targetRules = ["generic-api-key"]
+paths = ['''^docs/jmp/test-vectors/jmp-draft-onion-bridge\.json$''']
+
+[[allowlists]]
+description = "recovery.rs compares a key image with an LSAG signature field; no literal"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^crates/vortex-ng-joinstr/src/recovery\.rs$''']
+regexTarget = "line"
+regexes = ['''key_image == signature\.y0''']
