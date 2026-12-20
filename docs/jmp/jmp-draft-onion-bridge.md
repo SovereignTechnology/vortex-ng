@@ -197,7 +197,16 @@ method, and the client pays it in `open`:
   support it. A bridge MAY ask for more bits as it fills (announcing them), since what one session costs is
   what limits how many one opener can hold.
 - `token`: `admission` in `open` carries a bearer token the operator issued out of band (for example a Cashu
-  token). A bridge MAY offer it, alone or as an alternative to proof of work.
+  token). A bridge MAY offer it, alone or as an alternative to proof of work. It checks the token before anything
+  else, as it checks work, and answers nothing for one it did not issue or that is spent. It spends a session of
+  the token only on a session it opens: once it has reached the directory, before `opened`, giving it back if
+  every relay refused `opened`. A bridge that cannot tell whether `opened` got out, or that stops between the
+  spend and `opened`, keeps the spend: a crash costs at most the sessions being opened. It remembers the
+  `open`s it spent on for as long as their dates are taken, across a restart too, so that a copy of an `open` (a
+  relay may hand one to a restarted bridge) spends nothing. A refusal costs the token nothing, so a bridge MAY
+  stop answering a token that makes many `open`s in a short time. A client sends a token only to the bridge that
+  issued it: any bridge that reads one can spend it. A token that pays for several sessions links them at the
+  bridge; work does not.
 - `none`: only for a private bridge whose relays and key are not published.
 
 ### Unlinked messages
@@ -265,6 +274,12 @@ false view of the channel: offers and public messages from nicks it controls, si
 channel carry no signature. Fidelity bonds limit what such nicks can win; using several bridges and the Nostr
 channel limits what one bridge can hide.
 
+**Tokens** link the sessions they pay for, and the operator who issued a token out of band may know whom it went
+to: a bridge that asks for tokens can link the nicks it carries for one client, round after round, a maker's
+throwaway `!hp2` nick with its own, and maybe to a person. Work carries nothing that links sessions, so a client
+that wants its nicks apart at the bridge uses a bridge that asks for work; that bridge still sees when each of
+its sessions comes and goes, and may link them by that.
+
 **Relays** see that a tunnel key and the bridge key exchange gift wraps, their sizes and their timing, and the
 client's IP address. Per-session tunnel keys keep sessions apart; the relays the client chooses decide who sees
 its address.
@@ -325,5 +340,11 @@ bridged taker, a bridged maker and a maker connected directly. `crates/vortex-ng
 limits against a relay and a directory in memory: the sessions in total and per directory, a client's lines and
 bytes, the budget for what the directory sends (public lines first) and for public lines across sessions, a line
 too long for the onion channel either way, `idle`, `gap`, a session's longest life, the handshake's deadline,
-one session per nick, and an `open`'s work and date. No test trips the bound on answers to `open` on their way or
-the deadline on each write. Tokens are not accepted yet.
+one session per nick, an `open`'s work and date, and a token's sessions, unknown and spent tokens, a refusal
+or an unreachable directory that spends nothing, a token's `open`s at a time, and a copied `open` that offers
+one, before and after a restart. No test trips the bound on
+answers to `open` on their way or the deadline on each write. `vortex-ng bridge --tokens-file` asks for a token
+instead of work (it does not offer both): `vortex-ng bridge tokens` mints them, 32 random bytes in hex each good
+for a number of sessions, and the bridge keeps only their SHA-256 and a log of the sessions spent, with the id
+and date of each `open` it spent on (`crates/vortex-ng-bridge/src/token.rs`). A client gives one per bridge with
+`--bridge-tokens`.

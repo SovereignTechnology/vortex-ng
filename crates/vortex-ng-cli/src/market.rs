@@ -172,6 +172,8 @@ struct Meeting {
     relays: Vec<String>,
     directories: Vec<Directory>,
     bridges: Vec<BridgeAddress>,
+    /// Tokens for those bridges that ask for one.
+    bridge_tokens: Vec<(nostr::key::PublicKey, vortex_ng_bridge::token::Token)>,
     irc: Vec<IrcServer>,
 }
 
@@ -225,6 +227,7 @@ fn meeting(args: &Args) -> Result<Meeting, Failure> {
         }
     };
     let bridges = crate::bridge::addresses(args)?;
+    let bridge_tokens = crate::bridge::tokens(args)?;
     if relays.is_empty() && directories.is_empty() && bridges.is_empty() && irc.is_empty() {
         return Err(usage(
             "give at least one of `--relays`, `--directories`, `--bridge`, `--irc`",
@@ -234,6 +237,7 @@ fn meeting(args: &Args) -> Result<Meeting, Failure> {
         relays,
         directories,
         bridges,
+        bridge_tokens,
         irc,
     })
 }
@@ -464,6 +468,7 @@ pub(crate) fn orderbook(rest: &[String]) -> Result<(), Failure> {
         "relays",
         "directories",
         "bridge",
+        "bridge-tokens",
         "irc",
         "pit",
         "wait",
@@ -489,7 +494,14 @@ pub(crate) fn orderbook(rest: &[String]) -> Result<(), Failure> {
     };
     let channel = channel_network(network);
     let (us, seen_on, book) = runtime()?.block_on(async {
-        let route = route(channel, &meeting.bridges, &meeting.directories, &outbound).await?;
+        let route = route(
+            channel,
+            &meeting.bridges,
+            &meeting.bridge_tokens,
+            &meeting.directories,
+            &outbound,
+        )
+        .await?;
         let (mut client, labels) = channels(
             channel,
             &meeting,
@@ -606,6 +618,7 @@ pub(crate) fn maker(rest: &[String]) -> Result<(), Failure> {
         "relays",
         "directories",
         "bridge",
+        "bridge-tokens",
         "irc",
         "pit",
         "fee-rel",
@@ -690,7 +703,13 @@ pub(crate) fn maker(rest: &[String]) -> Result<(), Failure> {
             )),
             _ => None,
         };
-        let route = route(channel, &meeting.bridges, &meeting.directories, &outbound).await?;
+        let route = route(
+            channel,
+            &meeting.bridges,
+            &meeting.bridge_tokens,
+            &meeting.directories,
+            &outbound,
+        ).await?;
         let (mut client, _) =
             channels(channel, &meeting, &outbound, Role::Maker, serve, route).await?;
         println!(
@@ -941,6 +960,7 @@ pub(crate) fn coinjoin(rest: &[String]) -> Result<(), Failure> {
         "relays",
         "directories",
         "bridge",
+        "bridge-tokens",
         "irc",
         "pit",
         "amount",
@@ -1172,7 +1192,14 @@ pub(crate) fn coinjoin(rest: &[String]) -> Result<(), Failure> {
     let rt = runtime()?;
     let _in_runtime = rt.enter();
     let mut client = rt.block_on(async {
-        let route = route(channel, &meeting.bridges, &meeting.directories, &outbound).await?;
+        let route = route(
+            channel,
+            &meeting.bridges,
+            &meeting.bridge_tokens,
+            &meeting.directories,
+            &outbound,
+        )
+        .await?;
         let (client, _) = channels(
             channel,
             &meeting,

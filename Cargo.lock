@@ -5736,12 +5736,14 @@ dependencies = [
  "futures",
  "nostr",
  "nostr-sdk",
+ "rustix",
  "serde_json",
  "tokio",
  "vortex-ng-channel",
  "vortex-ng-core",
  "vortex-ng-nostr",
  "vortex-ng-onion",
+ "zeroize",
 ]
 
 [[package]]

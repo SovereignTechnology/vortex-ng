@@ -66,8 +66,11 @@ Usage:
                         [--proxy <address> | --direct] [--yes]
   vortex-ng relay-check --relays <url[,url...]> [--proxy <address> | --direct]
   vortex-ng bridge    --network <network> --relays <url[,url...]> --directories <host:port[,...]>
-                      --key-file <file> [--pow <bits>] [--sessions <n>] [--per-directory <n>]
-                      [--lines-per-min <n>] [--bytes-per-min <n>] [--proxy <address> | --direct]
+                      --key-file <file> [--pow <bits> | --tokens-file <file>] [--sessions <n>]
+                      [--per-directory <n>] [--lines-per-min <n>] [--bytes-per-min <n>]
+                      [--proxy <address> | --direct]
+  vortex-ng bridge tokens --key-file <file> --tokens-file <file> --out <file> [--count <n>]
+                      [--sessions <n>]
   vortex-ng --version
 
 where: at least one of these. None is on by default.
@@ -80,7 +83,9 @@ where: at least one of these. None is on by default.
                                    for a machine that cannot reach Tor: every directory node is then reached
                                    through one of them. Without --directories, all those they announce, up
                                    to sixteen (name them when there are more): the bridges then decide
-                                   which directory nodes you see.
+                                   which directory nodes you see. A bridge that asks for a token needs one
+                                   from --bridge-tokens <file> (a file only you can read: one line per
+                                   bridge, its key and token, as its operator hands them out).
   --irc <host:port[,...]>          JoinMarket's IRC pit. TLS unless the host is an onion or loopback;
                                    `irc://host:port` is plain text, for regtest.
 --directories, --bridge and --irc work on regtest only in this pre-release, and are refused elsewhere;
@@ -118,7 +123,12 @@ when a check fails.
 relays, holds one connection for each nick it carries to the directory nodes --directories names, and no
 others, and passes their lines through within its limits. Its key is made in --key-file the first time (a
 file only you can read) and kept there; at start it prints the `--bridge` value clients give. A session costs
-its opener --pow bits of work (default 24; vortex-ng's clients do up to 28). Regtest only in this pre-release.
+its opener --pow bits of work (default 24; vortex-ng's clients do up to 28), or with --tokens-file one session
+of a token its operator issued: `bridge tokens` mints them into --out (one line per client) and adds their
+hashes to --tokens-file, which a running bridge reads again when it changes; taking a line out of it revokes
+that token. Only a session that opens costs one. Sessions spent go in <tokens-file>.spent, made with it: keep
+the two together. A token links every session it pays for at the bridge, and its operator may know whom it went
+to; work does not. Regtest only in this pre-release.
 
 Pools are joinstr's (another protocol, over Nostr relays): one coin worth the denomination plus 500 to 5000 sat
 goes in, one output of the denomination less a share of the mining fee comes out, in the next mixdepth; nobody
@@ -183,6 +193,9 @@ fn run(args: &[String]) -> Result<(), Failure> {
         [command, rest @ ..] if command == "lnd-coins" => lightning::lnd_coins(rest),
         [command, rest @ ..] if command == "pools" => pool::pools(rest),
         [command, rest @ ..] if command == "relay-check" => relay_check::relay_check(rest),
+        [group, command, rest @ ..] if group == "bridge" && command == "tokens" => {
+            bridge::mint(rest)
+        }
         [command, rest @ ..] if command == "bridge" => bridge::bridge(rest),
         [group, command, rest @ ..] if group == "pool" && command == "join" => pool::join(rest),
         [group, command, rest @ ..] if group == "pool" && command == "create" => pool::create(rest),

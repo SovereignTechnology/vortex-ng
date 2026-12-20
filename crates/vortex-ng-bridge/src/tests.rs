@@ -25,6 +25,7 @@ use crate::announce::{AnnouncedDirectory, BridgeAddress, announcement_event, rea
 use crate::frame::{Admission, Body, Close, Frame, MAX_PIECE_COST, pieces};
 use crate::link::{Joiner, Reorder, frame_rumor, open_frame, random_hex, wrap_frame};
 use crate::service::{Bridge, BridgeConfig, Timeouts};
+use crate::token;
 use crate::tunnel::{BridgeTunnel, Bridges, find_announcement};
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -73,6 +74,7 @@ async fn bridge_for(
             })
             .collect(),
         admission,
+        tokens: None,
         limits,
         relay_outbound: Outbound::Direct,
         directory_outbound: Outbound::Direct,
@@ -416,6 +418,8 @@ struct Raw {
     reorder: Reorder,
     /// The last rumor sent, to send it again in a new wrap.
     last: Option<UnsignedEvent>,
+    /// What `open` says it pays with: `pow` unless a test sets a token.
+    admission: String,
 }
 
 impl Raw {
@@ -443,6 +447,7 @@ impl Raw {
             ready: VecDeque::new(),
             reorder: Reorder::new(0),
             last: None,
+            admission: "pow".into(),
         }
     }
 
@@ -559,7 +564,7 @@ impl Raw {
             nick: as_nick.into(),
             pubkey,
             proof,
-            admission: "pow".into(),
+            admission: self.admission.clone(),
         };
         self.send_dated(open, bits, below, dated).await;
     }
@@ -1156,6 +1161,7 @@ async fn directories_are_reached_only_on_paths_of_their_own() {
             id: None,
         }],
         admission: Admission::Pow(8),
+        tokens: None,
         limits: Limits::default(),
         relay_outbound: Outbound::Direct,
         directory_outbound,
@@ -1406,6 +1412,7 @@ async fn a_stopped_bridge_leaves_the_directory_to_the_next_and_routes_keep_their
             id: None,
         }],
         admission: Admission::Pow(8),
+        tokens: None,
         limits: Limits::default(),
         relay_outbound: Outbound::Direct,
         directory_outbound: Outbound::Direct,
@@ -1476,4 +1483,291 @@ async fn one_attempt_tries_each_way_a_tunnel_has_once() {
         asked.windows(2).all(|pair| pair[1] == (pair[0] + 1) % 3),
         "{asked:?}"
     );
+}
+
+/// A directory of its own for a test's files, removed with it.
+struct Scratch(std::path::PathBuf);
+
+impl Scratch {
+    fn new() -> Scratch {
+        let dir = std::env::temp_dir().join(format!(
+            "vortex-ng-bridge-test-{}-{:016x}",
+            std::process::id(),
+            vortex_ng_core::tx::random_u64()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        Scratch(dir)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A bridge to `directory` that asks for a token from the tokens file `tokens`.
+fn token_config(relay: &str, directory: &TestDirectory, tokens: &std::path::Path) -> BridgeConfig {
+    BridgeConfig {
+        keys: Keys::generate(),
+        network: NETWORK.into(),
+        relays: vec![relay.to_string()],
+        directories: vec![AnnouncedDirectory {
+            location: location(directory),
+            id: directory.directory().id,
+        }],
+        admission: Admission::Token,
+        tokens: Some(tokens.to_path_buf()),
+        limits: Limits::default(),
+        relay_outbound: Outbound::Direct,
+        directory_outbound: Outbound::Direct,
+        timeouts: Timeouts::default(),
+    }
+}
+
+/// How many sessions a bridge spent from the tokens file `tokens`, as its log says.
+fn spent(tokens: &std::path::Path) -> usize {
+    let mut log = tokens.as_os_str().to_owned();
+    log.push(".spent");
+    std::fs::read_to_string(log)
+        .unwrap()
+        .lines()
+        .filter(|line| !line.is_empty())
+        .count()
+}
+
+#[tokio::test]
+async fn a_token_pays_for_the_sessions_that_open_and_nothing_else_is_answered() {
+    let relay = MockRelay::run().await.unwrap();
+    let url = relay.url().await.to_string();
+    let directory = TestDirectory::start(NETWORK, None).await;
+    let scratch = Scratch::new();
+    let path = scratch.0.join("tokens");
+    let minted = token::mint(&path, 2, 2).unwrap();
+    let (a, b) = (minted[0].as_str(), minted[1].as_str());
+    let config = token_config(&url, &directory, &path);
+    let bridge = Bridge::start(config.clone()).await.unwrap();
+    assert_eq!(bridge.announcement().admission, Admission::Token);
+    let key = bridge.announcement().bridge;
+    let here = location(&directory);
+
+    // Work instead of a token, a token it did not issue, or one written otherwise: no answer, nothing spent.
+    for admission in ["pow".to_string(), "cd".repeat(32), a.to_uppercase()] {
+        let identity = NickIdentity::generate();
+        let mut raw = Raw::connect(&url, key).await;
+        raw.admission = admission;
+        raw.send_open(&here, &identity, identity.nick(), 8, false, unix_now())
+            .await;
+        assert!(raw.silence().await, "an open without a token was answered");
+    }
+
+    // A refusal costs nothing; the same `open` again is not answered.
+    let mut raw = Raw::connect(&url, key).await;
+    raw.admission = a.to_string();
+    assert_eq!(
+        raw.open("elsewhere.onion:5222", &NickIdentity::generate(), 0)
+            .await,
+        Body::Close(Close::Refused)
+    );
+    raw.resend().await;
+    assert!(raw.silence().await, "a replayed open was answered");
+    assert_eq!(spent(&path), 0);
+
+    // Each session that opens costs one; a token with none left is not answered.
+    for _ in 0..2 {
+        let mut raw = Raw::connect(&url, key).await;
+        raw.admission = a.to_string();
+        raw.start(&directory, &NickIdentity::generate()).await;
+    }
+    assert_eq!((bridge.sessions(), spent(&path)), (2, 2));
+    let identity = NickIdentity::generate();
+    let mut raw = Raw::connect(&url, key).await;
+    raw.admission = a.to_string();
+    raw.send_open(&here, &identity, identity.nick(), 0, false, unix_now())
+        .await;
+    assert!(raw.silence().await, "a spent token was answered");
+
+    // Another token pays for itself; one minted while the bridge runs counts from its first use.
+    let mut raw = Raw::connect(&url, key).await;
+    raw.admission = b.to_string();
+    assert_eq!(
+        raw.open(&here, &NickIdentity::generate(), 0).await,
+        Body::Opened
+    );
+    let later = token::mint(&path, 1, 1).unwrap();
+    let mut raw = Raw::connect(&url, key).await;
+    raw.admission = later[0].as_str().to_string();
+    assert_eq!(
+        raw.open(&here, &NickIdentity::generate(), 0).await,
+        Body::Opened
+    );
+    assert_eq!(spent(&path), 4);
+
+    // Restarted, the bridge reads the last minutes' wraps from its relay again: the `open`s it spent on spend
+    // nothing twice, and the tokens keep what they had left.
+    drop(bridge);
+    let bridge = loop {
+        match Bridge::start(config.clone()).await {
+            Ok(bridge) => break bridge,
+            // The stopped bridge lets its tokens go as its task ends.
+            Err(why) if why.contains("another bridge") => {
+                tokio::time::sleep(Duration::from_millis(100)).await
+            }
+            Err(why) => panic!("{why}"),
+        }
+    };
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!((bridge.sessions(), spent(&path)), (0, 4));
+    let mut raw = Raw::connect(&url, key).await;
+    raw.admission = b.to_string();
+    assert_eq!(
+        raw.open(&here, &NickIdentity::generate(), 0).await,
+        Body::Opened
+    );
+    assert_eq!(spent(&path), 5);
+
+    // One bridge to a tokens file, and none without one.
+    let why = Bridge::start(token_config(&url, &directory, &path))
+        .await
+        .unwrap_err();
+    assert!(why.contains("another bridge"), "{why}");
+    let mut config = token_config(&url, &directory, &path);
+    config.tokens = None;
+    assert!(Bridge::start(config).await.is_err());
+}
+
+#[tokio::test]
+async fn a_token_pays_only_once_the_directory_is_reached() {
+    let relay = MockRelay::run().await.unwrap();
+    let url = relay.url().await.to_string();
+    let directory = TestDirectory::start(NETWORK, None).await;
+    // A directory the bridge announces and cannot reach: nothing listens there.
+    let gone = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("127.0.0.1:{}", listener.local_addr().unwrap().port())
+    };
+    let scratch = Scratch::new();
+    let path = scratch.0.join("tokens");
+    let token = token::mint(&path, 1, 1).unwrap().remove(0);
+    let mut config = token_config(&url, &directory, &path);
+    config.directories.push(AnnouncedDirectory {
+        location: gone.clone(),
+        id: None,
+    });
+    let bridge = Bridge::start(config).await.unwrap();
+    let key = bridge.announcement().bridge;
+
+    // Its one session is held while the bridge tries, and given back each time.
+    for _ in 0..2 {
+        let mut raw = Raw::connect(&url, key).await;
+        raw.admission = token.as_str().to_string();
+        assert_eq!(
+            raw.open(&gone, &NickIdentity::generate(), 0).await,
+            Body::Close(Close::Directory)
+        );
+        until("the session ends", || bridge.sessions() == 0).await;
+    }
+    assert_eq!(spent(&path), 0);
+    let mut raw = Raw::connect(&url, key).await;
+    raw.admission = token.as_str().to_string();
+    raw.start(&directory, &NickIdentity::generate()).await;
+    assert_eq!((bridge.sessions(), spent(&path)), (1, 1));
+}
+
+#[tokio::test]
+async fn a_token_makes_only_so_many_opens_at_a_time() {
+    let relay = MockRelay::run().await.unwrap();
+    let url = relay.url().await.to_string();
+    let directory = TestDirectory::start(NETWORK, None).await;
+    let scratch = Scratch::new();
+    let path = scratch.0.join("tokens");
+    let minted = token::mint(&path, 2, 1).unwrap();
+    let bridge = Bridge::start(token_config(&url, &directory, &path))
+        .await
+        .unwrap();
+    let key = bridge.announcement().bridge;
+
+    // Refusals cost a token nothing, but past sixteen `open`s in ten minutes it is not answered.
+    for _ in 0..16 {
+        let mut raw = Raw::connect(&url, key).await;
+        raw.admission = minted[0].as_str().to_string();
+        assert_eq!(
+            raw.open("elsewhere.onion:5222", &NickIdentity::generate(), 0)
+                .await,
+            Body::Close(Close::Refused)
+        );
+    }
+    let mut raw = Raw::connect(&url, key).await;
+    raw.admission = minted[0].as_str().to_string();
+    let identity = NickIdentity::generate();
+    raw.send_open(
+        &location(&directory),
+        &identity,
+        identity.nick(),
+        0,
+        false,
+        unix_now(),
+    )
+    .await;
+    assert!(raw.silence().await, "a seventeenth open was answered");
+    // Another token is not held back by it.
+    let mut raw = Raw::connect(&url, key).await;
+    raw.admission = minted[1].as_str().to_string();
+    raw.start(&directory, &NickIdentity::generate()).await;
+    assert_eq!(spent(&path), 1);
+}
+
+#[tokio::test]
+async fn the_tunnel_pays_only_the_bridge_its_token_is_for() {
+    let relay = MockRelay::run().await.unwrap();
+    let url = relay.url().await.to_string();
+    let directory = TestDirectory::start(NETWORK, None).await;
+    let scratch = Scratch::new();
+    let path = scratch.0.join("tokens");
+    let minted = token::mint(&path, 1, 1).unwrap();
+    let bridge = Bridge::start(token_config(&url, &directory, &path))
+        .await
+        .unwrap();
+    let announcement = bridge.announcement().clone();
+    let identity = NickIdentity::generate();
+    let place = directory.directory();
+
+    // Without a token for this bridge, the tunnel sends it nothing.
+    let others = [(Keys::generate().public_key(), minted[0].clone())];
+    for bridges in [
+        Bridges::new(
+            std::slice::from_ref(&announcement),
+            Outbound::Direct,
+            8,
+            WAIT,
+        ),
+        Bridges::new(
+            std::slice::from_ref(&announcement),
+            Outbound::Direct,
+            8,
+            WAIT,
+        )
+        .with_tokens(&others),
+    ] {
+        let why = match vortex_ng_onion::Tunnel::open(&bridges, &place, &identity, NETWORK, 0).await
+        {
+            Ok(_) => panic!("a session opened without a token"),
+            Err(why) => why,
+        };
+        assert!(why.contains("none was given"), "{why}");
+    }
+    assert_eq!(spent(&path), 0);
+
+    // With its own, the nick reaches the directory through it.
+    let tunnel =
+        BridgeTunnel::new(&announcement, Outbound::Direct, 8, WAIT).with_token(minted[0].clone());
+    let _channel = OnionChannel::connect(
+        identity,
+        onion_config(&directory, Some(tunnel)),
+        &Outbound::Direct,
+    )
+    .await
+    .unwrap();
+    until("the nick on the directory", || directory.nicks().len() == 1).await;
+    assert_eq!((bridge.sessions(), spent(&path)), (1, 1));
 }

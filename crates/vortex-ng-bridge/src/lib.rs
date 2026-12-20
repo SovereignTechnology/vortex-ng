@@ -13,8 +13,8 @@
 //! lines in the session's own nick; from the directory, private and public lines, its handshake and the
 //! nick-authentication challenge and result. It answers the directory's pings itself and never forwards peer
 //! lists. It opens a session only for a directory it announced, answers only on its own relays, keeps no state
-//! and sends nothing for an `open` that does not carry the proof of work (NIP-13) it asks, and enforces the
-//! limits it announces.
+//! and sends nothing for an `open` that does not pay what it asks (proof of work, NIP-13, or an operator's token,
+//! [`token`]), and enforces the limits it announces.
 //!
 //! The bridge sees what a directory sees about its clients' nicks, plus their relay sets and the timing of
 //! their Nostr traffic; it does not see their IP addresses, and the encrypted steps of a round stay
@@ -25,6 +25,7 @@ pub mod announce;
 pub mod frame;
 pub mod link;
 pub mod service;
+pub mod token;
 pub mod tunnel;
 
 #[cfg(test)]

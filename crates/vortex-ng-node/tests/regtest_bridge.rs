@@ -116,6 +116,7 @@ async fn a_bridged_taker_confirms_a_round_with_a_maker_on_the_directory() {
             id: here.id.clone(),
         }],
         admission: Admission::Pow(POW_BITS),
+        tokens: None,
         limits: Limits::default(),
         relay_outbound: Outbound::Direct,
         directory_outbound: Outbound::Direct,
