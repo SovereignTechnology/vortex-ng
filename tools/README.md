@@ -79,6 +79,13 @@
   `tr0`, P2WPKH in `sw0`): `tr0` on the PR #643 checkout and `sw0` on joinmarket-ng main's, bonds on, pass in
   both directions. Still not covered: `wsh0` (joinmarket-ng has no such pit), Tor, more than one relay, channel
   rings.
+  **Run 2026-12-19, through a bridge** (`CHANNEL=onion BRIDGE=1`, `sw0`, bonds on; the commit that adds this note,
+  joinmarket-ng 0.44.1 at `3dc893bc`, Bitcoin Core v32.1.0, Kata): joinmarket-ng's own directory server, with nick
+  authentication, and its two makers. vortex-ng's taker had no proxy: it reached the directory only through a
+  vortex-ng bridge (the onion bridge draft, issue #48) on the test's relay, admitted by proof of work, and
+  connected to no maker directly. Its round confirmed (3 inputs, 6 outputs), and the directory's log shows it
+  relayed the taker's `!fill`, `!auth` and `!tx` to both makers (3 each) and 4 of each maker's lines back. Round B
+  (joinmarket-ng's taker with two vortex-ng makers) passed in the same run.
 - `mixed-interop/run.sh`: one JoinMarket round with makers of three implementations (issue #51):
   joinmarket-clientserver (v0.9.12), JoinMarket-NG (0.44.1) and vortex-ng, one maker each, on regtest. They
   meet on joinmarket-clientserver's directory node in its testing mode (plain TCP on loopback, no Tor), where
