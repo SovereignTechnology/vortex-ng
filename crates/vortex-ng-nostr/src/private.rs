@@ -11,6 +11,7 @@ use nostr::nips::nip44::{self, Version};
 use nostr::nips::nip59::UnwrappedGift;
 use nostr::prelude::{
     Event, EventBuilder, FinalizeEvent, FinalizeUnsignedEvent, Keys, Kind, Tag, Timestamp,
+    UnsignedEvent,
 };
 use vortex_ng_core::bitcoin::hex::DisplayHex;
 use vortex_ng_core::bitcoin::secp256k1::Secp256k1;
@@ -107,21 +108,33 @@ fn seal_and_wrap(
     now: u64,
     ttl: u64,
 ) -> Result<Event, ChannelError> {
-    let ts = Timestamp::from_secs(now);
     let rumor = EventBuilder::new(Kind::Custom(KIND_PRIVATE), content)
         .tags(tags)
-        .custom_created_at(ts)
+        .custom_created_at(Timestamp::from_secs(now))
         .finalize_unsigned(sender.nostr().public_key());
-    let sealed = nip44::encrypt(
-        sender.nostr().secret_key(),
-        recipient,
-        rumor.as_json(),
-        Version::V2,
-    )
-    .map_err(crypto)?;
+    wrap_rumor(sender.nostr(), recipient, &rumor, now, ttl)
+}
+
+/// `rumor` (by `sender`) sealed by `sender` and gift-wrapped for `recipient` by a one-time key (NIP-59), the
+/// seal and the wrap dated `now`, the wrap expiring `ttl` seconds later (NIP-40).
+pub fn wrap_rumor(
+    sender: &Keys,
+    recipient: &nostr::key::PublicKey,
+    rumor: &UnsignedEvent,
+    now: u64,
+    ttl: u64,
+) -> Result<Event, ChannelError> {
+    if rumor.pubkey != sender.public_key() {
+        return Err(ChannelError::Invalid(
+            "a rumor sealed by another key than its author's",
+        ));
+    }
+    let ts = Timestamp::from_secs(now);
+    let sealed = nip44::encrypt(sender.secret_key(), recipient, rumor.as_json(), Version::V2)
+        .map_err(crypto)?;
     let seal = EventBuilder::new(Kind::Seal, sealed)
         .custom_created_at(ts)
-        .finalize(sender.nostr())?;
+        .finalize(sender)?;
     let one_time = Keys::generate();
     let wrapped = nip44::encrypt(
         one_time.secret_key(),
@@ -140,6 +153,18 @@ fn seal_and_wrap(
         ])
         .custom_created_at(ts)
         .finalize(&one_time)?)
+}
+
+/// The sender (the seal's signer, who is also the rumor's author) and the rumor of a gift wrap addressed to
+/// `recipient`. rust-nostr checks the wrap's and the seal's signatures and that the rumor's author signed the
+/// seal; the rumor's kind, tags and content are the caller's to check, and its `id`, if it carries one, is
+/// not checked: compute it.
+pub fn unwrap_rumor(
+    recipient: &Keys,
+    wrap: &Event,
+) -> Result<(nostr::key::PublicKey, UnsignedEvent), ChannelError> {
+    let gift = UnwrappedGift::from_gift_wrap(recipient, wrap).map_err(crypto)?;
+    Ok((gift.sender, gift.rumor))
 }
 
 /// The largest gift wrap this channel sends (the draft's worst case), to `recipient`, expiring `ttl` seconds after

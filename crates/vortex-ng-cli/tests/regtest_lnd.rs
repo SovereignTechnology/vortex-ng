@@ -20,13 +20,13 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::str::FromStr;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use nostr_sdk::prelude::MockRelay;
 use vortex_ng_chain::{Auth, CoreRpc};
 use vortex_ng_core::bitcoin::{Address, Network, OutPoint, Txid};
 use vortex_ng_core::offer::Pit;
 use vortex_ng_core::tx::random_u64;
+use vortex_ng_nostr::testing::mock_relay;
 use vortex_ng_wallet::{PitWallet, Seed};
 
 const WORDS: &str =
@@ -191,6 +191,50 @@ async fn a_coinjoin_spends_what_a_close_left_in_an_lnd_wallet() {
         println!("skipped: tools/lnd-itest/run.sh sets the environment");
         return;
     };
+    let lncli: Vec<String> = serde_json::from_str(
+        &env("VORTEX_NG_LNCLI").expect("tools/lnd-itest/drive.py sets VORTEX_NG_LNCLI"),
+    )
+    .unwrap();
+    // The node's leases: each one's outpoint and when it ends (unix seconds).
+    let leases = || -> Vec<(OutPoint, u64)> {
+        let output = Command::new(&lncli[0])
+            .args(&lncli[1..])
+            .args(["wallet", "listleases"])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let listed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let number = |value: &serde_json::Value| {
+            value
+                .as_u64()
+                .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
+                .unwrap()
+        };
+        // lncli prints the leases as a list, each outpoint as `txid:index`; the RPC's own form is an object with
+        // `locked_utxos`, each outpoint an object. Either is read; anything else is an error, not "no leases".
+        listed
+            .get("locked_utxos")
+            .unwrap_or(&listed)
+            .as_array()
+            .unwrap_or_else(|| panic!("not a list of leases: {listed}"))
+            .iter()
+            .map(|lease| {
+                let outpoint = match &lease["outpoint"] {
+                    serde_json::Value::String(text) => OutPoint::from_str(text).unwrap(),
+                    object => OutPoint::new(
+                        Txid::from_str(object["txid_str"].as_str().unwrap()).unwrap(),
+                        u32::try_from(number(&object["output_index"])).unwrap(),
+                    ),
+                };
+                (outpoint, number(&lease["expiration"]))
+            })
+            .collect()
+    };
     let rpc = CoreRpc::new(
         &url,
         &Auth::CookieFile(PathBuf::from(&cookie)),
@@ -281,7 +325,7 @@ async fn a_coinjoin_spends_what_a_close_left_in_an_lnd_wallet() {
     std::fs::set_permissions(&open_macaroon, std::fs::Permissions::from_mode(0o644)).unwrap();
     check_refused(lnd_coins("regtest", &cert, &open_macaroon), "other users");
 
-    let relay = MockRelay::run().await.unwrap();
+    let relay = mock_relay().await;
     let relay_url = relay.url().await.to_string();
     let sink = PitWallet::new(
         &Seed::from_mnemonic(WORDS, "lnd-sink", Network::Regtest).unwrap(),
@@ -439,6 +483,31 @@ async fn a_coinjoin_spends_what_a_close_left_in_an_lnd_wallet() {
             .find_map(|line| line.strip_prefix("Broadcast "))
             .expect("the broadcast txid");
         let txid = Txid::from_str(txid).unwrap();
+        // While the round is unconfirmed, the node holds each of its coins in it for two weeks and a day
+        // (past the mempool's expiry), not until a spend that might never come.
+        let unconfirmed = rpc
+            .raw_transaction(&txid)
+            .unwrap()
+            .expect("the round, in the mempool");
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let held: Vec<(OutPoint, u64)> = leases()
+            .into_iter()
+            .filter(|(outpoint, _)| {
+                unconfirmed
+                    .input
+                    .iter()
+                    .any(|input| input.previous_output == *outpoint)
+            })
+            .collect();
+        let hold = 15 * 86_400;
+        assert!(
+            held.iter()
+                .all(|(_, until)| (now + hold - 600..=now + hold + 60).contains(until)),
+            "now {now}: {held:?}"
+        );
         rpc.generate_to_address(1, &sink).unwrap();
         let tx = rpc.raw_transaction(&txid).unwrap().expect("the round");
 
@@ -449,6 +518,11 @@ async fn a_coinjoin_spends_what_a_close_left_in_an_lnd_wallet() {
             .filter(|coin| inputs.contains(&coin.outpoint))
             .collect();
         assert!(!spent.is_empty(), "no coin of LND's in the round");
+        assert_eq!(
+            held.len(),
+            spent.len(),
+            "every coin of LND's in the round is held"
+        );
         assert!(
             spent
                 .iter()

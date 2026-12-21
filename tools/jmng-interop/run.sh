@@ -34,6 +34,9 @@
 # taker reaches them through the same kind of proxy, run by vortex-ng's test, which knows maker 1's onion and
 # refuses maker 2's. The directory must have relayed none of the taker's round lines to maker 1 and none of
 # maker 1's answers, and relayed maker 2's both ways.
+# With BRIDGE=1 (CHANNEL=onion only), round A's taker has no proxy: it reaches the directory only through a
+# vortex-ng bridge (the onion bridge draft, #48) that vortex-ng's test runs on its relay, and connects to no
+# maker directly. The directory must then have relayed the taker's round lines to both makers, and theirs back.
 set -euo pipefail
 
 VORTEX_NG_REPO=https://github.com/SovereignTechnology/vortex-ng.git
@@ -50,9 +53,12 @@ PORT=18443
 BONDS=${BONDS:-1}
 PIT=${PIT:-sw0}
 CHANNEL=${CHANNEL:-nostr}
+BRIDGE=${BRIDGE:-0}
 DIRECTORY_PORT=15222
 DIRECTORY_ID=test:jm-directory-$DIRECTORY_PORT
 case "$CHANNEL" in nostr|onion) ;; *) echo "CHANNEL=$CHANNEL: nostr or onion" >&2; exit 97 ;; esac
+case "$BRIDGE" in 0) ;; 1) [ "$CHANNEL" = onion ] || { echo "BRIDGE=1 needs CHANNEL=onion" >&2; exit 97; } ;;
+  *) echo "BRIDGE=$BRIDGE: 0 or 1" >&2; exit 97 ;; esac
 case "$PIT" in
   sw0) address_type=p2wpkh ;;
   tr0) address_type=p2tr ;;
@@ -166,15 +172,20 @@ key = os.urandom(32)
 check = hashlib.sha3_256(b".onion checksum" + key + b"\x03").digest()[:2]
 print(base64.b32encode(key + check + b"\x03").decode().lower() + ".onion")'
 }
-# What tells vortex-ng's test to meet on the directory, and which onion is on this machine.
+# What tells vortex-ng's test to meet on the directory; round A's taker gets its way out of its own.
 onion_env=()
 maker_onions=()
 our_onions=()
+taker_env=()  # round A's taker: the test proxy that knows maker 1's onion, or (BRIDGE=1) the bridge alone
 if [ "$CHANNEL" = onion ]; then
   maker_onions=("$(new_onion)" "$(new_onion)")
   our_onions=("$(new_onion)" "$(new_onion)")
-  onion_env=("VORTEX_NG_INTEROP_DIRECTORY=127.0.0.1:$DIRECTORY_PORT" "VORTEX_NG_INTEROP_DIRECTORY_ID=$DIRECTORY_ID"
-    "VORTEX_NG_INTEROP_ONIONS=${maker_onions[0]}")
+  onion_env=("VORTEX_NG_INTEROP_DIRECTORY=127.0.0.1:$DIRECTORY_PORT" "VORTEX_NG_INTEROP_DIRECTORY_ID=$DIRECTORY_ID")
+  if [ "$BRIDGE" = 1 ]; then
+    taker_env=(VORTEX_NG_INTEROP_BRIDGE=1)
+  else
+    taker_env=("VORTEX_NG_INTEROP_ONIONS=${maker_onions[0]}")
+  fi
 fi
 # Where joinmarket-ng's side meets ours: the relay vortex-ng's test runs, or the directory.
 meeting() { if [ "$CHANNEL" = onion ]; then echo "127.0.0.1:$DIRECTORY_PORT"; else echo "nostr:$1"; fi; }
@@ -195,11 +206,11 @@ start_vortex() {  # $1 = role, $2 = its directory, then settings of its own (NAM
   for _ in $(seq 1 600); do [ -s "$dir/relay.url" ] && break; kill -0 "$vortex_pid" 2>/dev/null || break; sleep 1; done
   [ -s "$dir/relay.url" ] || { echo "vortex-ng ($role) did not start its relay"; show "$logs/vortex-$role.log" 40; return 1; }
 }
-report() { grep -E 'relay at|directory at|answered on the directory|maker .* (announced|nick)|taker nick|CoinJoin .* confirmed|Commitment announced|answered !error|panicked|failed|test result|refuses' "$1" | cut -c1-400 || true; }
+report() { grep -E 'relay at|directory at|bridge|answered on the directory|maker .* (announced|nick)|taker nick|CoinJoin .* confirmed|Commitment announced|answered !error|panicked|failed|test result|refuses' "$1" | cut -c1-400 || true; }
 
 # ---- A: joinmarket-ng makers, vortex-ng taker ------------------------------------------------------------
 rc_a=0
-start_vortex taker "$work/a" || rc_a=22
+start_vortex taker "$work/a" "${taker_env[@]}" || rc_a=22
 maker_pids=()
 if [ "$rc_a" -eq 0 ]; then
   relay=$(cat "$work/a/relay.url")
@@ -245,7 +256,7 @@ if [ "$rc_a" -eq 0 ]; then
   done
   wait "$vortex_pid" || { rc=$?; [ "$rc_a" -ne 0 ] || rc_a=$rc; }
 fi
-echo "== A ($CHANNEL, $PIT, bonds $BONDS): vortex-ng taker with joinmarket-ng makers (exit $rc_a)"
+echo "== A ($CHANNEL, $PIT, bonds $BONDS, bridge $BRIDGE): vortex-ng taker with joinmarket-ng makers (exit $rc_a)"
 report "$logs/vortex-taker.log"
 if [ "$rc_a" -ne 0 ]; then
   show "$logs/vortex-taker.log" 40
@@ -275,7 +286,17 @@ else
         "!fill/!auth/!tx to it, and $(grep -c -E "PRIVMSG routing: $nick -> $taker " "$logs/directory.log" || true)" \
         "of its lines to the taker"
     done
-    if [ "$rc_a" -eq 0 ]; then
+    if [ "$rc_a" -eq 0 ] && [ "$BRIDGE" = 1 ]; then
+      # The checkout under test must say it took the bridge: one that does not read VORTEX_NG_INTEROP_BRIDGE
+      # reaches the directory directly, and the directory relays its lines all the same.
+      if ! grep -q '^the taker reaches the directory through the bridge (' "$logs/vortex-taker.log"; then
+        echo "Bridge: the taker's log does not show it reached the directory through the bridge"; rc_a=28
+      elif [ "${relayed[1]}" -ge 3 ] && [ "${relayed[2]}" -ge 3 ]; then
+        echo "Bridge: no direct connection; the directory relayed the taker's round lines to both makers"
+      else
+        echo "Bridge: expected at least 3 relayed lines for each maker"; rc_a=28
+      fi
+    elif [ "$rc_a" -eq 0 ]; then
       if [ "${relayed[1]}" -eq 0 ] && [ "${relayed[2]}" -ge 3 ]; then
         echo "Direct connection: maker 1 reached directly, maker 2 through the directory after its onion was refused"
       else

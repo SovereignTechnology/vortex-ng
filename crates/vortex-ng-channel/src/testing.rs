@@ -4,6 +4,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional};
@@ -29,6 +30,7 @@ use crate::{Channel, ChannelError, Incoming, Next};
 pub struct AuthSocks {
     addr: SocketAddr,
     seen: Arc<Mutex<Vec<(String, String)>>>,
+    accepted: Arc<AtomicUsize>,
     task: JoinHandle<()>,
 }
 
@@ -45,9 +47,12 @@ impl AuthSocks {
         let addr = listener.local_addr()?;
         let seen = Arc::new(Mutex::new(Vec::new()));
         let record = Arc::clone(&seen);
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&accepted);
         let onions = Arc::new(onions);
         let task = tokio::spawn(async move {
             while let Ok((conn, _)) = listener.accept().await {
+                count.fetch_add(1, Ordering::SeqCst);
                 let record = Arc::clone(&record);
                 let onions = Arc::clone(&onions);
                 tokio::spawn(async move {
@@ -55,7 +60,12 @@ impl AuthSocks {
                 });
             }
         });
-        Ok(AuthSocks { addr, seen, task })
+        Ok(AuthSocks {
+            addr,
+            seen,
+            accepted,
+            task,
+        })
     }
 
     /// The proxy's address.
@@ -69,6 +79,12 @@ impl AuthSocks {
             .lock()
             .map(|seen| seen.clone())
             .unwrap_or_default()
+    }
+
+    /// How many TCP connections the proxy has accepted so far, whether or not a request followed (a command that
+    /// only checks something answers opens one and closes it).
+    pub fn accepted(&self) -> usize {
+        self.accepted.load(Ordering::SeqCst)
     }
 
     /// The different usernames seen so far.
