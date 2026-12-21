@@ -30,5 +30,6 @@ description = "recovery.rs compares a key image with an LSAG signature field; no
 targetRules = ["generic-api-key"]
 condition = "AND"
 paths = ['''^crates/vortex-ng-joinstr/src/recovery\.rs$''']
-regexTarget = "line"
-regexes = ['''key_image == signature\.y0''']
+# The finding's own match text only, so anything else on that line is still scanned.
+regexTarget = "match"
+regexes = ['''^a\.key_image == signature\.y0\s*$''']
