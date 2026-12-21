@@ -544,6 +544,11 @@ impl Hub {
             let _ = live.frames.try_send(received.frame);
             return;
         }
+        // An `open` already handled, or spent on before a restart (the tokens log), is not heard again: neither set
+        // aside nor paid for again.
+        if self.opens.contains(&rumor) {
+            return;
+        }
         // Only an `open` the bridge's terms admit is set aside: one they refuse could not open a session anyway,
         // and must not take a place among those set aside.
         let Some(holder) = self.admitted(&received) else {

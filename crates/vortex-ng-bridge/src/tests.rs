@@ -1656,7 +1656,7 @@ async fn opens_set_aside_cost_their_token_attempts_once_each() {
     let directory = TestDirectory::start(NETWORK, None).await;
     let scratch = Scratch::new();
     let path = scratch.0.join("tokens");
-    let minted = token::mint(&path, 2, 2).unwrap();
+    let minted = token::mint(&path, 2, 3).unwrap();
     let config = token_config(&url, &directory, &path);
     let key = config.keys.public_key();
     let here = location(&directory);
@@ -1667,7 +1667,17 @@ async fn opens_set_aside_cost_their_token_attempts_once_each() {
         raw
     };
 
-    // Fifteen `open`s paid by one token, each in two wraps, which the relay holds for a bridge not started yet.
+    // A session the token paid for, then the bridge stops; while it is stopped, fifteen more `open`s paid by the
+    // token, each in two wraps. The relay holds them all for it.
+    let bridge = Bridge::start(config.clone()).await.unwrap();
+    assert_eq!(
+        paying(0)
+            .await
+            .open(&here, &NickIdentity::generate(), 0)
+            .await,
+        Body::Opened
+    );
+    drop(bridge);
     for _ in 0..15 {
         let mut raw = paying(0).await;
         let identity = NickIdentity::generate();
@@ -1675,8 +1685,18 @@ async fn opens_set_aside_cost_their_token_attempts_once_each() {
             .await;
         raw.resend().await;
     }
-    // Started, the bridge sets them aside: none opens, and each costs the token one attempt of its sixteen, once.
-    let bridge = Bridge::start(config).await.unwrap();
+    // Started again, the bridge sets the fifteen aside: none opens, and each costs the token one attempt of its
+    // sixteen, once. The one it spent on before, its tokens log names: that costs nothing again.
+    let bridge = loop {
+        match Bridge::start(config.clone()).await {
+            Ok(bridge) => break bridge,
+            // The stopped bridge lets its tokens go as its task ends.
+            Err(why) if why.contains("another bridge") => {
+                tokio::time::sleep(Duration::from_millis(100)).await
+            }
+            Err(why) => panic!("{why}"),
+        }
+    };
     assert_eq!(
         paying(0)
             .await
