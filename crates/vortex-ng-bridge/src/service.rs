@@ -346,12 +346,14 @@ struct Hub {
 /// which `open`s among them the bridge took before it stopped: each would make a session again for a client that
 /// has gone, holding that client's nick. So an `open` a relay sends before it says it has sent all it held (EOSE)
 /// is set aside, and not heard from any relay again, until none of them could still be within [`OPEN_SKEW`]. (No
-/// `open` from a relay that never says so is taken until then.) Past `cap` set aside, none is remembered any more:
-/// then no `open` from any relay is taken until then.
+/// `open` from a relay that never says so is taken until then.) It is set aside by its rumor, so however many wraps
+/// carry one `open` it takes one place. Past `cap` set aside, none is remembered any more: then no `open` from any
+/// relay is taken until then.
 pub(crate) struct HeldBack {
     until: u64,
     cap: usize,
     caught_up: HashSet<RelayUrl>,
+    /// Rumor ids.
     set_aside: HashSet<EventId>,
     full: bool,
 }
@@ -375,31 +377,41 @@ impl HeldBack {
         }
     }
 
-    /// Whether the wrap `id` was set aside: not heard, from any relay.
-    pub(crate) fn holds(&self, id: &EventId, now: u64) -> bool {
-        now <= self.until && self.set_aside.contains(id)
+    /// Whether the rumor `rumor` was set aside: not heard, from any relay.
+    pub(crate) fn holds(&self, rumor: &EventId, now: u64) -> bool {
+        now <= self.until && self.set_aside.contains(rumor)
     }
 
-    /// Whether the `open` in wrap `id`, from `relay`, may be taken; when not, it is set aside.
-    pub(crate) fn may_open(&mut self, relay: &RelayUrl, id: EventId, now: u64) -> bool {
+    /// Whether the `open` with rumor id `rumor`, from `relay`, may be taken. When not, it is set aside, but only
+    /// if `pays` (asked only then) says its payer can pay for one more: one who cannot takes no place.
+    pub(crate) fn may_open(
+        &mut self,
+        relay: &RelayUrl,
+        rumor: EventId,
+        now: u64,
+        pays: impl FnOnce() -> bool,
+    ) -> bool {
         if now > self.until {
             return true;
         }
-        if self.full {
+        if self.full || self.set_aside.contains(&rumor) {
             return false;
         }
         if self.caught_up.contains(relay) {
             return true;
         }
+        if !pays() {
+            return false;
+        }
         if self.set_aside.len() < self.cap {
-            self.set_aside.insert(id);
+            self.set_aside.insert(rumor);
         } else {
             self.full = true;
         }
         false
     }
 
-    /// Once the time is up, forget it all.
+    /// Once the time is up, forget it all. (No `open` set aside can be within [`OPEN_SKEW`] then.)
     pub(crate) fn forget(&mut self, now: u64) {
         if now > self.until
             && (self.full || !self.set_aside.is_empty() || !self.caught_up.is_empty())
@@ -407,6 +419,21 @@ impl HeldBack {
             (self.caught_up, self.set_aside, self.full) = (HashSet::new(), HashSet::new(), false);
         }
     }
+}
+
+/// One more `open` paid by the token whose hash is `hash`, at `now`, if it has an attempt left. Refusals cost a token
+/// nothing, so each token makes only so many `open`s at a time: [`OPENS_PER_TOKEN`] in a window of twice
+/// [`OPEN_SKEW`] from its first. (A window begun while a bridge starts lasts past its hold.)
+fn attempt(asked: &mut HashMap<[u8; 32], (u64, u32)>, hash: [u8; 32], now: u64) -> bool {
+    let (until, made) = asked.entry(hash).or_insert((0, 0));
+    if now > *until {
+        (*until, *made) = (now + 2 * OPEN_SKEW, 0);
+    }
+    if *made >= OPENS_PER_TOKEN {
+        return false;
+    }
+    *made += 1;
+    true
 }
 
 /// Send `body` as frame `n` of `session` from the bridge to `to` on `relays`.
@@ -497,9 +524,6 @@ impl Hub {
             return;
         }
         let now = unix_now();
-        if self.held_back.holds(&event.id, now) {
-            return;
-        }
         if self.seen.len() >= SEEN_CAP {
             self.seen.clear();
         }
@@ -509,6 +533,10 @@ impl Hub {
         let Ok(received) = open_frame(&self.config.keys, event) else {
             return;
         };
+        let rumor = received.rumor.compute_id();
+        if self.held_back.holds(&rumor, now) {
+            return;
+        }
         let key = (received.sender, received.frame.session.clone());
         // A full queue drops the frame: the session then closes with `gap`. (A session's frames are taken from
         // every relay: it opened since the bridge started, so none of them can be a replay.)
@@ -521,8 +549,11 @@ impl Hub {
         let Some(holder) = self.admitted(&received) else {
             return;
         };
-        if self.held_back.may_open(relay, event.id, now) {
-            self.open(key, &received, holder);
+        // A token pays for an `open` set aside from its attempts, as for one taken: so it fills only so many places.
+        let asked = &mut self.asked;
+        let pays = || holder.is_none_or(|hash| attempt(asked, hash, now));
+        if self.held_back.may_open(relay, rumor, now, pays) {
+            self.open(key, &received, rumor, holder);
         }
     }
 
@@ -559,9 +590,16 @@ impl Hub {
         }
     }
 
-    /// A new session's `open`, [`admitted`](Hub::admitted) (`holder` is what that gave). Until it is also new,
-    /// the bridge keeps nothing and sends nothing: answering for free would let anyone make it work.
-    fn open(&mut self, key: SessionKey, received: &Received, holder: Option<[u8; 32]>) {
+    /// A new session's `open`, with rumor id `rumor`, [`admitted`](Hub::admitted) (`holder` is what that gave).
+    /// Until it is also new, the bridge keeps nothing and sends nothing: answering for free would let anyone make it
+    /// work.
+    fn open(
+        &mut self,
+        key: SessionKey,
+        received: &Received,
+        rumor: EventId,
+        holder: Option<[u8; 32]>,
+    ) {
         let Body::Open {
             relays,
             directory,
@@ -579,21 +617,13 @@ impl Hub {
             return;
         }
         // A token is spent only on a session that opens.
-        let rumor = received.rumor.compute_id();
         if self.opens.contains(&rumor) {
             return;
         }
-        // Refusals cost a token nothing, so each token makes only so many `open`s at a time.
-        if let Some(hash) = holder {
-            let now = unix_now();
-            let (until, made) = self.asked.entry(hash).or_insert((0, 0));
-            if now > *until {
-                (*until, *made) = (now + 2 * OPEN_SKEW, 0);
-            }
-            if *made >= OPENS_PER_TOKEN {
-                return;
-            }
-            *made += 1;
+        if let Some(hash) = holder
+            && !attempt(&mut self.asked, hash, unix_now())
+        {
+            return;
         }
         self.opens.insert(rumor);
         self.opens_by_expiry.insert((dated + OPEN_SKEW, rumor));

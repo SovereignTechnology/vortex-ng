@@ -1623,24 +1623,81 @@ fn opens_set_aside_past_the_cap_keep_every_open_out_until_the_time_is_up() {
     };
     let (slow, caught_up) = (relay(1), relay(2));
     let id = |n: u8| EventId::from_byte_array([n; 32]);
+    let paid = || true;
     let mut held = HeldBack::new(100, 2);
     held.caught_up(caught_up.clone(), 50);
     // An `open` a relay sends before it catches up is set aside, and heard from no relay again; one from a relay
     // that caught up is taken.
-    assert!(!held.may_open(&slow, id(1), 50));
+    assert!(!held.may_open(&slow, id(1), 50, paid));
     assert!(held.holds(&id(1), 50));
-    assert!(held.may_open(&caught_up, id(9), 50));
+    assert!(held.may_open(&caught_up, id(9), 50, paid));
     assert!(!held.holds(&id(9), 50));
-    assert!(!held.may_open(&slow, id(2), 50));
+    // The same `open` again (in another wrap) takes no other place, and is not paid for again.
+    assert!(!held.may_open(&slow, id(1), 50, || panic!("paid for twice")));
+    // One whose payer cannot pay for it is not set aside, and takes no place.
+    assert!(!held.may_open(&slow, id(4), 50, || false));
+    assert!(!held.holds(&id(4), 50));
+    assert!(!held.may_open(&slow, id(2), 50, paid));
     // Past the cap, one more is not remembered: so from then on no `open` is taken, from any relay.
-    assert!(!held.may_open(&slow, id(3), 50));
+    assert!(!held.may_open(&slow, id(3), 50, paid));
     assert!(!held.holds(&id(3), 50));
-    assert!(!held.may_open(&caught_up, id(3), 60));
-    assert!(!held.may_open(&caught_up, id(10), 100));
+    assert!(!held.may_open(&caught_up, id(3), 60, paid));
+    assert!(!held.may_open(&caught_up, id(10), 100, paid));
     // Once the time is up, all of it is forgotten.
     held.forget(101);
     assert!(!held.holds(&id(1), 101));
-    assert!(held.may_open(&slow, id(3), 101));
+    assert!(held.may_open(&slow, id(3), 101, paid));
+}
+
+#[tokio::test]
+async fn opens_set_aside_cost_their_token_attempts_once_each() {
+    let relay = MockRelay::run().await.unwrap();
+    let url = relay.url().await.to_string();
+    let directory = TestDirectory::start(NETWORK, None).await;
+    let scratch = Scratch::new();
+    let path = scratch.0.join("tokens");
+    let minted = token::mint(&path, 2, 2).unwrap();
+    let config = token_config(&url, &directory, &path);
+    let key = config.keys.public_key();
+    let here = location(&directory);
+    let (url, minted) = (&url, &minted);
+    let paying = move |n: usize| async move {
+        let mut raw = Raw::connect(url, key).await;
+        raw.admission = minted[n].as_str().to_string();
+        raw
+    };
+
+    // Fifteen `open`s paid by one token, each in two wraps, which the relay holds for a bridge not started yet.
+    for _ in 0..15 {
+        let mut raw = paying(0).await;
+        let identity = NickIdentity::generate();
+        raw.send_open(&here, &identity, identity.nick(), 0, false, unix_now())
+            .await;
+        raw.resend().await;
+    }
+    // Started, the bridge sets them aside: none opens, and each costs the token one attempt of its sixteen, once.
+    let bridge = Bridge::start(config).await.unwrap();
+    assert_eq!(
+        paying(0)
+            .await
+            .open(&here, &NickIdentity::generate(), 0)
+            .await,
+        Body::Opened
+    );
+    let mut raw = paying(0).await;
+    let identity = NickIdentity::generate();
+    raw.send_open(&here, &identity, identity.nick(), 0, false, unix_now())
+        .await;
+    assert!(raw.silence().await, "a seventeenth open was answered");
+    // Another token is not held back by it.
+    assert_eq!(
+        paying(1)
+            .await
+            .open(&here, &NickIdentity::generate(), 0)
+            .await,
+        Body::Opened
+    );
+    assert_eq!(bridge.sessions(), 2);
 }
 
 #[tokio::test]
