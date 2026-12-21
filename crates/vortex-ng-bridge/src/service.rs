@@ -409,6 +409,10 @@ impl HeldBack {
             return true;
         }
         if self.set_aside.len() >= self.cap {
+            // A place whose `open` has left the window is free, though upkeep has not come round to it yet.
+            self.prune(now);
+        }
+        if self.set_aside.len() >= self.cap {
             self.full = true;
             return false;
         }
@@ -421,6 +425,14 @@ impl HeldBack {
 
     /// Forget each `open` set aside once its date has left [`OPEN_SKEW`], and the rest once the time is up.
     pub(crate) fn forget(&mut self, now: u64) {
+        self.prune(now);
+        if now > self.until && (self.full || !self.caught_up.is_empty()) {
+            (self.caught_up, self.full) = (HashSet::new(), false);
+        }
+    }
+
+    /// Forget each `open` set aside whose date has left [`OPEN_SKEW`] by `now`.
+    fn prune(&mut self, now: u64) {
         while let Some(&(gone, rumor)) = self.leaving.first() {
             if gone >= now {
                 break;
@@ -429,9 +441,6 @@ impl HeldBack {
             if self.set_aside.get(&rumor) == Some(&gone) {
                 self.set_aside.remove(&rumor);
             }
-        }
-        if now > self.until && (self.full || !self.caught_up.is_empty()) {
-            (self.caught_up, self.full) = (HashSet::new(), false);
         }
     }
 }

@@ -1667,6 +1667,25 @@ fn opens_set_aside_past_the_cap_keep_every_open_out_until_the_time_is_up() {
     assert!(held.may_open(&caught_up, id(1), 120, 121, paid));
 }
 
+#[test]
+fn an_open_set_aside_whose_date_has_left_the_window_frees_its_place_at_once() {
+    let relay = |port: u16| {
+        nostr::prelude::RelayUrl::parse(&format!("ws://127.0.0.1:{port}"))
+            .unwrap_or_else(|e| panic!("relay url: {e}"))
+    };
+    let (slow, caught_up) = (relay(1), relay(2));
+    let id = |n: u8| EventId::from_byte_array([n; 32]);
+    let paid = || true;
+    let mut held = HeldBack::new(100, 1);
+    held.caught_up(caught_up.clone(), 50);
+    assert!(!held.may_open(&slow, id(1), 55, 50, paid));
+    // Its date has left the window, though nothing has forgotten it yet: another takes its place, and the cap does
+    // not shut every relay.
+    assert!(!held.may_open(&slow, id(2), 120, 60, paid));
+    assert!(held.holds(&id(2), 60));
+    assert!(held.may_open(&caught_up, id(3), 120, 60, paid));
+}
+
 #[tokio::test]
 async fn opens_set_aside_cost_their_token_attempts_once_each() {
     let relay = MockRelay::run().await.unwrap();

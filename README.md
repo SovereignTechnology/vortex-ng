@@ -169,7 +169,9 @@ another. For its first ten minutes it counts on each relay saying when it has se
 do): it takes no `open` from one that does not until then (an open session's frames still come through), and none
 at all if its relays held more than 100,000 `open`s its terms admit (each counted once, however many wraps carry
 it; a token pays for those it sets aside from its 16 attempts). An `open` sent while it starts can go unanswered
-even through a relay that has caught up, when a slower relay hands it over first: the client sends another.
+even through a relay that has caught up, when a slower relay hands it over first: the client sends another. Past
+100,000 it remembers none of those it drops, so a later copy of one can still open a session after the ten minutes,
+while its date is within five minutes of the bridge's clock.
 
 With `--tokens-file <file>` instead, a session costs one session of a token the operator issued.
 `vortex-ng bridge tokens` mints them: `--count` tokens (default 1), each good for `--sessions` sessions (default
