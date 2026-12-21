@@ -28,7 +28,6 @@ use std::process::{Child, Command, Output, Stdio};
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
-use nostr_sdk::prelude::MockRelay;
 use vortex_ng_chain::{Auth, CoreRpc};
 use vortex_ng_core::bitcoin::{Address, Amount, Network, OutPoint, Transaction, TxOut};
 use vortex_ng_core::offer::Pit;
@@ -38,6 +37,7 @@ use vortex_ng_nostr::client::NickClient;
 use vortex_ng_nostr::keys::NickKeys;
 use vortex_ng_nostr::socks::Outbound;
 use vortex_ng_nostr::testing::AuthSocks;
+use vortex_ng_nostr::testing::mock_relay;
 use vortex_ng_taker::{DEFAULT_BONDLESS_ALLOWANCE, Taker, TakerConfig, podle_for};
 use vortex_ng_wallet::bdk_wallet::LocalOutput;
 use vortex_ng_wallet::{PitWallet, Seed};
@@ -176,7 +176,7 @@ async fn maker_processes_serve_rounds_and_the_command_line_takes_one() {
     )
     .unwrap();
     assert_eq!(rpc.network().unwrap(), Network::Regtest, "regtest only");
-    let relay = MockRelay::run().await.unwrap();
+    let relay = mock_relay().await;
     // The relay as everyone knows it: a name only the proxy resolves. A direct connection, or a name
     // looked up on this machine instead of at the proxy, cannot reach it.
     let listening = relay.url().await.to_string();

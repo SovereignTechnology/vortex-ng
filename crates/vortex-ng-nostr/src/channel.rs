@@ -205,7 +205,7 @@ impl Channel for NickClient {
 mod tests {
     use std::time::Duration;
 
-    use nostr_sdk::prelude::MockRelay;
+    use crate::testing::mock_relay;
     use vortex_ng_core::command::Command;
 
     use crate::client::{Incoming, NickClient, unix_now};
@@ -221,7 +221,7 @@ mod tests {
 
         // The deletion names the offer's `a` coordinate and the offer events, so a relay that acts only on `e`
         // (nostr-rs-relay 0.10) or misreads the coordinate (rust-nostr before 0.45.9) drops them too.
-        let relay = MockRelay::run().await.unwrap();
+        let relay = mock_relay().await;
         let url = relay.url().await.to_string();
         let maker = NickClient::connect(
             NickKeys::generate(),
@@ -302,7 +302,7 @@ mod tests {
             }
         }
 
-        let taking = MockRelay::run().await.unwrap();
+        let taking = mock_relay().await;
         let refusing = LocalRelayBuilder::default()
             .write_policy(NoDeletions)
             .build();
@@ -351,7 +351,7 @@ mod tests {
     async fn every_nick_and_its_sibling_has_a_path_of_its_own() {
         use crate::testing::AuthSocks;
 
-        let relay = MockRelay::run().await.unwrap();
+        let relay = mock_relay().await;
         // A name only the proxy can resolve: nothing reaches this relay directly.
         let port = relay
             .url()
@@ -431,7 +431,7 @@ mod tests {
 
         use crate::testing::AuthSocks;
 
-        let relay = MockRelay::run().await.unwrap();
+        let relay = mock_relay().await;
         let port = relay
             .url()
             .await
@@ -516,7 +516,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_nick_client_reaches_its_relay_through_the_shim() {
-        let relay = MockRelay::run().await.unwrap();
+        let relay = mock_relay().await;
         let url = relay.url().await.to_string();
         let shim = SocksShim::start(DirectConnector).await.unwrap();
         let wait = Duration::from_secs(10);

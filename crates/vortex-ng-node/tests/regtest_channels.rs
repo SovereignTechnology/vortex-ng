@@ -16,7 +16,6 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use nostr_sdk::prelude::MockRelay;
 use vortex_ng_chain::{Auth, CoreRpc};
 use vortex_ng_channel::Channel;
 use vortex_ng_channel::set::{ChannelSet, DynChannel};
@@ -32,6 +31,7 @@ use vortex_ng_node::{
 };
 use vortex_ng_nostr::client::NickClient;
 use vortex_ng_nostr::keys::NickKeys;
+use vortex_ng_nostr::testing::mock_relay;
 use vortex_ng_onion::testing::TestDirectory;
 use vortex_ng_onion::{OnionChannel, OnionConfig, PeerPolicy, Serve};
 use vortex_ng_taker::{DEFAULT_BONDLESS_ALLOWANCE, Taker, TakerConfig, podle_for};
@@ -105,7 +105,7 @@ async fn one_maker_on_three_channels_confirms_a_round_on_each() {
     }
 
     // The three places to meet.
-    let relay = MockRelay::run().await.unwrap();
+    let relay = mock_relay().await;
     let relay_url = relay.url().await.to_string();
     let directory = TestDirectory::start("regtest", None).await;
     let irc = TestIrc::start(Some("TestNet")).await;

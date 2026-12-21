@@ -936,7 +936,7 @@ async fn connections(url: &str, outbound: &Outbound, timing: Timing) -> Vec<Find
 
 #[cfg(test)]
 mod tests {
-    use nostr_sdk::prelude::MockRelay;
+    use crate::testing::mock_relay;
 
     use super::*;
 
@@ -975,7 +975,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn the_mock_relay_passes_what_it_models() {
-        let relay = MockRelay::run().await.unwrap();
+        let relay = mock_relay().await;
         let url = relay.url().await.to_string();
         // Short, so that the test can wait for expiry. Step 2 normally ends long before its offers expire.
         let timing = Timing {
