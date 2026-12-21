@@ -24,7 +24,7 @@ use crate::admit::{OpenTerms, check_proof, mine, prove, work};
 use crate::announce::{AnnouncedDirectory, BridgeAddress, announcement_event, read_announcement};
 use crate::frame::{Admission, Body, Close, Frame, MAX_PIECE_COST, pieces};
 use crate::link::{Joiner, Reorder, frame_rumor, open_frame, random_hex, wrap_frame};
-use crate::service::{Bridge, BridgeConfig, HeldBack, Timeouts};
+use crate::service::{Bridge, BridgeConfig, HeldBack, Timeouts, attempt};
 use crate::token;
 use crate::tunnel::{BridgeTunnel, Bridges, Conflict, find_announcement};
 
@@ -1691,6 +1691,24 @@ fn an_open_set_aside_whose_date_has_left_the_window_frees_its_place_at_once() {
     assert!(!held.may_open(&slow, id(2), 120, 60, paid));
     assert!(held.holds(&id(2), 60));
     assert!(held.may_open(&caught_up, id(3), 120, 60, paid));
+}
+
+#[test]
+fn a_token_window_starts_with_the_first_open_it_is_charged_for() {
+    let mut asked = std::collections::HashMap::new();
+    let token = [7u8; 32];
+    // Asking whether it could pay changes nothing: no window starts.
+    assert!(attempt(&mut asked, token, 100, false));
+    assert!(asked.is_empty());
+    // The first charge starts its window, ten minutes long; sixteen fit in it.
+    for _ in 0..16 {
+        assert!(attempt(&mut asked, token, 200, true));
+    }
+    assert!(!attempt(&mut asked, token, 200, false));
+    assert!(!attempt(&mut asked, token, 800, true));
+    // Once it ends, the token may pay again.
+    assert!(attempt(&mut asked, token, 801, false));
+    assert!(attempt(&mut asked, token, 801, true));
 }
 
 #[tokio::test]

@@ -450,15 +450,20 @@ impl HeldBack {
 }
 
 /// Whether the token whose hash is `hash` has an attempt left at `now`, for one more `open`; with `charge`, it
-/// spends it. Refusals cost a token nothing, so each token makes only so many `open`s at a time:
-/// [`OPENS_PER_TOKEN`] in a window of twice [`OPEN_SKEW`] from its first. (A window begun while a bridge starts
-/// lasts past its hold.)
-fn attempt(
+/// spends it, and without, nothing changes. Refusals cost a token nothing, so each token makes only so many `open`s
+/// at a time: [`OPENS_PER_TOKEN`] in a window of twice [`OPEN_SKEW`] from the first it is charged for. (A window
+/// begun while a bridge starts lasts past its hold.)
+pub(crate) fn attempt(
     asked: &mut HashMap<[u8; 32], (u64, u32)>,
     hash: [u8; 32],
     now: u64,
     charge: bool,
 ) -> bool {
+    if !charge {
+        return asked
+            .get(&hash)
+            .is_none_or(|&(until, made)| now > until || made < OPENS_PER_TOKEN);
+    }
     let (until, made) = asked.entry(hash).or_insert((0, 0));
     if now > *until {
         (*until, *made) = (now + 2 * OPEN_SKEW, 0);
@@ -466,9 +471,7 @@ fn attempt(
     if *made >= OPENS_PER_TOKEN {
         return false;
     }
-    if charge {
-        *made += 1;
-    }
+    *made += 1;
     true
 }
 
