@@ -195,22 +195,50 @@ impl Meeting {
 /// IRC servers a command may use at most.
 const MAX_IRC: usize = 4;
 
+/// `--directories`: one to sixteen `host:port`, each with `#id` if it is not a v3 onion and names an identity
+/// (JMP-0005). A location given again is taken once, with the identity given in either place; two different
+/// identities for one location are refused, so that neither is dropped without a word.
+pub(crate) fn directories(given: &str) -> Result<Vec<Directory>, Failure> {
+    let wrong = || {
+        usage(
+            "`--directories` is one to sixteen host:port (each with #id for a directory that is not a v3 onion \
+             and names an identity), separated by commas",
+        )
+    };
+    let mut list: Vec<Directory> = Vec::new();
+    for text in given.split(',') {
+        let directory = Directory::parse_with_id(text).ok_or_else(wrong)?;
+        let Some(known) = list
+            .iter_mut()
+            .find(|d| d.host == directory.host && d.port == directory.port)
+        else {
+            list.push(directory);
+            continue;
+        };
+        match (&known.id, directory.id) {
+            (_, None) => {}
+            (None, given) => known.id = given,
+            (Some(kept), Some(given)) if *kept == given => {}
+            (Some(_), Some(_)) => {
+                return Err(Failure::Usage(format!(
+                    "`--directories` gives the directory node {}:{} two identities",
+                    known.host, known.port
+                )));
+            }
+        }
+    }
+    if list.is_empty() || list.len() > MAX_DIRECTORIES {
+        return Err(wrong());
+    }
+    Ok(list)
+}
+
 /// `--relays`, `--directories` and `--irc`: at least one of them.
 fn meeting(args: &Args) -> Result<Meeting, Failure> {
     let relays = relays(args)?;
     let directories = match args.get("directories") {
         None => Vec::new(),
-        Some(given) => {
-            let parsed: Option<Vec<Directory>> = given.split(',').map(Directory::parse).collect();
-            match parsed {
-                Some(list) if !list.is_empty() && list.len() <= MAX_DIRECTORIES => list,
-                _ => {
-                    return Err(usage(
-                        "`--directories` is one to sixteen host:port, separated by commas",
-                    ));
-                }
-            }
-        }
+        Some(given) => directories(given)?,
     };
     let irc = match args.get("irc") {
         None => Vec::new(),
@@ -1387,6 +1415,33 @@ mod tests {
     use vortex_ng_nostr::nip11::RelayDocument;
 
     use super::*;
+
+    #[test]
+    fn a_directory_given_twice_keeps_its_identity() {
+        let one = |given: &str| match directories(given) {
+            Ok(list) => list,
+            Err(Failure::Usage(why) | Failure::Failed(why)) => panic!("{given}: {why}"),
+        };
+        let pinned = Some("dir.test:5222".to_string());
+        // Wherever the identity is given, it is kept, and the location is taken once.
+        for given in [
+            "127.0.0.1:7000,127.0.0.1:7000#dir.test:5222",
+            "127.0.0.1:7000#dir.test:5222,127.0.0.1:7000",
+            "127.0.0.1:7000#dir.test:5222,127.0.0.1:7000#dir.test:5222",
+        ] {
+            let list = one(given);
+            assert_eq!(list.len(), 1, "{given}");
+            assert_eq!(list[0].id, pinned, "{given}");
+        }
+        assert_eq!(one("127.0.0.1:7000,127.0.0.1:7001").len(), 2);
+        // Two identities for one location, or none at all, are refused.
+        for wrong in ["127.0.0.1:7000#a,127.0.0.1:7000#b", "", "127.0.0.1:7000#"] {
+            assert!(
+                matches!(directories(wrong), Err(Failure::Usage(_))),
+                "{wrong}"
+            );
+        }
+    }
 
     #[test]
     fn a_coinjoins_coins_stay_held_past_its_deadline() {
