@@ -516,15 +516,52 @@ impl Hub {
             let _ = live.frames.try_send(received.frame);
             return;
         }
-        let opens = received.frame.n == 0 && matches!(received.frame.body, Body::Open { .. });
-        if opens && self.held_back.may_open(relay, event.id, now) {
-            self.open(key, &received);
+        // Only an `open` the bridge's terms admit is set aside: one they refuse could not open a session anyway,
+        // and must not take a place among those set aside.
+        let Some(holder) = self.admitted(&received) else {
+            return;
+        };
+        if self.held_back.may_open(relay, event.id, now) {
+            self.open(key, &received, holder);
         }
     }
 
-    /// A new session's `open`. Until it is paid, dated within [`OPEN_SKEW`], new, and names only the bridge's
-    /// relays, the bridge keeps nothing and sends nothing: answering for free would let anyone make it work.
-    fn open(&mut self, key: SessionKey, received: &Received) {
+    /// Whether `received` is an `open` the bridge's terms admit: dated within [`OPEN_SKEW`], naming only the
+    /// bridge's relays, and paid; with token admission, the token's hash ([`TokenBook::holder`]). It only checks:
+    /// nothing is held or spent.
+    fn admitted(&mut self, received: &Received) -> Option<Option<[u8; 32]>> {
+        let Body::Open {
+            relays, admission, ..
+        } = &received.frame.body
+        else {
+            return None;
+        };
+        if received.frame.n != 0 {
+            return None;
+        }
+        let dated = received.rumor.created_at.as_secs();
+        // Answers go only to the bridge's own relays: it never connects where a client points it.
+        if unix_now().abs_diff(dated) > OPEN_SKEW
+            || !relays.iter().all(|r| self.config.relays.contains(r))
+        {
+            return None;
+        }
+        match self.config.admission {
+            Admission::Pow(bits) => {
+                (admission == "pow" && work(&received.rumor) >= bits).then_some(None)
+            }
+            Admission::None => Some(None),
+            Admission::Token => self
+                .tokens
+                .as_mut()
+                .and_then(|book| book.holder(admission))
+                .map(Some),
+        }
+    }
+
+    /// A new session's `open`, [`admitted`](Hub::admitted) (`holder` is what that gave). Until it is also new,
+    /// the bridge keeps nothing and sends nothing: answering for free would let anyone make it work.
+    fn open(&mut self, key: SessionKey, received: &Received, holder: Option<[u8; 32]>) {
         let Body::Open {
             relays,
             directory,
@@ -537,31 +574,11 @@ impl Hub {
         else {
             return;
         };
-        if received.frame.n != 0 {
-            return;
-        }
         let dated = received.rumor.created_at.as_secs();
-        // Answers go only to the bridge's own relays: it never connects where a client points it.
-        if unix_now().abs_diff(dated) > OPEN_SKEW
-            || !relays.iter().all(|r| self.config.relays.contains(r))
-            || self.opens.len() >= OPENS_CAP
-        {
+        if self.opens.len() >= OPENS_CAP {
             return;
         }
-        // A token is checked here and spent only on a session that opens.
-        let (paid, holder) = match self.config.admission {
-            Admission::Pow(bits) => (admission == "pow" && work(&received.rumor) >= bits, None),
-            Admission::None => (true, None),
-            Admission::Token => {
-                match self.tokens.as_mut().and_then(|book| book.holder(admission)) {
-                    Some(hash) => (true, Some(hash)),
-                    None => (false, None),
-                }
-            }
-        };
-        if !paid {
-            return;
-        }
+        // A token is spent only on a session that opens.
         let rumor = received.rumor.compute_id();
         if self.opens.contains(&rumor) {
             return;

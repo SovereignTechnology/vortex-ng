@@ -167,7 +167,7 @@ again does not answer the `open`s its relays held for it when it subscribed, sin
 answered before it stopped: a client whose `open` went out while the bridge was down gets no answer and sends
 another. For its first ten minutes it counts on each relay saying when it has sent all it held (EOSE, as relays
 do): it takes no `open` from one that does not until then (an open session's frames still come through), and none
-at all if its relays held more than 100,000.
+at all if its relays held more than 100,000 `open`s its terms admit.
 
 With `--tokens-file <file>` instead, a session costs one session of a token the operator issued.
 `vortex-ng bridge tokens` mints them: `--count` tokens (default 1), each good for `--sessions` sessions (default
