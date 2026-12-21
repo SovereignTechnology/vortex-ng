@@ -16,7 +16,7 @@ pub mod pool;
 pub mod private;
 pub use vortex_ng_channel::socks;
 #[cfg(any(test, feature = "test-util"))]
-pub use vortex_ng_channel::testing;
+pub mod testing;
 #[cfg(feature = "tor")]
 pub use vortex_ng_channel::tor;
 

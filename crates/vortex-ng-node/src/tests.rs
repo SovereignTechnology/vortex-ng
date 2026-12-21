@@ -626,6 +626,7 @@ async fn whole_coinjoin_through_a_directory(mischief: bool) {
         timeout: Duration::from_secs(5),
         peers: vortex_ng_onion::PeerPolicy::Relay,
         serve: vortex_ng_onion::Serve::None,
+        tunnel: None,
     };
     let pit = Pit::Sw0;
     let mut utxos = HashMap::new();
@@ -912,6 +913,7 @@ async fn one_maker_on_three_channels_serves_a_taker_on_each() {
         timeout: Duration::from_secs(5),
         peers: vortex_ng_onion::PeerPolicy::Relay,
         serve: vortex_ng_onion::Serve::None,
+        tunnel: None,
     };
     let irc_config = IrcConfig {
         server: irc.server(),
@@ -1176,6 +1178,7 @@ async fn coinjoin_over_direct_connections(late: bool) {
         timeout: Duration::from_secs(5),
         peers,
         serve,
+        tunnel: None,
     };
     let pit = Pit::Sw0;
     let mut utxos = HashMap::new();

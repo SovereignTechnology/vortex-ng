@@ -6,6 +6,8 @@
 //! `<from>!<to>!<command> <body> <pubkey> <signature>` signed with `hostid` `onion-network`.
 
 use serde_json::{Map, Value, json};
+use vortex_ng_core::bitcoin::hashes::{Hash, sha256};
+use vortex_ng_core::bitcoin::hex::DisplayHex;
 use vortex_ng_core::protocol::JM_VERSION;
 
 /// A private message.
@@ -190,6 +192,29 @@ pub fn directory_id(host: &str, port: u16) -> Option<String> {
             .bytes()
             .all(|b| matches!(b, b'a'..=b'z' | b'2'..=b'7'));
     v3.then(|| format!("{host}:{port}"))
+}
+
+/// The domain JoinMarket-NG's nick-authentication proof ends with (JMP-0005).
+pub const NICK_AUTH_DOMAIN: &[u8] = b"nick-auth-v1";
+
+/// What a JMP-0005 nick-authentication proof signs (as a Bitcoin signed message): the directory's `challenge`
+/// (64 hex digits), the `directory_id` it named, the SHA-256 of the handshake the peer sent (its exact bytes),
+/// the peer's nick and its compressed public key (hex), then [`NICK_AUTH_DOMAIN`].
+pub fn nick_auth_message(
+    challenge: &str,
+    directory_id: &str,
+    handshake: &str,
+    nick: &str,
+    pubkey: &str,
+) -> Vec<u8> {
+    let handshake_hash = sha256::Hash::hash(handshake.as_bytes()).to_byte_array();
+    let mut message = format!(
+        "nick-auth|{challenge}|{directory_id}|{}|{nick}|{pubkey}",
+        handshake_hash.to_lower_hex_string()
+    )
+    .into_bytes();
+    message.extend_from_slice(NICK_AUTH_DOMAIN);
+    message
 }
 
 /// Most entries taken from one peer list.

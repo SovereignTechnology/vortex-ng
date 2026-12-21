@@ -18,6 +18,10 @@
 //! With `VORTEX_NG_INTEROP_SERVE` this side's makers serve (`loopback`, or `<onion>:<port>,…`, one per maker);
 //! in the makers' run the proxy is then the other side's taker's way out, and its address goes to
 //! `<dir>/socks.addr` before `relay.url`.
+//! With `VORTEX_NG_INTEROP_BRIDGE=1` (the taker's role, on a directory, with no `VORTEX_NG_INTEROP_ONIONS`) this
+//! side also runs a vortex-ng bridge to the directory (the onion bridge draft, #48) on its relay, and the taker
+//! has no other way out: it reaches the directory only through the bridge, with no proxy, and connects to no
+//! maker directly, so every line of its round crosses the bridge and the directory.
 //!
 //! `taker_with_joinmarket_ng_makers` (`VORTEX_NG_INTEROP_ROLE=taker`): a vortex-ng taker waits until the
 //! joinmarket-ng makers have announced their offers, asks them for the orderbook, and runs a round with them
@@ -45,9 +49,15 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use nostr_sdk::prelude::MockRelay;
+use nostr::prelude::Keys;
+use vortex_ng_bridge::Limits;
+use vortex_ng_bridge::announce::AnnouncedDirectory;
+use vortex_ng_bridge::frame::Admission;
+use vortex_ng_bridge::service::{Bridge, BridgeConfig, Timeouts};
+use vortex_ng_bridge::tunnel::BridgeTunnel;
 use vortex_ng_chain::{Auth, CoreRpc};
 use vortex_ng_channel::set::ChannelSet;
 use vortex_ng_channel::socks::Outbound;
@@ -65,7 +75,8 @@ use vortex_ng_maker::{Maker, MakerConfig};
 use vortex_ng_node::{CONNECT_TIMEOUT, fetch_orderbook, run_maker, run_taker};
 use vortex_ng_nostr::client::{Incoming, NickClient, unix_now};
 use vortex_ng_nostr::keys::NickKeys;
-use vortex_ng_onion::{Directory, OnionChannel, OnionConfig, PeerPolicy, Serve};
+use vortex_ng_nostr::testing::mock_relay;
+use vortex_ng_onion::{Directory, OnionChannel, OnionConfig, PeerPolicy, Serve, Tunnel};
 use vortex_ng_taker::{DEFAULT_BONDLESS_ALLOWANCE, Taker, TakerConfig, podle_for};
 use vortex_ng_wallet::{MIXDEPTHS, PitWallet, Seed};
 
@@ -105,7 +116,14 @@ struct Harness {
     onions: Option<HashMap<String, IpAddr>>,
     /// That proxy, once started.
     proxy: Option<AuthSocks>,
+    /// `VORTEX_NG_INTEROP_BRIDGE=1`: the taker reaches the directory only through a bridge this side runs.
+    bridged: bool,
+    /// That bridge, once started.
+    bridge: Option<Bridge>,
 }
+
+/// The work a bridged taker's `open` carries, and what the bridge asks.
+const BRIDGE_POW_BITS: u8 = 8;
 
 /// How this side's makers on the directory serve, so that the other side's taker can reach them directly.
 #[derive(Clone, Debug)]
@@ -210,6 +228,8 @@ impl Harness {
                     .collect()
             }),
             proxy: None,
+            bridged: std::env::var("VORTEX_NG_INTEROP_BRIDGE").is_ok_and(|v| v == "1"),
+            bridge: None,
         })
     }
 
@@ -218,6 +238,43 @@ impl Harness {
         if let Some(onions) = &self.onions {
             self.proxy = Some(AuthSocks::start_with_onions(onions.clone()).await.unwrap());
         }
+    }
+
+    /// Start the bridge to the directory on the relay at `url`, when this run is bridged.
+    async fn start_bridge(&mut self, url: &str) {
+        if !self.bridged {
+            return;
+        }
+        let directory = self
+            .directory
+            .clone()
+            .expect("VORTEX_NG_INTEROP_BRIDGE needs VORTEX_NG_INTEROP_DIRECTORY");
+        assert!(
+            self.proxy.is_none(),
+            "a bridged taker has no proxy: leave VORTEX_NG_INTEROP_ONIONS unset"
+        );
+        let bridge = Bridge::start(BridgeConfig {
+            keys: Keys::generate(),
+            network: self.onion_network.clone(),
+            relays: vec![url.to_string()],
+            directories: vec![AnnouncedDirectory {
+                location: format!("{}:{}", directory.host, directory.port),
+                id: directory.id.clone(),
+            }],
+            admission: Admission::Pow(BRIDGE_POW_BITS),
+            tokens: None,
+            limits: Limits::default(),
+            relay_outbound: Outbound::Direct,
+            directory_outbound: Outbound::Direct,
+            timeouts: Timeouts::default(),
+        })
+        .await
+        .unwrap_or_else(|e| panic!("the bridge: {e}"));
+        println!(
+            "bridge to the directory at {}:{} on the relay at {url}",
+            directory.host, directory.port
+        );
+        self.bridge = Some(bridge);
     }
 
     /// Every onion a direct connection was asked for through the proxy, and whether it is on this machine.
@@ -312,9 +369,20 @@ async fn meet(harness: &Harness, url: &str, maker_index: Option<usize>) -> Chann
         // Through the test proxy, a taker reaches makers at their onions, as through Tor. Without it, the
         // reference's makers serve on loopback in its testing mode: a taker reaches them directly once the
         // directory names them.
+        // Through a bridge, a taker has no way out but the bridge: the directory relays every line.
         let (peers, outbound) = match (&harness.proxy, serve) {
             (Some(proxy), false) => (PeerPolicy::Onion, Outbound::IsolatingProxy(proxy.addr())),
+            _ if harness.bridge.is_some() && !serve => (PeerPolicy::Relay, Outbound::Direct),
             _ => (PeerPolicy::Local, Outbound::Direct),
+        };
+        let tunnel = match (&harness.bridge, serve) {
+            (Some(bridge), false) => Some(Arc::new(BridgeTunnel::new(
+                bridge.announcement(),
+                Outbound::Direct,
+                BRIDGE_POW_BITS,
+                Duration::from_secs(20),
+            )) as Arc<dyn Tunnel>),
+            _ => None,
         };
         channels.push(Box::new(
             OnionChannel::connect(
@@ -325,6 +393,7 @@ async fn meet(harness: &Harness, url: &str, maker_index: Option<usize>) -> Chann
                     timeout: Duration::from_secs(60),
                     peers,
                     serve: maker_index.map_or(Serve::None, |index| harness.serve.serve(index)),
+                    tunnel,
                 },
                 &outbound,
             )
@@ -445,9 +514,10 @@ async fn taker_with_joinmarket_ng_makers() {
     let rpc = harness.rpc();
     assert_eq!(rpc.network().unwrap(), Network::Regtest, "regtest only");
 
-    // The relay both sides meet on.
-    let relay = MockRelay::run().await.unwrap();
+    // The relay both sides meet on, and the bridge's relay when this run is bridged.
+    let relay = mock_relay().await;
     let url = relay.url().await.to_string();
+    harness.start_bridge(&url).await;
 
     // Our coin: a coinbase. With bonds, a coinbase to each joinmarket-ng maker's bond address too, derived
     // here from its mnemonic (VORTEX_NG_INTEROP_BOND_MNEMONICS, `|`-separated) on joinmarket's bond path
@@ -523,6 +593,16 @@ async fn taker_with_joinmarket_ng_makers() {
     .unwrap();
     let mut client = meet(&harness, &url, None).await;
     println!("taker nick {}", client.nick());
+    if let Some(bridge) = &harness.bridge {
+        assert!(
+            bridge.sessions() >= 1,
+            "the taker's session is on the bridge"
+        );
+        println!(
+            "the taker reaches the directory through the bridge ({} session(s))",
+            bridge.sessions()
+        );
+    }
     let tx = run_taker(
         &mut taker,
         &taker_wallet,
@@ -813,7 +893,7 @@ async fn makers_with_joinmarket_ng_taker() {
     // The other side's taker reaches the makers' onions through this proxy, as through Tor.
     harness.start_proxy().await;
 
-    let relay = MockRelay::run().await.unwrap();
+    let relay = mock_relay().await;
     let url = relay.url().await.to_string();
 
     // Each maker's coin: a coinbase, matured.

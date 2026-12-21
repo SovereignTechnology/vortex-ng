@@ -1,0 +1,35 @@
+# gitleaks config: the default rules plus named exceptions (repo-scan 2026-12, R-15).
+# Each allowlist needs its rule AND its file AND the line's exact shape. Each value in it is pinned to the
+# approved values: their exact length and their first and last two characters (only those 4 characters are
+# copied here, never a whole value), so a same-shape replacement or a new value in the same file still fails.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Cargo.lock holds only crate names, versions and sha256 checksums"
+targetRules = ["generic-api-key"]
+paths = ['''^Cargo\.lock$''']
+condition = "AND"
+# The default rule reads the dependency list entry after "crypto_secretbox" as a value.
+regexTarget = "match"
+regexes = ['''^crypto_secretbox",\s+"curve25519-dalek"$''']
+
+[[allowlists]]
+description = "onion-bridge test vectors: synthetic secrets (0x11.., 0x22.., 0x33..) and the public values derived from them"
+targetRules = ["generic-api-key"]
+paths = ['''^docs/jmp/test-vectors/jmp-draft-onion-bridge\.json$''']
+condition = "AND"
+regexTarget = "line"
+regexes = [
+    '''^\s*\["(bridge key|tunnel key)", "(?:46[0-9a-f]{60}27|3c[0-9a-f]{60}b1)"\],?$''',
+    '''^\s*\["nick-auth signature", "ME[A-Za-z0-9+/]{90}FA=="\],?$''',
+]
+
+[[allowlists]]
+description = "recovery.rs compares a key image with an LSAG signature field; no literal"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^crates/vortex-ng-joinstr/src/recovery\.rs$''']
+# The finding's own match text only, so anything else on that line is still scanned.
+regexTarget = "match"
+regexes = ['''^a\.key_image == signature\.y0\s*$''']
