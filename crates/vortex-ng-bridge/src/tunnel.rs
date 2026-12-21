@@ -292,7 +292,7 @@ pub struct Bridges {
 }
 
 /// A bridge not used for a directory because it announces another identity (JMP-0005) for it than the one used
-/// (its first `directory` tag for that location; any later one is not read).
+/// (its first `directory` tag for that location, in any of its announcements; any later one is not read).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Conflict {
     /// The bridge.
@@ -323,8 +323,8 @@ impl Bridges {
 
     /// The same, except that a directory `pins` gives an identity for goes by that one, whichever bridge comes
     /// first: only the bridges that announce it are used for it, and none if no bridge does. (An onion's identity
-    /// follows from its name, so pinning one changes nothing.) Only the first `directory` tag an announcement
-    /// gives for a location counts.
+    /// follows from its name, so pinning one changes nothing.) Only the first `directory` tag a bridge gives for
+    /// a location counts, in whichever of its announcements it comes.
     pub fn pinned(
         announcements: &[Announcement],
         pins: &[Directory],
@@ -335,16 +335,17 @@ impl Bridges {
         let mut ways = Vec::new();
         let mut directories: Vec<Directory> = Vec::new();
         let mut conflicts = Vec::new();
+        // Only the first `directory` tag a bridge gives for a location counts, in whichever of its announcements
+        // it comes, so each bridge is either used for a directory or left out of it, never both.
+        let mut decided: Vec<(nostr::key::PublicKey, &str)> = Vec::new();
         for announcement in announcements {
             let mut locations = Vec::new();
-            // Only the first `directory` tag an announcement gives for a location counts, so each bridge is
-            // either used for a directory or left out of it, never both.
-            let mut named: Vec<&str> = Vec::new();
             for announced in &announcement.directories {
-                if named.contains(&announced.location.as_str()) {
+                let pair = (announcement.bridge, announced.location.as_str());
+                if decided.contains(&pair) {
                     continue;
                 }
-                named.push(&announced.location);
+                decided.push(pair);
                 let Some(mut directory) = Directory::parse(&announced.location)
                     .filter(|d| format!("{}:{}", d.host, d.port) == announced.location)
                 else {

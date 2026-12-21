@@ -1435,6 +1435,30 @@ async fn a_stopped_bridge_leaves_the_directory_to_the_next_and_routes_keep_their
         1
     );
     assert!(read_once.conflicts().is_empty());
+    // So is one bridge in two announcements (two nprofiles with its key): its first one decides, used or left
+    // out, and the second does not undo it.
+    let mut again = odd.clone();
+    again.bridge = live.announcement().bridge;
+    let first_decides = Bridges::new(
+        &[live.announcement().clone(), again.clone()],
+        Outbound::Direct,
+        8,
+        step,
+    );
+    assert_eq!(first_decides.directories(), &[directory.directory()][..]);
+    assert!(first_decides.conflicts().is_empty());
+    let mut pin_again = directory.directory();
+    pin_again.id = Some("elsewhere.test:5222".into());
+    let left_out = Bridges::pinned(
+        &[live.announcement().clone(), again],
+        std::slice::from_ref(&pin_again),
+        Outbound::Direct,
+        8,
+        step,
+    );
+    assert!(left_out.directories().is_empty());
+    assert_eq!(left_out.conflicts().len(), 1);
+    assert_eq!(left_out.conflicts()[0].bridge, live.announcement().bridge);
     // An onion's identity is its name: a pin for one changes nothing.
     let mut onion = odd.clone();
     let onion_location = format!("{}.onion:5222", "b".repeat(56));
