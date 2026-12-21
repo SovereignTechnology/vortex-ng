@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures::{Stream, StreamExt};
-use nostr::prelude::{Event, EventId, Filter, Keys, Kind, Timestamp};
+use nostr::prelude::{
+    Event, EventId, Filter, Keys, Kind, RelayMessage, RelayUrl, SubscriptionId, Timestamp,
+};
 use nostr_sdk::prelude::{Client, ClientNotification};
 use serde_json::Value;
 use tokio::io::{AsyncWrite, BufReader};
@@ -39,6 +41,10 @@ const SEEN_CAP: usize = 100_000;
 /// How far an `open`'s rumor may be dated from the bridge's clock, seconds. Those within are remembered until
 /// they leave the window, so none is taken twice.
 const OPEN_SKEW: u64 = 300;
+/// How long after it starts a bridge sets aside the wraps its relays held for it when it subscribed: until no
+/// `open` an earlier run of it could have taken (dated at most [`OPEN_SKEW`] past that run's clock) is within
+/// [`OPEN_SKEW`] of its own.
+const HELD_FOR: u64 = 2 * OPEN_SKEW;
 /// Paid `open`s remembered; while this many are, the bridge takes no new one.
 const OPENS_CAP: usize = 100_000;
 /// With token admission, the `open`s one token may make in a window of twice [`OPEN_SKEW`] that starts with the
@@ -195,29 +201,16 @@ impl Bridge {
         }
         client.connect().and_wait(config.timeouts.connect).await;
         let started = unix_now();
-        // A relay hands a restarted bridge the wraps of the last [`OPEN_SKEW`] again. Only the tokens log says
-        // which of those `open`s it took before; without one it takes only those dated after the second it
-        // started (dates are whole seconds), or each would make a session again for a client that has gone,
-        // holding that client's nick.
-        let taken_from = if tokens.is_some() {
-            started.saturating_sub(OPEN_SKEW)
-        } else {
-            started + 1
-        };
-        client
+        let subscription = client
             .subscribe(vec![
                 Filter::new()
                     .kind(Kind::GiftWrap)
                     .pubkey(config.keys.public_key())
-                    .since(Timestamp::from_secs(taken_from)),
+                    .since(Timestamp::from_secs(started.saturating_sub(OPEN_SKEW))),
             ])
             .await
-            .map_err(|e| e.to_string())?;
-        // And it serves from that second on, so an `open` sent once it is announced is taken.
-        let since_epoch = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default();
-        tokio::time::sleep(Duration::from_secs(taken_from).saturating_sub(since_epoch)).await;
+            .map_err(|e| e.to_string())?
+            .value;
         let announcement = Announcement {
             bridge: config.keys.public_key(),
             network: config.network.clone(),
@@ -254,7 +247,10 @@ impl Bridge {
             nicks: HashSet::new(),
             per_directory: HashMap::new(),
             seen: HashSet::new(),
-            taken_from,
+            subscription,
+            held_until: started + HELD_FOR,
+            caught_up: HashSet::new(),
+            held: HashSet::new(),
             opens,
             opens_by_expiry,
             replies: Arc::new(Semaphore::new(REPLIES_IN_FLIGHT)),
@@ -324,9 +320,14 @@ struct Hub {
     /// Sessions per directory.
     per_directory: HashMap<usize, usize>,
     seen: HashSet<EventId>,
-    /// No `open` dated before this is taken: the second after the bridge started, or with token admission (whose
-    /// log names the `open`s spent on) [`OPEN_SKEW`] before it started.
-    taken_from: u64,
+    /// The bridge's subscription to the wraps for it.
+    subscription: SubscriptionId,
+    /// Until when the wraps a relay held when the bridge subscribed are set aside ([`HELD_FOR`]).
+    held_until: u64,
+    /// The relays that have said they sent all they held (EOSE).
+    caught_up: HashSet<RelayUrl>,
+    /// The wraps set aside, so that none is heard from another relay, or from the same one again, either.
+    held: HashSet<EventId>,
     /// The rumor ids of paid `open`s still within [`OPEN_SKEW`], and when each leaves it.
     opens: HashSet<EventId>,
     /// The same, ordered by when each leaves the window (dates may arrive out of order).
@@ -388,7 +389,18 @@ impl Hub {
             tokio::select! {
                 notification = self.notifications.next() => match notification {
                     None | Some(ClientNotification::Shutdown) => break,
-                    Some(ClientNotification::Event { event, .. }) => self.take(&event),
+                    // Every relay's copy, in the order that relay sent it, with its end of stored events.
+                    Some(ClientNotification::Message { relay_url, message }) => match *message {
+                        RelayMessage::Event { subscription_id, event }
+                            if *subscription_id == self.subscription =>
+                        {
+                            self.take(&relay_url, &event)
+                        }
+                        RelayMessage::EndOfStoredEvents(id) if *id == self.subscription => {
+                            self.caught_up.insert(relay_url);
+                        }
+                        _ => {}
+                    },
                     Some(_) => {}
                 },
                 report = reports.recv() => match report {
@@ -417,9 +429,25 @@ impl Hub {
         });
     }
 
-    fn take(&mut self, event: &Event) {
+    fn take(&mut self, relay: &RelayUrl, event: &Event) {
         if event.kind != Kind::GiftWrap {
             return;
+        }
+        // A relay hands a bridge started again the wraps it held for it, and nothing says which `open`s among
+        // them the bridge took before it stopped: each would make a session again for a client that has gone,
+        // holding that client's nick. So what a relay sends before it says it has sent all it held is set aside,
+        // until none of it could be an `open` still within [`OPEN_SKEW`]. (A relay that never says so is not
+        // heard until then.)
+        if unix_now() <= self.held_until {
+            if self.held.contains(&event.id) {
+                return;
+            }
+            if !self.caught_up.contains(relay) {
+                if self.held.len() < SEEN_CAP {
+                    self.held.insert(event.id);
+                }
+                return;
+            }
         }
         if self.seen.len() >= SEEN_CAP {
             self.seen.clear();
@@ -440,9 +468,8 @@ impl Hub {
         }
     }
 
-    /// A new session's `open`. Until it is paid, dated within [`OPEN_SKEW`] and not before
-    /// [`Hub::taken_from`], new, and names only the bridge's relays, the bridge keeps nothing and sends nothing:
-    /// answering for free would let anyone make it work.
+    /// A new session's `open`. Until it is paid, dated within [`OPEN_SKEW`], new, and names only the bridge's
+    /// relays, the bridge keeps nothing and sends nothing: answering for free would let anyone make it work.
     fn open(&mut self, key: SessionKey, received: &Received) {
         let Body::Open {
             relays,
@@ -462,7 +489,6 @@ impl Hub {
         let dated = received.rumor.created_at.as_secs();
         // Answers go only to the bridge's own relays: it never connects where a client points it.
         if unix_now().abs_diff(dated) > OPEN_SKEW
-            || dated < self.taken_from
             || !relays.iter().all(|r| self.config.relays.contains(r))
             || self.opens.len() >= OPENS_CAP
         {
@@ -642,6 +668,9 @@ impl Hub {
     /// Forget the `open`s that left the window, and publish the announcement again when due.
     async fn upkeep(&mut self) {
         let now = unix_now();
+        if now > self.held_until && !self.held.is_empty() {
+            (self.held, self.caught_up) = (HashSet::new(), HashSet::new());
+        }
         // Kept while its date can still be taken: until `dated + OPEN_SKEW` inclusive.
         while let Some(&(until, rumor)) = self.opens_by_expiry.first() {
             if until >= now {

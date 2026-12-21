@@ -1628,27 +1628,32 @@ async fn a_restarted_bridge_takes_no_open_it_may_have_taken_before() {
     let mut first = Raw::connect(&url, key).await;
     let identity = NickIdentity::generate();
     assert_eq!(first.open(&here, &identity, 8).await, Body::Opened);
-    assert_eq!(bridge.sessions(), 1);
-
-    // Started again, the bridge is handed that `open` by its relay and makes no session of it: the client has
-    // gone with the bridge that answered, and a session made again would hold its nick.
-    drop(bridge);
-    let before = unix_now();
-    let bridge = Bridge::start(config).await.unwrap();
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    assert_eq!(bridge.sessions(), 0);
-
-    // An `open` dated before it started is not answered, so the same nick may open again at once.
-    let mut late = Raw::connect(&url, key).await;
-    late.send_open(&here, &identity, identity.nick(), 8, false, before - 1)
+    // One from a client whose clock runs ahead, within the window.
+    let ahead = NickIdentity::generate();
+    let mut early = Raw::connect(&url, key).await;
+    early
+        .send_open(&here, &ahead, ahead.nick(), 8, false, unix_now() + 200)
         .await;
-    assert!(
-        late.silence().await,
-        "an open dated before the start was answered"
+    assert_eq!(early.next().await, Body::Opened);
+    assert_eq!(bridge.sessions(), 2);
+
+    // Started again, the bridge is handed both `open`s by its relay before the relay says it has sent all it
+    // held, and so before any `open` sent from now on: one answered now shows they made no session, which would
+    // hold their nicks for clients that have gone with the bridge that answered them.
+    drop(bridge);
+    let bridge = Bridge::start(config).await.unwrap();
+    let mut fresh = Raw::connect(&url, key).await;
+    assert_eq!(
+        fresh.open(&here, &NickIdentity::generate(), 8).await,
+        Body::Opened
     );
-    let mut again = Raw::connect(&url, key).await;
-    assert_eq!(again.open(&here, &identity, 8).await, Body::Opened);
     assert_eq!(bridge.sessions(), 1);
+    // Their nicks open again at once.
+    for who in [&identity, &ahead] {
+        let mut again = Raw::connect(&url, key).await;
+        assert_eq!(again.open(&here, who, 8).await, Body::Opened);
+    }
+    assert_eq!(bridge.sessions(), 3);
 }
 
 /// How many sessions a bridge spent from the tokens file `tokens`, as its log says.
