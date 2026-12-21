@@ -25,7 +25,7 @@ use crate::admit::{OpenTerms, check_proof, mine, prove, work};
 use crate::announce::{AnnouncedDirectory, BridgeAddress, announcement_event, read_announcement};
 use crate::frame::{Admission, Body, Close, Frame, MAX_PIECE_COST, pieces};
 use crate::link::{Joiner, Reorder, frame_rumor, open_frame, random_hex, wrap_frame};
-use crate::service::{Bridge, BridgeConfig, Timeouts};
+use crate::service::{Bridge, BridgeConfig, HeldBack, Timeouts, attempt};
 use crate::token;
 use crate::tunnel::{BridgeTunnel, Bridges, Conflict, find_announcement};
 
@@ -517,6 +517,17 @@ impl Raw {
     /// No frame of this session from the bridge for a few seconds, whatever its number: seen before putting
     /// frames in order, which would drop a second frame 0.
     async fn silence(&mut self) -> bool {
+        self.quiet(|_| true).await
+    }
+
+    /// No new answer to this session's `open` (a frame 0) for a few seconds. Later frames of a session the bridge
+    /// opened before are let by.
+    async fn unanswered(&mut self) -> bool {
+        self.quiet(|frame| frame.n == 0).await
+    }
+
+    /// No new frame of this session from the bridge for a few seconds that `which` picks.
+    async fn quiet(&mut self, which: impl Fn(&Frame) -> bool) -> bool {
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 let Some(ClientNotification::Event { event, .. }) = self.notifications.next().await
@@ -529,6 +540,7 @@ impl Raw {
                 if let Ok(received) = open_frame(&self.keys, &event)
                     && received.sender == self.bridge
                     && received.frame.session == self.session
+                    && which(&received.frame)
                 {
                     return;
                 }
@@ -1614,6 +1626,205 @@ fn token_config(relay: &str, directory: &TestDirectory, tokens: &std::path::Path
         directory_outbound: Outbound::Direct,
         timeouts: Timeouts::default(),
     }
+}
+
+#[test]
+fn opens_set_aside_past_the_cap_keep_every_open_out_until_the_time_is_up() {
+    let relay = |port: u16| {
+        nostr::prelude::RelayUrl::parse(&format!("ws://127.0.0.1:{port}"))
+            .unwrap_or_else(|e| panic!("relay url: {e}"))
+    };
+    let (slow, caught_up) = (relay(1), relay(2));
+    let id = |n: u8| EventId::from_byte_array([n; 32]);
+    let paid = |_| true;
+    let mut held = HeldBack::new(100, 2);
+    held.caught_up(caught_up.clone(), 50);
+    // An `open` a relay sends before it catches up is set aside, and heard from no relay again; one from a relay
+    // that caught up is taken.
+    assert!(!held.may_open(&slow, id(1), 120, 50, paid));
+    assert!(held.holds(&id(1), 50));
+    assert!(held.may_open(&caught_up, id(9), 120, 50, paid));
+    assert!(!held.holds(&id(9), 50));
+    // The same `open` again (in another wrap) takes no other place, and is not paid for again.
+    assert!(!held.may_open(&slow, id(1), 120, 50, |_| panic!("paid for twice")));
+    // One whose payer cannot pay for it is not set aside, and takes no place.
+    assert!(!held.may_open(&slow, id(4), 120, 50, |_| false));
+    assert!(!held.holds(&id(4), 50));
+    assert!(!held.may_open(&slow, id(2), 90, 50, paid));
+    // At the cap, one whose payer cannot pay shuts nothing.
+    assert!(!held.may_open(&slow, id(5), 120, 50, |_| false));
+    assert!(held.may_open(&caught_up, id(11), 120, 50, paid));
+    // Past the cap, one more is neither remembered nor paid for: from then on no `open` is taken, from any relay.
+    let unpaid = |charge: bool| {
+        assert!(!charge, "paid for, not set aside");
+        true
+    };
+    assert!(!held.may_open(&slow, id(3), 120, 50, unpaid));
+    assert!(!held.holds(&id(3), 50));
+    assert!(!held.may_open(&caught_up, id(3), 120, 60, paid));
+    assert!(!held.may_open(&caught_up, id(10), 120, 100, paid));
+    // Once the time is up, `open`s are taken again from every relay; but one set aside stays out until its date
+    // leaves the window, when it is forgotten.
+    held.forget(101);
+    assert!(held.may_open(&slow, id(3), 120, 101, paid));
+    assert!(held.holds(&id(1), 101));
+    assert!(!held.may_open(&caught_up, id(1), 120, 101, paid));
+    assert!(!held.holds(&id(2), 101));
+    held.forget(121);
+    assert!(!held.holds(&id(1), 121));
+    assert!(held.may_open(&caught_up, id(1), 120, 121, paid));
+}
+
+#[test]
+fn an_open_set_aside_whose_date_has_left_the_window_frees_its_place_at_once() {
+    let relay = |port: u16| {
+        nostr::prelude::RelayUrl::parse(&format!("ws://127.0.0.1:{port}"))
+            .unwrap_or_else(|e| panic!("relay url: {e}"))
+    };
+    let (slow, caught_up) = (relay(1), relay(2));
+    let id = |n: u8| EventId::from_byte_array([n; 32]);
+    let paid = |_| true;
+    let mut held = HeldBack::new(100, 1);
+    held.caught_up(caught_up.clone(), 50);
+    assert!(!held.may_open(&slow, id(1), 55, 50, paid));
+    // Its date has left the window, though nothing has forgotten it yet: another takes its place, and the cap does
+    // not shut every relay.
+    assert!(!held.may_open(&slow, id(2), 120, 60, paid));
+    assert!(held.holds(&id(2), 60));
+    assert!(held.may_open(&caught_up, id(3), 120, 60, paid));
+}
+
+#[test]
+fn a_token_window_starts_with_the_first_open_it_is_charged_for() {
+    let mut asked = std::collections::HashMap::new();
+    let token = [7u8; 32];
+    // Asking whether it could pay changes nothing: no window starts.
+    assert!(attempt(&mut asked, token, 100, false));
+    assert!(asked.is_empty());
+    // The first charge starts its window, ten minutes long; sixteen fit in it.
+    for _ in 0..16 {
+        assert!(attempt(&mut asked, token, 200, true));
+    }
+    assert!(!attempt(&mut asked, token, 200, false));
+    assert!(!attempt(&mut asked, token, 800, true));
+    // Once it ends, the token may pay again.
+    assert!(attempt(&mut asked, token, 801, false));
+    assert!(attempt(&mut asked, token, 801, true));
+}
+
+#[tokio::test]
+async fn opens_set_aside_cost_their_token_attempts_once_each() {
+    let relay = MockRelay::run().await.unwrap();
+    let url = relay.url().await.to_string();
+    let directory = TestDirectory::start(NETWORK, None).await;
+    let scratch = Scratch::new();
+    let path = scratch.0.join("tokens");
+    let minted = token::mint(&path, 2, 3).unwrap();
+    let config = token_config(&url, &directory, &path);
+    let key = config.keys.public_key();
+    let here = location(&directory);
+    let (url, minted) = (&url, &minted);
+    let paying = move |n: usize| async move {
+        let mut raw = Raw::connect(url, key).await;
+        raw.admission = minted[n].as_str().to_string();
+        raw
+    };
+
+    // A session the token paid for, then the bridge stops; while it is stopped, fifteen more `open`s paid by the
+    // token, each in two wraps. The relay holds them all for it.
+    let bridge = Bridge::start(config.clone()).await.unwrap();
+    assert_eq!(
+        paying(0)
+            .await
+            .open(&here, &NickIdentity::generate(), 0)
+            .await,
+        Body::Opened
+    );
+    drop(bridge);
+    for _ in 0..15 {
+        let mut raw = paying(0).await;
+        let identity = NickIdentity::generate();
+        raw.send_open(&here, &identity, identity.nick(), 0, false, unix_now())
+            .await;
+        raw.resend().await;
+    }
+    // Started again, the bridge sets the fifteen aside: none opens, and each costs the token one attempt of its
+    // sixteen, once. The one it spent on before, its tokens log names: that costs nothing again.
+    let bridge = loop {
+        match Bridge::start(config.clone()).await {
+            Ok(bridge) => break bridge,
+            // The stopped bridge lets its tokens go as its task ends.
+            Err(why) if why.contains("another bridge") => {
+                tokio::time::sleep(Duration::from_millis(100)).await
+            }
+            Err(why) => panic!("{why}"),
+        }
+    };
+    assert_eq!(
+        paying(0)
+            .await
+            .open(&here, &NickIdentity::generate(), 0)
+            .await,
+        Body::Opened
+    );
+    let mut raw = paying(0).await;
+    let identity = NickIdentity::generate();
+    raw.send_open(&here, &identity, identity.nick(), 0, false, unix_now())
+        .await;
+    assert!(raw.silence().await, "a seventeenth open was answered");
+    // Another token is not held back by it.
+    assert_eq!(
+        paying(1)
+            .await
+            .open(&here, &NickIdentity::generate(), 0)
+            .await,
+        Body::Opened
+    );
+    assert_eq!(bridge.sessions(), 2);
+}
+
+#[tokio::test]
+async fn a_restarted_bridge_takes_no_open_it_may_have_taken_before() {
+    let relay = MockRelay::run().await.unwrap();
+    let url = relay.url().await.to_string();
+    let directory = TestDirectory::start(NETWORK, None).await;
+    let mut config = token_config(&url, &directory, std::path::Path::new("unused"));
+    (config.admission, config.tokens) = (Admission::Pow(8), None);
+    let bridge = Bridge::start(config.clone()).await.unwrap();
+    let key = bridge.announcement().bridge;
+    let here = location(&directory);
+    let mut first = Raw::connect(&url, key).await;
+    let identity = NickIdentity::generate();
+    assert_eq!(first.open(&here, &identity, 8).await, Body::Opened);
+    // One from a client whose clock runs ahead, within the window.
+    let ahead = NickIdentity::generate();
+    let mut early = Raw::connect(&url, key).await;
+    early
+        .send_open(&here, &ahead, ahead.nick(), 8, false, unix_now() + 200)
+        .await;
+    assert_eq!(early.next().await, Body::Opened);
+    assert_eq!(bridge.sessions(), 2);
+
+    // Started again, the bridge is handed both `open`s by its relay before the relay says it has sent all it
+    // held, and so before any `open` sent from now on: one answered now shows they made no session, which would
+    // hold their nicks for clients that have gone with the bridge that answered them.
+    drop(bridge);
+    let bridge = Bridge::start(config).await.unwrap();
+    let mut fresh = Raw::connect(&url, key).await;
+    assert_eq!(
+        fresh.open(&here, &NickIdentity::generate(), 8).await,
+        Body::Opened
+    );
+    assert_eq!(bridge.sessions(), 1);
+    // Another copy of one set aside, in a new wrap from the relay that has caught up, is not heard either.
+    first.resend().await;
+    assert!(first.unanswered().await, "an open set aside was answered");
+    // Their nicks open again at once.
+    for who in [&identity, &ahead] {
+        let mut again = Raw::connect(&url, key).await;
+        assert_eq!(again.open(&here, who, 8).await, Body::Opened);
+    }
+    assert_eq!(bridge.sessions(), 3);
 }
 
 /// How many sessions a bridge spent from the tokens file `tokens`, as its log says.
