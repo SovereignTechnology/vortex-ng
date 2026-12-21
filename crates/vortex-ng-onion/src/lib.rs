@@ -325,6 +325,9 @@ struct Shared {
     writers: Vec<Mutex<Option<mpsc::Sender<String>>>>,
     inbox: mpsc::Sender<(Via, u64, String)>,
     stop: AtomicBool,
+    /// Held while the channel stops ([`Shared::halt`]), and while an unlinked line that waited for a place checks
+    /// that it has not and starts: a line still waiting when the channel stops never starts.
+    starting: Mutex<()>,
     /// Where peers serve, as each directory named them.
     locations: Mutex<Vec<Locations>>,
     /// Connections we opened: nick -> writer.
@@ -362,6 +365,12 @@ impl Drop for Slot {
 }
 
 impl Shared {
+    /// Mark the channel stopped. Once this returns, no unlinked line still waiting for a place starts.
+    fn halt(&self) {
+        let _starting = self.starting.lock();
+        self.stop.store(true, Ordering::SeqCst);
+    }
+
     /// Take in directory `directory`'s peer list.
     fn learn(&self, directory: usize, line: &str) {
         if self.config.peers == PeerPolicy::Relay {
@@ -463,7 +472,7 @@ impl std::fmt::Debug for OnionChannel {
 
 impl Drop for OnionChannel {
     fn drop(&mut self) {
-        self.shared.stop.store(true, Ordering::SeqCst);
+        self.shared.halt();
         if let Ok(tasks) = self.tasks.get_mut() {
             for task in tasks.drain(..) {
                 task.abort();
@@ -794,6 +803,7 @@ impl OnionChannel {
             connector: outbound.connector(),
             inbox: inbox_tx,
             stop: AtomicBool::new(false),
+            starting: Mutex::new(()),
             locations: Mutex::new((0..count).map(|_| HashMap::new()).collect()),
             links: Mutex::new(HashMap::new()),
             inbound: Mutex::new(HashMap::new()),
@@ -1203,17 +1213,25 @@ impl Channel for OnionChannel {
                 self.waiting
                     .spawn_within(longest, async move {
                         loop {
-                            // A line not under way yet never starts once the channel has stopped, or past its time.
-                            let stopped = channel
-                                .upgrade()
-                                .is_none_or(|shared| shared.stop.load(Ordering::SeqCst));
-                            if stopped || tokio::time::Instant::now() >= deadline {
+                            // A line not under way yet never starts past its time, or once the channel has stopped:
+                            // the check and the start are one step, which the channel's stop waits for.
+                            if tokio::time::Instant::now() >= deadline {
                                 return;
                             }
-                            if let Ok(places) = places_in(&rooms) {
-                                start(places);
+                            let Some(shared) = channel.upgrade() else {
                                 return;
+                            };
+                            {
+                                let _starting = shared.starting.lock();
+                                if shared.stop.load(Ordering::SeqCst) {
+                                    return;
+                                }
+                                if let Ok(places) = places_in(&rooms) {
+                                    start(places);
+                                    return;
+                                }
                             }
+                            drop(shared);
                             tokio::time::sleep(UNLINKED_WAIT_STEP).await;
                         }
                     })
@@ -1248,7 +1266,7 @@ impl Channel for OnionChannel {
     }
 
     async fn shutdown(&self) {
-        self.shared.stop.store(true, Ordering::SeqCst);
+        self.shared.halt();
         if let Ok(mut tasks) = self.tasks.lock() {
             for task in tasks.drain(..) {
                 task.abort();
