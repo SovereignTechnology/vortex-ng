@@ -1714,7 +1714,7 @@ fn a_token_window_starts_with_the_first_open_it_is_charged_for() {
 
 #[tokio::test]
 async fn opens_set_aside_cost_their_token_attempts_once_each() {
-    let relay = MockRelay::run().await.unwrap();
+    let relay = mock_relay().await;
     let url = relay.url().await.to_string();
     let directory = TestDirectory::start(NETWORK, None).await;
     let scratch = Scratch::new();
@@ -1785,7 +1785,7 @@ async fn opens_set_aside_cost_their_token_attempts_once_each() {
 
 #[tokio::test]
 async fn a_restarted_bridge_takes_no_open_it_may_have_taken_before() {
-    let relay = MockRelay::run().await.unwrap();
+    let relay = mock_relay().await;
     let url = relay.url().await.to_string();
     let directory = TestDirectory::start(NETWORK, None).await;
     let mut config = token_config(&url, &directory, std::path::Path::new("unused"));
