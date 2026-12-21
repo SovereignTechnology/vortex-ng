@@ -516,6 +516,17 @@ impl Raw {
     /// No frame of this session from the bridge for a few seconds, whatever its number: seen before putting
     /// frames in order, which would drop a second frame 0.
     async fn silence(&mut self) -> bool {
+        self.quiet(|_| true).await
+    }
+
+    /// No new answer to this session's `open` (a frame 0) for a few seconds. Later frames of a session the bridge
+    /// opened before are let by.
+    async fn unanswered(&mut self) -> bool {
+        self.quiet(|frame| frame.n == 0).await
+    }
+
+    /// No new frame of this session from the bridge for a few seconds that `which` picks.
+    async fn quiet(&mut self, which: impl Fn(&Frame) -> bool) -> bool {
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 let Some(ClientNotification::Event { event, .. }) = self.notifications.next().await
@@ -528,6 +539,7 @@ impl Raw {
                 if let Ok(received) = open_frame(&self.keys, &event)
                     && received.sender == self.bridge
                     && received.frame.session == self.session
+                    && which(&received.frame)
                 {
                     return;
                 }
@@ -1628,25 +1640,31 @@ fn opens_set_aside_past_the_cap_keep_every_open_out_until_the_time_is_up() {
     held.caught_up(caught_up.clone(), 50);
     // An `open` a relay sends before it catches up is set aside, and heard from no relay again; one from a relay
     // that caught up is taken.
-    assert!(!held.may_open(&slow, id(1), 50, paid));
+    assert!(!held.may_open(&slow, id(1), 120, 50, paid));
     assert!(held.holds(&id(1), 50));
-    assert!(held.may_open(&caught_up, id(9), 50, paid));
+    assert!(held.may_open(&caught_up, id(9), 120, 50, paid));
     assert!(!held.holds(&id(9), 50));
     // The same `open` again (in another wrap) takes no other place, and is not paid for again.
-    assert!(!held.may_open(&slow, id(1), 50, || panic!("paid for twice")));
+    assert!(!held.may_open(&slow, id(1), 120, 50, || panic!("paid for twice")));
     // One whose payer cannot pay for it is not set aside, and takes no place.
-    assert!(!held.may_open(&slow, id(4), 50, || false));
+    assert!(!held.may_open(&slow, id(4), 120, 50, || false));
     assert!(!held.holds(&id(4), 50));
-    assert!(!held.may_open(&slow, id(2), 50, paid));
-    // Past the cap, one more is not remembered: so from then on no `open` is taken, from any relay.
-    assert!(!held.may_open(&slow, id(3), 50, paid));
+    assert!(!held.may_open(&slow, id(2), 90, 50, paid));
+    // Past the cap, one more is neither remembered nor paid for: from then on no `open` is taken, from any relay.
+    assert!(!held.may_open(&slow, id(3), 120, 50, || panic!("paid for, not set aside")));
     assert!(!held.holds(&id(3), 50));
-    assert!(!held.may_open(&caught_up, id(3), 60, paid));
-    assert!(!held.may_open(&caught_up, id(10), 100, paid));
-    // Once the time is up, all of it is forgotten.
+    assert!(!held.may_open(&caught_up, id(3), 120, 60, paid));
+    assert!(!held.may_open(&caught_up, id(10), 120, 100, paid));
+    // Once the time is up, `open`s are taken again from every relay; but one set aside stays out until its date
+    // leaves the window, when it is forgotten.
     held.forget(101);
-    assert!(!held.holds(&id(1), 101));
-    assert!(held.may_open(&slow, id(3), 101, paid));
+    assert!(held.may_open(&slow, id(3), 120, 101, paid));
+    assert!(held.holds(&id(1), 101));
+    assert!(!held.may_open(&caught_up, id(1), 120, 101, paid));
+    assert!(!held.holds(&id(2), 101));
+    held.forget(121);
+    assert!(!held.holds(&id(1), 121));
+    assert!(held.may_open(&caught_up, id(1), 120, 121, paid));
 }
 
 #[tokio::test]
@@ -1753,6 +1771,9 @@ async fn a_restarted_bridge_takes_no_open_it_may_have_taken_before() {
         Body::Opened
     );
     assert_eq!(bridge.sessions(), 1);
+    // Another copy of one set aside, in a new wrap from the relay that has caught up, is not heard either.
+    first.resend().await;
+    assert!(first.unanswered().await, "an open set aside was answered");
     // Their nicks open again at once.
     for who in [&identity, &ahead] {
         let mut again = Raw::connect(&url, key).await;

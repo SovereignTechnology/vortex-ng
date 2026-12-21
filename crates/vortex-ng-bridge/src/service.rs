@@ -344,17 +344,19 @@ struct Hub {
 
 /// The `open`s a bridge started again sets aside. A relay hands it the wraps it held for it, and nothing says
 /// which `open`s among them the bridge took before it stopped: each would make a session again for a client that
-/// has gone, holding that client's nick. So an `open` a relay sends before it says it has sent all it held (EOSE)
-/// is set aside, and not heard from any relay again, until none of them could still be within [`OPEN_SKEW`]. (No
-/// `open` from a relay that never says so is taken until then.) It is set aside by its rumor, so however many wraps
-/// carry one `open` it takes one place. Past `cap` set aside, none is remembered any more: then no `open` from any
-/// relay is taken until then.
+/// has gone, holding that client's nick. So for its first minutes (until `until`), an `open` a relay sends before it
+/// says it has sent all it held (EOSE) is set aside, and not heard from any relay again until its date leaves
+/// [`OPEN_SKEW`]: by then its client has given up on it. (No `open` from a relay that never says so is taken until
+/// `until`.) It is set aside by its rumor, so however many wraps carry one `open` it takes one place. Past `cap` set
+/// aside, none more is remembered: then no `open` from any relay is taken until `until`.
 pub(crate) struct HeldBack {
     until: u64,
     cap: usize,
     caught_up: HashSet<RelayUrl>,
-    /// Rumor ids.
-    set_aside: HashSet<EventId>,
+    /// Rumor ids, each with when its date leaves [`OPEN_SKEW`].
+    set_aside: HashMap<EventId, u64>,
+    /// The same, in that order.
+    leaving: BTreeSet<(u64, EventId)>,
     full: bool,
 }
 
@@ -365,7 +367,8 @@ impl HeldBack {
             until,
             cap,
             caught_up: HashSet::new(),
-            set_aside: HashSet::new(),
+            set_aside: HashMap::new(),
+            leaving: BTreeSet::new(),
             full: false,
         }
     }
@@ -379,44 +382,56 @@ impl HeldBack {
 
     /// Whether the rumor `rumor` was set aside: not heard, from any relay.
     pub(crate) fn holds(&self, rumor: &EventId, now: u64) -> bool {
-        now <= self.until && self.set_aside.contains(rumor)
+        self.set_aside.get(rumor).is_some_and(|&gone| now <= gone)
     }
 
-    /// Whether the `open` with rumor id `rumor`, from `relay`, may be taken. When not, it is set aside, but only
-    /// if `pays` (asked only then) says its payer can pay for one more: one who cannot takes no place.
+    /// Whether the `open` with rumor id `rumor`, from `relay`, may be taken. When not, it is set aside until `gone`
+    /// (inclusive; when its date leaves [`OPEN_SKEW`]), but only if there is room and then `pays` (asked only then)
+    /// says its payer can pay for one more: one who cannot takes no place.
     pub(crate) fn may_open(
         &mut self,
         relay: &RelayUrl,
         rumor: EventId,
+        gone: u64,
         now: u64,
         pays: impl FnOnce() -> bool,
     ) -> bool {
+        if self.holds(&rumor, now) {
+            return false;
+        }
         if now > self.until {
             return true;
         }
-        if self.full || self.set_aside.contains(&rumor) {
+        if self.full {
             return false;
         }
         if self.caught_up.contains(relay) {
             return true;
         }
-        if !pays() {
+        if self.set_aside.len() >= self.cap {
+            self.full = true;
             return false;
         }
-        if self.set_aside.len() < self.cap {
-            self.set_aside.insert(rumor);
-        } else {
-            self.full = true;
+        if pays() {
+            self.set_aside.insert(rumor, gone);
+            self.leaving.insert((gone, rumor));
         }
         false
     }
 
-    /// Once the time is up, forget it all. (No `open` set aside can be within [`OPEN_SKEW`] then.)
+    /// Forget each `open` set aside once its date has left [`OPEN_SKEW`], and the rest once the time is up.
     pub(crate) fn forget(&mut self, now: u64) {
-        if now > self.until
-            && (self.full || !self.set_aside.is_empty() || !self.caught_up.is_empty())
-        {
-            (self.caught_up, self.set_aside, self.full) = (HashSet::new(), HashSet::new(), false);
+        while let Some(&(gone, rumor)) = self.leaving.first() {
+            if gone >= now {
+                break;
+            }
+            self.leaving.pop_first();
+            if self.set_aside.get(&rumor) == Some(&gone) {
+                self.set_aside.remove(&rumor);
+            }
+        }
+        if now > self.until && (self.full || !self.caught_up.is_empty()) {
+            (self.caught_up, self.full) = (HashSet::new(), false);
         }
     }
 }
@@ -554,10 +569,16 @@ impl Hub {
         let Some(holder) = self.admitted(&received) else {
             return;
         };
+        // One set aside stays out until its date leaves the window.
+        let gone = received
+            .rumor
+            .created_at
+            .as_secs()
+            .saturating_add(OPEN_SKEW);
         // A token pays for an `open` set aside from its attempts, as for one taken: so it fills only so many places.
         let asked = &mut self.asked;
         let pays = || holder.is_none_or(|hash| attempt(asked, hash, now));
-        if self.held_back.may_open(relay, rumor, now, pays) {
+        if self.held_back.may_open(relay, rumor, gone, now, pays) {
             self.open(key, &received, rumor, holder);
         }
     }
