@@ -155,7 +155,31 @@ impl Directory {
             id: wire::directory_id(host, port),
         })
     }
+
+    /// From `host:port#id` as a command line names one: [`Directory::parse`], then after `#` the identity its
+    /// nick-authentication challenges name (JMP-0005), for a host that is not a v3 onion. An onion's identity
+    /// follows from its name, so one given for it is refused; without `#`, as [`Directory::parse`].
+    pub fn parse_with_id(text: &str) -> Option<Directory> {
+        let text = text.trim();
+        let Some((place, id)) = text.split_once('#') else {
+            return Directory::parse(text);
+        };
+        let mut directory = Directory::parse(place)?;
+        let valid = directory.id.is_none()
+            && !id.is_empty()
+            && id.len() <= MAX_DIRECTORY_ID
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_graphic() && b != b',' && b != b'#');
+        valid.then(|| {
+            directory.id = Some(id.to_string());
+            directory
+        })
+    }
 }
+
+/// Longest identity [`Directory::parse_with_id`] takes.
+const MAX_DIRECTORY_ID: usize = 255;
 
 /// Whether, and where, a taker connects to makers directly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

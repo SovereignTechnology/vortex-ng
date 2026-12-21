@@ -26,7 +26,7 @@ use crate::frame::{Admission, Body, Close, Frame, MAX_PIECE_COST, pieces};
 use crate::link::{Joiner, Reorder, frame_rumor, open_frame, random_hex, wrap_frame};
 use crate::service::{Bridge, BridgeConfig, Timeouts};
 use crate::token;
-use crate::tunnel::{BridgeTunnel, Bridges, find_announcement};
+use crate::tunnel::{BridgeTunnel, Bridges, Conflict, find_announcement};
 
 const WAIT: Duration = Duration::from_secs(10);
 const NETWORK: &str = "regtest";
@@ -1385,6 +1385,96 @@ async fn a_stopped_bridge_leaves_the_directory_to_the_next_and_routes_keep_their
         vortex_ng_onion::Tunnel::routes(&first, &directory.directory()),
         1
     );
+    // It is said, not left out silently.
+    assert_eq!(
+        first.conflicts(),
+        &[Conflict {
+            bridge: odd.bridge,
+            location: location(&directory),
+            announced: Some("elsewhere.test:5222".into()),
+            used: None,
+            pinned: false,
+        }][..]
+    );
+    // Given with the directory, the identity decides which bridges are used, whatever their order.
+    let mut pin = directory.directory();
+    pin.id = Some("elsewhere.test:5222".into());
+    let pinned = Bridges::pinned(
+        &[live.announcement().clone(), odd.clone()],
+        std::slice::from_ref(&pin),
+        Outbound::Direct,
+        8,
+        step,
+    );
+    assert_eq!(pinned.directories(), std::slice::from_ref(&pin));
+    assert_eq!(vortex_ng_onion::Tunnel::routes(&pinned, &pin), 1);
+    assert_eq!(pinned.conflicts().len(), 1);
+    assert_eq!(pinned.conflicts()[0].bridge, live.announcement().bridge);
+    assert!(pinned.conflicts()[0].pinned);
+    // One no bridge announces leaves the directory unreached.
+    pin.id = Some("nowhere.test:5222".into());
+    let unreached = Bridges::pinned(
+        &[live.announcement().clone(), odd.clone()],
+        std::slice::from_ref(&pin),
+        Outbound::Direct,
+        8,
+        step,
+    );
+    assert!(unreached.directories().is_empty());
+    assert_eq!(unreached.conflicts().len(), 2);
+    // A bridge naming a location twice is read by its first tag: used for it, and not also reported as left out.
+    let mut twice = live.announcement().clone();
+    twice.directories.push(AnnouncedDirectory {
+        location: location(&directory),
+        id: Some("elsewhere.test:5222".into()),
+    });
+    let read_once = Bridges::new(&[twice], Outbound::Direct, 8, step);
+    assert_eq!(read_once.directories(), &[directory.directory()][..]);
+    assert_eq!(
+        vortex_ng_onion::Tunnel::routes(&read_once, &directory.directory()),
+        1
+    );
+    assert!(read_once.conflicts().is_empty());
+    // So is one bridge in two announcements (two nprofiles with its key): its first one decides, used or left
+    // out, and the second does not undo it.
+    let mut again = odd.clone();
+    again.bridge = live.announcement().bridge;
+    let first_decides = Bridges::new(
+        &[live.announcement().clone(), again.clone()],
+        Outbound::Direct,
+        8,
+        step,
+    );
+    assert_eq!(first_decides.directories(), &[directory.directory()][..]);
+    assert!(first_decides.conflicts().is_empty());
+    let mut pin_again = directory.directory();
+    pin_again.id = Some("elsewhere.test:5222".into());
+    let left_out = Bridges::pinned(
+        &[live.announcement().clone(), again],
+        std::slice::from_ref(&pin_again),
+        Outbound::Direct,
+        8,
+        step,
+    );
+    assert!(left_out.directories().is_empty());
+    assert_eq!(left_out.conflicts().len(), 1);
+    assert_eq!(left_out.conflicts()[0].bridge, live.announcement().bridge);
+    // An onion's identity is its name: a pin for one changes nothing.
+    let mut onion = odd.clone();
+    let onion_location = format!("{}.onion:5222", "b".repeat(56));
+    onion.directories[0].location = onion_location.clone();
+    let named = vortex_ng_onion::Directory::parse(&onion_location).unwrap();
+    let mut onion_pin = named.clone();
+    onion_pin.id = Some("other.test:5222".into());
+    let ignored = Bridges::pinned(
+        &[onion],
+        std::slice::from_ref(&onion_pin),
+        Outbound::Direct,
+        8,
+        step,
+    );
+    assert_eq!(ignored.directories(), std::slice::from_ref(&named));
+    assert!(ignored.conflicts().is_empty());
     let other = Bridges::new(
         &[odd, live.announcement().clone()],
         Outbound::Direct,

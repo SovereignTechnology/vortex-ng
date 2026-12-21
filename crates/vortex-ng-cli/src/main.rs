@@ -78,7 +78,9 @@ where: at least one of these. None is on by default.
                                    relay's NIP-11 document first (through Tor, as below) and do not use one
                                    without NIP-40 or below the channel's limits. The pool commands use their
                                    relays as given.
-  --directories <host:port[,...]>  JoinMarket's onion directory nodes.
+  --directories <host:port[,...]>  JoinMarket's onion directory nodes. One that is not a v3 onion may
+                                   take #id, the identity its nick authentication names (JMP-0005):
+                                   through bridges, only those that announce it are used for it.
   --bridge <nprofile[,...]>        One to four bridges that carry the onion directory channel over Nostr,
                                    for a machine that cannot reach Tor: every directory node is then reached
                                    through one of them. Without --directories, all those they announce, up
