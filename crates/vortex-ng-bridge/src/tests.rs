@@ -1635,7 +1635,7 @@ fn opens_set_aside_past_the_cap_keep_every_open_out_until_the_time_is_up() {
     };
     let (slow, caught_up) = (relay(1), relay(2));
     let id = |n: u8| EventId::from_byte_array([n; 32]);
-    let paid = || true;
+    let paid = |_| true;
     let mut held = HeldBack::new(100, 2);
     held.caught_up(caught_up.clone(), 50);
     // An `open` a relay sends before it catches up is set aside, and heard from no relay again; one from a relay
@@ -1645,13 +1645,20 @@ fn opens_set_aside_past_the_cap_keep_every_open_out_until_the_time_is_up() {
     assert!(held.may_open(&caught_up, id(9), 120, 50, paid));
     assert!(!held.holds(&id(9), 50));
     // The same `open` again (in another wrap) takes no other place, and is not paid for again.
-    assert!(!held.may_open(&slow, id(1), 120, 50, || panic!("paid for twice")));
+    assert!(!held.may_open(&slow, id(1), 120, 50, |_| panic!("paid for twice")));
     // One whose payer cannot pay for it is not set aside, and takes no place.
-    assert!(!held.may_open(&slow, id(4), 120, 50, || false));
+    assert!(!held.may_open(&slow, id(4), 120, 50, |_| false));
     assert!(!held.holds(&id(4), 50));
     assert!(!held.may_open(&slow, id(2), 90, 50, paid));
+    // At the cap, one whose payer cannot pay shuts nothing.
+    assert!(!held.may_open(&slow, id(5), 120, 50, |_| false));
+    assert!(held.may_open(&caught_up, id(11), 120, 50, paid));
     // Past the cap, one more is neither remembered nor paid for: from then on no `open` is taken, from any relay.
-    assert!(!held.may_open(&slow, id(3), 120, 50, || panic!("paid for, not set aside")));
+    let unpaid = |charge: bool| {
+        assert!(!charge, "paid for, not set aside");
+        true
+    };
+    assert!(!held.may_open(&slow, id(3), 120, 50, unpaid));
     assert!(!held.holds(&id(3), 50));
     assert!(!held.may_open(&caught_up, id(3), 120, 60, paid));
     assert!(!held.may_open(&caught_up, id(10), 120, 100, paid));
@@ -1675,7 +1682,7 @@ fn an_open_set_aside_whose_date_has_left_the_window_frees_its_place_at_once() {
     };
     let (slow, caught_up) = (relay(1), relay(2));
     let id = |n: u8| EventId::from_byte_array([n; 32]);
-    let paid = || true;
+    let paid = |_| true;
     let mut held = HeldBack::new(100, 1);
     held.caught_up(caught_up.clone(), 50);
     assert!(!held.may_open(&slow, id(1), 55, 50, paid));

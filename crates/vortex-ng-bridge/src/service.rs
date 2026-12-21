@@ -386,15 +386,16 @@ impl HeldBack {
     }
 
     /// Whether the `open` with rumor id `rumor`, from `relay`, may be taken. When not, it is set aside until `gone`
-    /// (inclusive; when its date leaves [`OPEN_SKEW`]), but only if there is room and then `pays` (asked only then)
-    /// says its payer can pay for one more: one who cannot takes no place.
+    /// (inclusive; when its date leaves [`OPEN_SKEW`]), if there is room and `pays(true)` pays for it: one whose
+    /// payer cannot pay takes no place. `pays(charge)` says whether its payer can pay for one more, paying only with
+    /// `charge`; it is asked only for an `open` that would be set aside.
     pub(crate) fn may_open(
         &mut self,
         relay: &RelayUrl,
         rumor: EventId,
         gone: u64,
         now: u64,
-        pays: impl FnOnce() -> bool,
+        mut pays: impl FnMut(bool) -> bool,
     ) -> bool {
         if self.holds(&rumor, now) {
             return false;
@@ -413,10 +414,13 @@ impl HeldBack {
             self.prune(now);
         }
         if self.set_aside.len() >= self.cap {
-            self.full = true;
+            // Only an `open` that could take a place shuts every relay, and it pays nothing.
+            if pays(false) {
+                self.full = true;
+            }
             return false;
         }
-        if pays() {
+        if pays(true) {
             self.set_aside.insert(rumor, gone);
             self.leaving.insert((gone, rumor));
         }
@@ -445,10 +449,16 @@ impl HeldBack {
     }
 }
 
-/// One more `open` paid by the token whose hash is `hash`, at `now`, if it has an attempt left. Refusals cost a token
-/// nothing, so each token makes only so many `open`s at a time: [`OPENS_PER_TOKEN`] in a window of twice
-/// [`OPEN_SKEW`] from its first. (A window begun while a bridge starts lasts past its hold.)
-fn attempt(asked: &mut HashMap<[u8; 32], (u64, u32)>, hash: [u8; 32], now: u64) -> bool {
+/// Whether the token whose hash is `hash` has an attempt left at `now`, for one more `open`; with `charge`, it
+/// spends it. Refusals cost a token nothing, so each token makes only so many `open`s at a time:
+/// [`OPENS_PER_TOKEN`] in a window of twice [`OPEN_SKEW`] from its first. (A window begun while a bridge starts
+/// lasts past its hold.)
+fn attempt(
+    asked: &mut HashMap<[u8; 32], (u64, u32)>,
+    hash: [u8; 32],
+    now: u64,
+    charge: bool,
+) -> bool {
     let (until, made) = asked.entry(hash).or_insert((0, 0));
     if now > *until {
         (*until, *made) = (now + 2 * OPEN_SKEW, 0);
@@ -456,7 +466,9 @@ fn attempt(asked: &mut HashMap<[u8; 32], (u64, u32)>, hash: [u8; 32], now: u64) 
     if *made >= OPENS_PER_TOKEN {
         return false;
     }
-    *made += 1;
+    if charge {
+        *made += 1;
+    }
     true
 }
 
@@ -586,7 +598,7 @@ impl Hub {
             .saturating_add(OPEN_SKEW);
         // A token pays for an `open` set aside from its attempts, as for one taken: so it fills only so many places.
         let asked = &mut self.asked;
-        let pays = || holder.is_none_or(|hash| attempt(asked, hash, now));
+        let pays = |charge| holder.is_none_or(|hash| attempt(asked, hash, now, charge));
         if self.held_back.may_open(relay, rumor, gone, now, pays) {
             self.open(key, &received, rumor, holder);
         }
@@ -656,7 +668,7 @@ impl Hub {
             return;
         }
         if let Some(hash) = holder
-            && !attempt(&mut self.asked, hash, unix_now())
+            && !attempt(&mut self.asked, hash, unix_now(), true)
         {
             return;
         }
