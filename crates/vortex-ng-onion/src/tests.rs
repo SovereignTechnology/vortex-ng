@@ -286,18 +286,18 @@ async fn a_tunneled_publication_keeps_its_place_until_the_tunnel_is_done() {
             .count()
     };
     assert!(eventually(|| published() == MAX_UNLINKED && directory.nicks().len() == 1).await);
-    assert!(maker.publish_unlinked(&line).await.is_err());
-    // Once they end, the places are free again.
-    release.send(true).unwrap();
-    let mut freed = false;
-    for _ in 0..100 {
-        if maker.publish_unlinked(&line).await.is_ok() {
-            freed = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(30)).await;
+    // Every place is taken: as many lines again wait for one, and the next is refused. None goes meanwhile.
+    for _ in 0..MAX_UNLINKED {
+        maker.publish_unlinked(&line).await.unwrap();
     }
-    assert!(freed);
+    assert!(maker.publish_unlinked(&line).await.is_err());
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(published(), MAX_UNLINKED);
+    // Once the tunnel's tasks end, the places are free again: the lines that waited go, and so does a new one.
+    release.send(true).unwrap();
+    assert!(eventually(|| published() == 2 * MAX_UNLINKED).await);
+    maker.publish_unlinked(&line).await.unwrap();
+    assert!(eventually(|| published() == 2 * MAX_UNLINKED + 1).await);
 }
 
 #[tokio::test]

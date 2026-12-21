@@ -67,7 +67,7 @@ use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use vortex_ng_channel::socks::{BoxedStream, NickConnector, Outbound};
-use vortex_ng_channel::{Channel, ChannelError, Incoming, MAX_UNLINKED, Next, SideTasks};
+use vortex_ng_channel::{Channel, ChannelError, Incoming, MAX_UNLINKED, Next, SideSlot, SideTasks};
 use vortex_ng_core::bitcoin::hashes::{Hash, sha256};
 use vortex_ng_core::bitcoin::hex::DisplayHex;
 use vortex_ng_core::bitcoin::secp256k1::Secp256k1;
@@ -239,6 +239,13 @@ pub trait Tunnel: Send + Sync + std::fmt::Debug + 'static {
 
 /// Most tries one attempt to reach a directory makes through a tunnel, however many ways it has.
 const MAX_ROUTES: usize = 16;
+/// How often an unlinked line waiting for room looks again.
+const UNLINKED_WAIT_STEP: Duration = Duration::from_millis(250);
+
+/// A place in each of `rooms`, or none: places taken before a refusal are given back unused.
+fn places_in(rooms: &[SideTasks]) -> Result<Vec<SideSlot>, ChannelError> {
+    rooms.iter().map(SideTasks::take).collect()
+}
 
 /// How many tries one attempt to reach `directory` makes: one per way through the tunnel, else one.
 fn tries(tunnel: Option<&dyn Tunnel>, directory: &Directory) -> usize {
@@ -439,6 +446,8 @@ pub struct OnionChannel {
     /// Unlinked lines being published: room of its own for each directory (in `config.directories`' order),
     /// so that one slow to reach cannot leave the others none.
     unlinked: Vec<SideTasks>,
+    /// Unlinked lines waiting for a place in every room of `unlinked`.
+    waiting: SideTasks,
     /// The onion service, while we serve through Tor.
     _service: Option<control::OnionService>,
 }
@@ -802,6 +811,7 @@ impl OnionChannel {
         let unlinked = (0..shared.config.directories.len())
             .map(|_| SideTasks::new(MAX_UNLINKED))
             .collect();
+        let waiting = SideTasks::new(MAX_UNLINKED);
         let channel = OnionChannel {
             shared,
             outbound: outbound.clone(),
@@ -811,6 +821,7 @@ impl OnionChannel {
             announced: Mutex::new(HashMap::new()),
             tasks: Mutex::new(tasks),
             unlinked,
+            waiting,
             _service: service,
         };
         let deadline = tokio::time::Instant::now() + timeout + Duration::from_secs(1);
@@ -1107,8 +1118,8 @@ impl Channel for OnionChannel {
     // publication is a side task of its own, in that directory's room: every way to the directory gets its own
     // time, and the line goes within it (a direct connection, one way, connects and sends within one time); when
     // the task's time is up whatever it still does ends with it. The line takes a place in every directory's room
-    // before it starts anywhere, and one full room refuses it everywhere: it goes to every directory, or the
-    // caller hears that it went to none.
+    // before it starts anywhere: it goes to every directory, or to none. While one room is full it waits, at most
+    // MAX_UNLINKED lines at once, and past those it is refused: the caller hears that it went nowhere.
     // A publication under way when the channel stops still finishes within its time, if the runtime goes on: it
     // carries a commitment the other makers should learn of either way. Through a tunnel, the line written is only
     // handed over: the tunnel's own task still carries it, and the close, on (a bridge's to the relays). The
@@ -1126,54 +1137,77 @@ impl Channel for OnionChannel {
             self.shared.config.network.clone(),
             self.shared.config.timeout,
         );
-        // Places taken before a refusal are given back unused.
-        let places = self
-            .unlinked
+        let directories = self.shared.config.directories.clone();
+        // One time for each way to the directory, the line included, and one for a tunnel's task to finish.
+        let tunneled = tunnel.is_some();
+        let limits: Vec<Duration> = directories
             .iter()
-            .map(SideTasks::take)
-            .collect::<Result<Vec<_>, _>>()?;
-        for (directory, place) in self.shared.config.directories.iter().zip(places) {
-            // One time for each way to the directory, the line included, and one for a tunnel's task to finish.
-            let tunneled = tunnel.is_some();
-            let limit =
-                timeout * (tries(tunnel.as_deref(), directory) + usize::from(tunneled)) as u32;
-            let (connector, tunnel, throwaway, public, network, directory) = (
-                Arc::clone(&connector),
-                tunnel.clone(),
-                throwaway.clone(),
-                public.clone(),
-                network.clone(),
-                directory.clone(),
-            );
-            let work = async move {
-                // Through each of the tunnel's ways in turn, as the channel's own connection goes.
-                let Ok((mut reader, mut writer)) = reach(
-                    &connector,
-                    tunnel.as_deref(),
-                    &directory,
-                    &throwaway,
-                    &network,
-                    None,
-                    timeout,
-                    &|| false,
-                )
-                .await
-                else {
-                    return;
+            .map(|directory| {
+                timeout * (tries(tunnel.as_deref(), directory) + usize::from(tunneled)) as u32
+            })
+            .collect();
+        let longest = limits.iter().copied().max().unwrap_or_default();
+        let start = move |places: Vec<SideSlot>| {
+            for ((directory, limit), place) in directories.into_iter().zip(limits).zip(places) {
+                let (connector, tunnel, throwaway, public, network) = (
+                    Arc::clone(&connector),
+                    tunnel.clone(),
+                    throwaway.clone(),
+                    public.clone(),
+                    network.clone(),
+                );
+                let work = async move {
+                    // Through each of the tunnel's ways in turn, as the channel's own connection goes.
+                    let Ok((mut reader, mut writer)) = reach(
+                        &connector,
+                        tunnel.as_deref(),
+                        &directory,
+                        &throwaway,
+                        &network,
+                        None,
+                        timeout,
+                        &|| false,
+                    )
+                    .await
+                    else {
+                        return;
+                    };
+                    let sent = async {
+                        write_line(&mut writer, PUBMSG, &public).await?;
+                        let _ = writer.shutdown().await;
+                        Ok::<(), String>(())
+                    };
+                    let _ = tokio::time::timeout(timeout, sent).await;
+                    if tunneled {
+                        let _ = tokio::time::timeout(timeout, until_closed(&mut reader)).await;
+                    }
                 };
-                let sent = async {
-                    write_line(&mut writer, PUBMSG, &public).await?;
-                    let _ = writer.shutdown().await;
-                    Ok::<(), String>(())
-                };
-                let _ = tokio::time::timeout(timeout, sent).await;
-                if tunneled {
-                    let _ = tokio::time::timeout(timeout, until_closed(&mut reader)).await;
-                }
-            };
-            place.spawn_within(limit, work);
+                place.spawn_within(limit, work);
+            }
+        };
+        match places_in(&self.unlinked) {
+            Ok(places) => {
+                start(places);
+                Ok(())
+            }
+            // Every place taken (through a bridge, until each session's task ends): the line waits for a place in
+            // every room, for at most one publication's longest time, by which every place taken before it has
+            // been given back. A line still waiting then is dropped.
+            Err(full) => {
+                let rooms = self.unlinked.clone();
+                self.waiting
+                    .spawn_within(longest, async move {
+                        loop {
+                            if let Ok(places) = places_in(&rooms) {
+                                start(places);
+                                return;
+                            }
+                            tokio::time::sleep(UNLINKED_WAIT_STEP).await;
+                        }
+                    })
+                    .map_err(|_| full)
+            }
         }
-        Ok(())
     }
 
     async fn receive(&mut self, wait: Duration) -> Next<OnionRoute> {
