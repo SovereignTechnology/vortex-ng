@@ -22,11 +22,11 @@ use std::process::{Child, Command, Output, Stdio};
 use std::str::FromStr;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use nostr_sdk::prelude::MockRelay;
 use vortex_ng_chain::{Auth, CoreRpc};
 use vortex_ng_core::bitcoin::{Address, Network, OutPoint, Txid};
 use vortex_ng_core::offer::Pit;
 use vortex_ng_core::tx::random_u64;
+use vortex_ng_nostr::testing::mock_relay;
 use vortex_ng_wallet::{PitWallet, Seed};
 
 const WORDS: &str =
@@ -325,7 +325,7 @@ async fn a_coinjoin_spends_what_a_close_left_in_an_lnd_wallet() {
     std::fs::set_permissions(&open_macaroon, std::fs::Permissions::from_mode(0o644)).unwrap();
     check_refused(lnd_coins("regtest", &cert, &open_macaroon), "other users");
 
-    let relay = MockRelay::run().await.unwrap();
+    let relay = mock_relay().await;
     let relay_url = relay.url().await.to_string();
     let sink = PitWallet::new(
         &Seed::from_mnemonic(WORDS, "lnd-sink", Network::Regtest).unwrap(),

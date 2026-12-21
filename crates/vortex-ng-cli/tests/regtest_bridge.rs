@@ -19,12 +19,13 @@ use std::process::{Child, Command, Output, Stdio};
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
-use nostr_sdk::prelude::{Keys, MockRelay, RelayUrl};
+use nostr_sdk::prelude::{Keys, RelayUrl};
 use nostr_sdk::prelude::{Nip19Profile, ToBech32};
 use vortex_ng_chain::{Auth, CoreRpc};
 use vortex_ng_core::bitcoin::{Address, Network, OutPoint, Txid};
 use vortex_ng_core::tx::random_u64;
 use vortex_ng_nostr::testing::AuthSocks;
+use vortex_ng_nostr::testing::mock_relay;
 use vortex_ng_onion::testing::TestDirectory;
 
 const AMOUNT: u64 = 500_000;
@@ -363,7 +364,7 @@ async fn a_round_through_vortex_ng_bridge_with_a_bridged_taker_and_maker() {
 
     // The relay and the directory, as everyone knows them: names only the proxies resolve. The bridge and the
     // maker on the directory go through one proxy, the commands that name the bridge through the other.
-    let relay = MockRelay::run().await.unwrap();
+    let relay = mock_relay().await;
     let listening = relay.url().await.to_string();
     let relay_port = listening
         .trim_end_matches('/')

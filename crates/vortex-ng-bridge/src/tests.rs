@@ -9,12 +9,13 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use nostr::prelude::{EventId, Filter, Keys, Kind, Tag, UnsignedEvent};
-use nostr_sdk::prelude::{Client, ClientNotification, MockRelay};
+use nostr_sdk::prelude::{Client, ClientNotification};
 use vortex_ng_channel::socks::Outbound;
 use vortex_ng_channel::{Channel, Incoming, Next};
 use vortex_ng_core::command::Command;
 use vortex_ng_core::nick::NickIdentity;
 use vortex_ng_nostr::client::unix_now;
+use vortex_ng_nostr::testing::mock_relay;
 use vortex_ng_onion::testing::TestDirectory;
 use vortex_ng_onion::wire::{self, HANDSHAKE, PRIVMSG};
 use vortex_ng_onion::{OnionChannel, OnionConfig, PeerPolicy, Serve};
@@ -312,7 +313,7 @@ fn mined_rumors_carry_the_work_and_announcements_read_back() {
 
 #[tokio::test]
 async fn a_bridged_nick_and_a_direct_one_talk_through_the_directory() {
-    let relay = MockRelay::run().await.unwrap();
+    let relay = mock_relay().await;
     let url = relay.url().await.to_string();
     let directory = TestDirectory::start(NETWORK, Some("test-directory:5222")).await;
     let bridge = bridge(&url, &directory, Admission::Pow(8), Timeouts::default()).await;
@@ -641,7 +642,7 @@ impl Raw {
 
 #[tokio::test]
 async fn the_bridge_refuses_what_the_draft_forbids() {
-    let relay = MockRelay::run().await.unwrap();
+    let relay = mock_relay().await;
     let url = relay.url().await.to_string();
     let directory = TestDirectory::start(NETWORK, None).await;
     let bridge = bridge(&url, &directory, Admission::Pow(12), Timeouts::default()).await;
@@ -748,7 +749,7 @@ async fn the_bridge_refuses_what_the_draft_forbids() {
 #[tokio::test]
 async fn nick_authentication_fits_the_smallest_budget() {
     // One line a minute: the directory's handshake and the nick authentication still pass.
-    let relay = MockRelay::run().await.unwrap();
+    let relay = mock_relay().await;
     let url = relay.url().await.to_string();
     let directory = TestDirectory::start(NETWORK, Some("test-directory:5222")).await;
     let limits = Limits {
@@ -789,7 +790,7 @@ fn a_budget_can_be_checked_without_spending_it() {
 
 #[tokio::test]
 async fn a_silent_client_is_closed() {
-    let relay = MockRelay::run().await.unwrap();
+    let relay = mock_relay().await;
     let url = relay.url().await.to_string();
     let directory = TestDirectory::start(NETWORK, None).await;
     let timeouts = Timeouts {
@@ -810,7 +811,7 @@ async fn a_silent_client_is_closed() {
 
 #[tokio::test]
 async fn a_client_that_never_shakes_hands_is_closed() {
-    let relay = MockRelay::run().await.unwrap();
+    let relay = mock_relay().await;
     let url = relay.url().await.to_string();
     let directory = TestDirectory::start(NETWORK, None).await;
     let timeouts = Timeouts {
@@ -838,7 +839,7 @@ const SOMEONE: &str = "J5someoneelseOOOO";
 
 #[tokio::test]
 async fn sessions_past_the_total_or_a_directorys_share_are_refused() {
-    let relay = MockRelay::run().await.unwrap();
+    let relay = mock_relay().await;
     let url = relay.url().await.to_string();
     let a = TestDirectory::start(NETWORK, None).await;
     let b = TestDirectory::start(NETWORK, None).await;
@@ -897,7 +898,7 @@ async fn sessions_past_the_total_or_a_directorys_share_are_refused() {
 
 #[tokio::test]
 async fn a_client_past_its_line_or_byte_budget_is_closed() {
-    let relay = MockRelay::run().await.unwrap();
+    let relay = mock_relay().await;
     let url = relay.url().await.to_string();
 
     // The budgets refill on the clock, so each is small enough that a minute would pass before the refill
@@ -971,7 +972,7 @@ async fn gone(directory: &TestDirectory, identity: &NickIdentity) -> Vec<String>
 async fn what_the_directory_sends_past_a_sessions_budget_is_dropped_public_lines_first() {
     // One line a minute, bursts of two: public lines may use only half of it, private lines the rest. (Small, so
     // that the refill, on the clock, would change nothing for a minute.)
-    let relay = MockRelay::run().await.unwrap();
+    let relay = mock_relay().await;
     let url = relay.url().await.to_string();
     let directory = TestDirectory::start(NETWORK, None).await;
     let limits = Limits {
@@ -1009,7 +1010,7 @@ async fn what_the_directory_sends_past_a_sessions_budget_is_dropped_public_lines
 async fn public_lines_for_all_sessions_together_are_bounded() {
     // One copy a minute for every session together, bursts of two (small, so that the refill would change nothing
     // for a minute); each session's own budget is far above.
-    let relay = MockRelay::run().await.unwrap();
+    let relay = mock_relay().await;
     let url = relay.url().await.to_string();
     let directory = TestDirectory::start(NETWORK, None).await;
     let limits = Limits {
@@ -1046,7 +1047,7 @@ async fn public_lines_for_all_sessions_together_are_bounded() {
 
 #[tokio::test]
 async fn a_line_too_long_for_the_onion_channel_is_dropped_both_ways() {
-    let relay = MockRelay::run().await.unwrap();
+    let relay = mock_relay().await;
     let url = relay.url().await.to_string();
     let directory = TestDirectory::start(NETWORK, None).await;
     let bridge = bridge(&url, &directory, Admission::None, Timeouts::default()).await;
@@ -1078,7 +1079,7 @@ async fn a_line_too_long_for_the_onion_channel_is_dropped_both_ways() {
 
 #[tokio::test]
 async fn a_session_ends_at_its_longest_however_alive() {
-    let relay = MockRelay::run().await.unwrap();
+    let relay = mock_relay().await;
     let url = relay.url().await.to_string();
     let directory = TestDirectory::start(NETWORK, None).await;
     let timeouts = Timeouts {
@@ -1118,7 +1119,7 @@ async fn a_session_ends_at_its_longest_however_alive() {
 
 #[tokio::test]
 async fn a_frame_that_stays_missing_closes_the_session() {
-    let relay = MockRelay::run().await.unwrap();
+    let relay = mock_relay().await;
     let url = relay.url().await.to_string();
     let directory = TestDirectory::start(NETWORK, None).await;
     let timeouts = Timeouts {
@@ -1244,7 +1245,7 @@ fn a_bridge_address_reads_back_and_names_what_a_client_can_use() {
 
 #[tokio::test]
 async fn a_client_finds_each_bridge_and_reaches_each_directory_through_one_that_announces_it() {
-    let relay = MockRelay::run().await.unwrap();
+    let relay = mock_relay().await;
     let url = relay.url().await.to_string();
     let first = TestDirectory::start(NETWORK, None).await;
     let second = TestDirectory::start(NETWORK, None).await;
@@ -1327,7 +1328,7 @@ async fn a_client_finds_each_bridge_and_reaches_each_directory_through_one_that_
 /// address names, whatever else the bridge announces.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stopped_bridge_leaves_the_directory_to_the_next_and_routes_keep_their_identity() {
-    let relay = MockRelay::run().await.unwrap();
+    let relay = mock_relay().await;
     let url = relay.url().await.to_string();
     let directory = TestDirectory::start(NETWORK, None).await;
     let dead = bridge(&url, &directory, Admission::Pow(8), Timeouts::default()).await;
@@ -1503,7 +1504,7 @@ async fn a_stopped_bridge_leaves_the_directory_to_the_next_and_routes_keep_their
     );
 
     // A bridge on two relays, found through one: the client's sessions use that one only.
-    let second = MockRelay::run().await.unwrap();
+    let second = mock_relay().await;
     let second_url = second.url().await.to_string();
     let both = Bridge::start(BridgeConfig {
         keys: Keys::generate(),
@@ -1713,7 +1714,7 @@ fn a_token_window_starts_with_the_first_open_it_is_charged_for() {
 
 #[tokio::test]
 async fn opens_set_aside_cost_their_token_attempts_once_each() {
-    let relay = MockRelay::run().await.unwrap();
+    let relay = mock_relay().await;
     let url = relay.url().await.to_string();
     let directory = TestDirectory::start(NETWORK, None).await;
     let scratch = Scratch::new();
@@ -1784,7 +1785,7 @@ async fn opens_set_aside_cost_their_token_attempts_once_each() {
 
 #[tokio::test]
 async fn a_restarted_bridge_takes_no_open_it_may_have_taken_before() {
-    let relay = MockRelay::run().await.unwrap();
+    let relay = mock_relay().await;
     let url = relay.url().await.to_string();
     let directory = TestDirectory::start(NETWORK, None).await;
     let mut config = token_config(&url, &directory, std::path::Path::new("unused"));
@@ -1839,7 +1840,7 @@ fn spent(tokens: &std::path::Path) -> usize {
 
 #[tokio::test]
 async fn a_token_pays_for_the_sessions_that_open_and_nothing_else_is_answered() {
-    let relay = MockRelay::run().await.unwrap();
+    let relay = mock_relay().await;
     let url = relay.url().await.to_string();
     let directory = TestDirectory::start(NETWORK, None).await;
     let scratch = Scratch::new();
@@ -1939,7 +1940,7 @@ async fn a_token_pays_for_the_sessions_that_open_and_nothing_else_is_answered() 
 
 #[tokio::test]
 async fn a_token_pays_only_once_the_directory_is_reached() {
-    let relay = MockRelay::run().await.unwrap();
+    let relay = mock_relay().await;
     let url = relay.url().await.to_string();
     let directory = TestDirectory::start(NETWORK, None).await;
     // A directory the bridge announces and cannot reach: nothing listens there.
@@ -1977,7 +1978,7 @@ async fn a_token_pays_only_once_the_directory_is_reached() {
 
 #[tokio::test]
 async fn a_token_makes_only_so_many_opens_at_a_time() {
-    let relay = MockRelay::run().await.unwrap();
+    let relay = mock_relay().await;
     let url = relay.url().await.to_string();
     let directory = TestDirectory::start(NETWORK, None).await;
     let scratch = Scratch::new();
@@ -2020,7 +2021,7 @@ async fn a_token_makes_only_so_many_opens_at_a_time() {
 
 #[tokio::test]
 async fn the_tunnel_pays_only_the_bridge_its_token_is_for() {
-    let relay = MockRelay::run().await.unwrap();
+    let relay = mock_relay().await;
     let url = relay.url().await.to_string();
     let directory = TestDirectory::start(NETWORK, None).await;
     let scratch = Scratch::new();

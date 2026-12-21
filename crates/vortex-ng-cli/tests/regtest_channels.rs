@@ -22,12 +22,12 @@ use std::process::{Child, Command, Output, Stdio};
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
-use nostr_sdk::prelude::MockRelay;
 use vortex_ng_chain::{Auth, CoreRpc};
 use vortex_ng_core::bitcoin::{Address, Network, OutPoint, Txid};
 use vortex_ng_core::tx::random_u64;
 use vortex_ng_irc::testing::TestIrc;
 use vortex_ng_nostr::testing::AuthSocks;
+use vortex_ng_nostr::testing::mock_relay;
 use vortex_ng_onion::testing::TestDirectory;
 
 const AMOUNT: u64 = 500_000;
@@ -409,7 +409,7 @@ async fn the_commands_work_on_each_channel_through_the_proxy() {
     assert_eq!(rpc.network().unwrap(), Network::Regtest, "regtest only");
 
     // The three servers, as everyone knows them: names only the proxy resolves.
-    let relay = MockRelay::run().await.unwrap();
+    let relay = mock_relay().await;
     let listening = relay.url().await.to_string();
     let relay_port = listening
         .trim_end_matches('/')

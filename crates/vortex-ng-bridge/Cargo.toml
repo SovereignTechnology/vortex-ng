@@ -26,6 +26,7 @@ zeroize = { workspace = true }
 rustix = { workspace = true, features = ["process"] }
 
 [dev-dependencies]
+vortex-ng-nostr = { workspace = true, features = ["test-util"] }
 nostr-sdk = { workspace = true, features = ["local-relay"] }
 vortex-ng-channel = { workspace = true, features = ["test-util"] }
 vortex-ng-onion = { workspace = true, features = ["test-util"] }
