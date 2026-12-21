@@ -1615,6 +1615,42 @@ fn token_config(relay: &str, directory: &TestDirectory, tokens: &std::path::Path
     }
 }
 
+#[tokio::test]
+async fn a_restarted_bridge_takes_no_open_it_may_have_taken_before() {
+    let relay = MockRelay::run().await.unwrap();
+    let url = relay.url().await.to_string();
+    let directory = TestDirectory::start(NETWORK, None).await;
+    let mut config = token_config(&url, &directory, std::path::Path::new("unused"));
+    (config.admission, config.tokens) = (Admission::Pow(8), None);
+    let bridge = Bridge::start(config.clone()).await.unwrap();
+    let key = bridge.announcement().bridge;
+    let here = location(&directory);
+    let mut first = Raw::connect(&url, key).await;
+    let identity = NickIdentity::generate();
+    assert_eq!(first.open(&here, &identity, 8).await, Body::Opened);
+    assert_eq!(bridge.sessions(), 1);
+
+    // Started again, the bridge is handed that `open` by its relay and makes no session of it: the client has
+    // gone with the bridge that answered, and a session made again would hold its nick.
+    drop(bridge);
+    let before = unix_now();
+    let bridge = Bridge::start(config).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(bridge.sessions(), 0);
+
+    // An `open` dated before it started is not answered, so the same nick may open again at once.
+    let mut late = Raw::connect(&url, key).await;
+    late.send_open(&here, &identity, identity.nick(), 8, false, before - 1)
+        .await;
+    assert!(
+        late.silence().await,
+        "an open dated before the start was answered"
+    );
+    let mut again = Raw::connect(&url, key).await;
+    assert_eq!(again.open(&here, &identity, 8).await, Body::Opened);
+    assert_eq!(bridge.sessions(), 1);
+}
+
 /// How many sessions a bridge spent from the tokens file `tokens`, as its log says.
 fn spent(tokens: &std::path::Path) -> usize {
     let mut log = tokens.as_os_str().to_owned();

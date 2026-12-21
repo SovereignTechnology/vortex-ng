@@ -162,7 +162,11 @@ counting once. Past it a copy is dropped and never sent later, so a public line 
 commitment) can reach some of the bridge's clients and miss others, on any directory. The bridge's key is
 made in `--key-file` the first time, readable by its owner only, and kept there. At start it prints the
 `--bridge` value clients give, an `nprofile` of its key and relays. Opening a session costs `--pow` bits of
-work (default 24); vortex-ng's clients do up to 28 and leave out a bridge that asks for more.
+work (default 24); vortex-ng's clients do up to 28 and leave out a bridge that asks for more. A bridge does not
+know which `open`s it answered before it was started again, so it takes only those dated after the second it
+started (it waits for the next second before it announces itself): a client whose clock is behind gets no
+answer for that long after a restart (with tokens, below, the log says which it
+took, and this does not apply).
 
 With `--tokens-file <file>` instead, a session costs one session of a token the operator issued.
 `vortex-ng bridge tokens` mints them: `--count` tokens (default 1), each good for `--sessions` sessions (default

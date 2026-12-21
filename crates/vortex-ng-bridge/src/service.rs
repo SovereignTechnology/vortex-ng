@@ -195,15 +195,29 @@ impl Bridge {
         }
         client.connect().and_wait(config.timeouts.connect).await;
         let started = unix_now();
+        // A relay hands a restarted bridge the wraps of the last [`OPEN_SKEW`] again. Only the tokens log says
+        // which of those `open`s it took before; without one it takes only those dated after the second it
+        // started (dates are whole seconds), or each would make a session again for a client that has gone,
+        // holding that client's nick.
+        let taken_from = if tokens.is_some() {
+            started.saturating_sub(OPEN_SKEW)
+        } else {
+            started + 1
+        };
         client
             .subscribe(vec![
                 Filter::new()
                     .kind(Kind::GiftWrap)
                     .pubkey(config.keys.public_key())
-                    .since(Timestamp::from_secs(started.saturating_sub(OPEN_SKEW))),
+                    .since(Timestamp::from_secs(taken_from)),
             ])
             .await
             .map_err(|e| e.to_string())?;
+        // And it serves from that second on, so an `open` sent once it is announced is taken.
+        let since_epoch = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        tokio::time::sleep(Duration::from_secs(taken_from).saturating_sub(since_epoch)).await;
         let announcement = Announcement {
             bridge: config.keys.public_key(),
             network: config.network.clone(),
@@ -240,6 +254,7 @@ impl Bridge {
             nicks: HashSet::new(),
             per_directory: HashMap::new(),
             seen: HashSet::new(),
+            taken_from,
             opens,
             opens_by_expiry,
             replies: Arc::new(Semaphore::new(REPLIES_IN_FLIGHT)),
@@ -309,6 +324,9 @@ struct Hub {
     /// Sessions per directory.
     per_directory: HashMap<usize, usize>,
     seen: HashSet<EventId>,
+    /// No `open` dated before this is taken: the second after the bridge started, or with token admission (whose
+    /// log names the `open`s spent on) [`OPEN_SKEW`] before it started.
+    taken_from: u64,
     /// The rumor ids of paid `open`s still within [`OPEN_SKEW`], and when each leaves it.
     opens: HashSet<EventId>,
     /// The same, ordered by when each leaves the window (dates may arrive out of order).
@@ -422,8 +440,9 @@ impl Hub {
         }
     }
 
-    /// A new session's `open`. Until it is paid, dated within [`OPEN_SKEW`], new, and names only the bridge's
-    /// relays, the bridge keeps nothing and sends nothing: answering for free would let anyone make it work.
+    /// A new session's `open`. Until it is paid, dated within [`OPEN_SKEW`] and not before
+    /// [`Hub::taken_from`], new, and names only the bridge's relays, the bridge keeps nothing and sends nothing:
+    /// answering for free would let anyone make it work.
     fn open(&mut self, key: SessionKey, received: &Received) {
         let Body::Open {
             relays,
@@ -443,6 +462,7 @@ impl Hub {
         let dated = received.rumor.created_at.as_secs();
         // Answers go only to the bridge's own relays: it never connects where a client points it.
         if unix_now().abs_diff(dated) > OPEN_SKEW
+            || dated < self.taken_from
             || !relays.iter().all(|r| self.config.relays.contains(r))
             || self.opens.len() >= OPENS_CAP
         {
