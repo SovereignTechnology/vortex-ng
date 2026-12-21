@@ -286,18 +286,49 @@ async fn a_tunneled_publication_keeps_its_place_until_the_tunnel_is_done() {
             .count()
     };
     assert!(eventually(|| published() == MAX_UNLINKED && directory.nicks().len() == 1).await);
-    assert!(maker.publish_unlinked(&line).await.is_err());
-    // Once they end, the places are free again.
-    release.send(true).unwrap();
-    let mut freed = false;
-    for _ in 0..100 {
-        if maker.publish_unlinked(&line).await.is_ok() {
-            freed = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(30)).await;
+    // Every place is taken: as many lines again wait for one, and the next is refused. None goes meanwhile.
+    for _ in 0..MAX_UNLINKED {
+        maker.publish_unlinked(&line).await.unwrap();
     }
-    assert!(freed);
+    assert!(maker.publish_unlinked(&line).await.is_err());
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(published(), MAX_UNLINKED);
+    // Once the tunnel's tasks end, the places are free again: the lines that waited go, and so does a new one.
+    release.send(true).unwrap();
+    assert!(eventually(|| published() == 2 * MAX_UNLINKED).await);
+    maker.publish_unlinked(&line).await.unwrap();
+    assert!(eventually(|| published() == 2 * MAX_UNLINKED + 1).await);
+}
+
+#[tokio::test]
+async fn a_line_still_waiting_when_the_channel_stops_never_goes() {
+    let directory = TestDirectory::start("regtest", None).await;
+    let (release, stalled) = tokio::sync::watch::channel(false);
+    let mut cfg = config(&[&directory], "regtest");
+    cfg.tunnel = Some(Arc::new(Stalling { release: stalled }));
+    let maker = OnionChannel::connect(NickIdentity::generate(), cfg, &Outbound::Direct)
+        .await
+        .unwrap();
+    settled(&[&directory], 1).await;
+    let line = format!("!hp2 {}", "cd".repeat(32));
+    let published = || {
+        directory
+            .received()
+            .iter()
+            .filter(|(_, kind, l)| *kind == PUBMSG && l.ends_with(&line))
+            .count()
+    };
+    for _ in 0..MAX_UNLINKED {
+        maker.publish_unlinked(&line).await.unwrap();
+    }
+    assert!(eventually(|| published() == MAX_UNLINKED).await);
+    // One more waits for a place; the channel stops; then the places come free. The lines under way finished,
+    // and the one waiting does not start.
+    maker.publish_unlinked(&line).await.unwrap();
+    maker.shutdown().await;
+    release.send(true).unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(published(), MAX_UNLINKED);
 }
 
 #[tokio::test]
