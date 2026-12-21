@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Spike S1/S2 (bipnip's CoinJoin channel cycle plan): what LND v0.21 does with channels funded by a transaction
-built outside it, and with payments over private taproot channels. Prints one `SPIKE <name>: PASS|FAIL|INFO …`
+"""Spike S1/S2 (bipnip's CoinJoin channel cycle plan): what LND v0.21 does with channels opened through its
+PSBT funding shim (from a CoinJoin-shaped transaction the opening node's own wallet builds), and with payments over
+private taproot channels. Prints one `SPIKE <name>: PASS|FAIL|INFO …`
 line per question and exits 0 once the lab ran, whatever the answers.
 
 Four nodes on regtest: I (the initiator), S (the liquidity seller, public), P (the accepting peer), M (the Mostro

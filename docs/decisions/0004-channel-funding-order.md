@@ -43,9 +43,11 @@ it. A remote LND drops a stalled open after 10 minutes and accepts one pending c
 **Measured** (spike on LND v0.21.8, regtest; `tools/lnd-spike`):
 
 - `OpenChannel` with `psbt_shim{no_publish}`, then `FundingStateStep.psbt_verify{skip_finalize}`, with a
-  transaction the node did not build (three equal P2TR outputs, the funding output one of them), opens a
-  private taproot channel of LND's production type `TAPROOT` once we sign and broadcast. The older
-  `SIMPLE_TAPROOT` (lncli `taproot-staging`) works the same; use `TAPROOT`.
+  transaction of three equal P2TR outputs, the funding output one of them, opens a private taproot channel of
+  LND's production type `TAPROOT` once it is signed and broadcast outside the open. In the spike the opening
+  node's own wallet built and funded that transaction (`wallet psbt fund`), so it shows the order of the calls,
+  not a transaction with inputs the node does not know. The older `SIMPLE_TAPROOT` (lncli `taproot-staging`)
+  works the same; use `TAPROOT`.
 - LND refuses an announced taproot channel ("taproot channels must be private"). An announced anchors channel
   funded the same way gets a P2WSH funding output and is announced.
 - `shim_cancel` before `psbt_verify` leaves nothing pending. After `psbt_verify`, `AbandonChannel` with

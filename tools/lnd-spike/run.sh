@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Spike S1/S2 of bipnip's CoinJoin channel cycle plan: LND channels funded by an outside transaction (private
-# taproot, public anchors, cancel, abandon), payments over private taproot channels, a taproot mutual close.
+# Spike S1/S2 of bipnip's CoinJoin channel cycle plan: LND channels opened through the PSBT funding shim
+# (private taproot, public anchors, cancel, abandon), payments over private taproot channels, a taproot mutual close.
 #
 #   kata-run --net --cwd ~/Projects/vortex-ng -- bash tools/lnd-spike/run.sh
 #

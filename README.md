@@ -16,9 +16,10 @@ around JoinMarket's maker/taker market instead of a central coordinator:
   exactly like a Lightning funding output; draft in this repo).
 - **Lightning channel opens inside the coinjoin (designed, not built yet: M4).** A taker's equal-amount output
   can be the funding output of a private taproot channel (in `tr0`) or a public regular channel (in `wsh0`);
-  makers see an ordinary output of the pit's type. LND first: a spike on LND v0.21.8 funded both kinds from a
-  transaction built outside the node. Core Lightning and LDK later. Any implementation can be the peer of a
-  regular channel; a taproot channel's peer must support simple taproot channels (LND does).
+  makers see an ordinary output of the pit's type. LND first: in a lab on LND v0.21.8 both kinds opened through
+  its PSBT funding shim, from a transaction with equal outputs that the opening node's own wallet built. Core
+  Lightning and LDK later. Any implementation can be the peer of a regular channel; a taproot channel's peer
+  must support simple taproot channels (LND does).
 - **CoinJoin from a channel close.** A coin a Lightning channel close paid your wallet is recognised from
   the transaction that created it (a mutual close, a force close, or the sweep of one), and
   `coinjoin --from-closes` spends those coins and no others, so they are not merged with coins of another
@@ -60,12 +61,13 @@ unaudited: mainnet wallets are refused. Do not use it with real funds.**
 
 ![The CoinJoin channel cycle: mixing, channels funded inside CoinJoins, a Mostro trade, closes mixed again](docs/img/coinjoin-cycle.svg)
 
-What vortex-ng is for in [bipnip](https://github.com/SovereignTechnology/bipnip): every on-chain step of a
-Lightning trade's life. Coins are mixed in `tr0` rounds (phase 1). A channel is funded as the taker's own equal
-output of a round, one round per channel (phase 2). The trade runs over those channels on any Mostro instance
-(phase 3). Each channel's cooperative close pays a fresh vortex-ng address, and that coin is mixed again
-(phase 4). bipnip's ADR 0012 has the decisions and options; here the work is a mix plan (`mix --rounds`), the
-channel open in the taker, and `vortex-ngd` as bipnip's executor.
+Planned, not built yet. It is what vortex-ng is for in [bipnip](https://github.com/SovereignTechnology/bipnip):
+every on-chain step of a Lightning trade's life. Coins are to be mixed in `tr0` rounds (phase 1), and a channel
+funded as the taker's own equal output of a round, one round per channel (phase 2). The trade is to run over those
+channels on a Mostro instance (phase 3): between LND v0.21.8 nodes in a lab, a payout by hop hint crossed a
+private taproot channel, and one by blinded path failed. Each channel's cooperative close is to pay a fresh
+vortex-ng address, and that coin to be mixed again (phase 4). bipnip's ADR 0012 has the decisions and options; here
+the work is a mix plan (`mix --rounds`), the channel open in the taker, and `vortex-ngd` as bipnip's executor.
 
 ## Roadmap
 

@@ -102,9 +102,11 @@
   commitment and still accepted a fresh one.
 - `lnd-spike/run.sh`: measurements for ADR 0004's addendum and bipnip's ADR 0012, not a test that gates
   anything. Four LND v0.21.8 nodes on regtest (the same pinned tarballs as `lnd-itest`) answer: does a channel
-  open from a transaction the node did not build (private taproot, public anchors), what cancelling and
-  abandoning do, whether a payment crosses a private taproot channel the way a Mostro trade needs (payer pinned
-  to its channel, payout by hop hint or blinded path), and what a taproot mutual close looks like on chain.
+  open through the PSBT funding shim from a transaction shaped like a CoinJoin (private taproot, public anchors;
+  the opening node's own wallet builds and funds it, so this does not show a transaction from outside), what
+  cancelling and abandoning do, whether a payment crosses a private taproot channel the way a Mostro trade needs
+  (payer pinned to its channel, payout by hop hint or blinded path), and what a taproot mutual close looks like
+  on chain.
   Prints one `SPIKE <name>: PASS|FAIL|INFO …` line per question and exits 0 once the lab ran.
   Run: `kata-run --net --cwd ~/Projects/vortex-ng -- bash tools/lnd-spike/run.sh`.
   **Runs 2026-12-01 and 2026-12-02** (Kata, LND v0.21.8; the second after each probe was made to judge only its
