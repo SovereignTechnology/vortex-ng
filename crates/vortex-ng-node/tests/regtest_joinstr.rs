@@ -14,7 +14,6 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use nostr_sdk::prelude::MockRelay;
 use vortex_ng_chain::{Auth, CoreRpc};
 use vortex_ng_core::bitcoin::secp256k1::{Secp256k1, SecretKey};
 use vortex_ng_core::bitcoin::{Amount, Network, OutPoint, Transaction, Witness};
@@ -26,6 +25,7 @@ use vortex_ng_joinstr::rules;
 use vortex_ng_joinstr::session::Peer;
 use vortex_ng_node::joinstr::{Hosting, join_pool, list_pools, pool_client, run_pool};
 use vortex_ng_nostr::client::unix_now;
+use vortex_ng_nostr::testing::mock_relay;
 use vortex_ng_wallet::{PitWallet, Seed};
 
 const WORDS: &str =
@@ -127,7 +127,7 @@ async fn pool_round(node: &Node, label: &str, pits: &[Pit], ghost: bool) {
         i64::try_from(value - SLACK).unwrap()
     );
 
-    let relay = MockRelay::run().await.unwrap();
+    let relay = mock_relay().await;
     let url = relay.url().await.to_string();
     let since = unix_now() - 60;
     let slots = (n + usize::from(ghost)) as u32;

@@ -13,7 +13,6 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use nostr_sdk::prelude::MockRelay;
 use vortex_ng_chain::{Auth, CoreRpc};
 use vortex_ng_core::bitcoin::{Amount, Network, OutPoint, Transaction, Witness};
 use vortex_ng_core::offer::{Offer, Pit};
@@ -21,6 +20,7 @@ use vortex_ng_maker::{Maker, MakerConfig};
 use vortex_ng_node::{CONNECT_TIMEOUT, run_maker, run_taker};
 use vortex_ng_nostr::client::NickClient;
 use vortex_ng_nostr::keys::NickKeys;
+use vortex_ng_nostr::testing::mock_relay;
 use vortex_ng_taker::{DEFAULT_BONDLESS_ALLOWANCE, Taker, TakerConfig, podle_for};
 use vortex_ng_wallet::{MIXDEPTHS, PitWallet, Seed};
 
@@ -111,7 +111,7 @@ async fn coinjoin(node: &Node, pit: Pit) {
     }
     taker_wallet.sync(&rpc, 0).unwrap();
 
-    let relay = MockRelay::run().await.unwrap();
+    let relay = mock_relay().await;
     let url = relay.url().await.to_string();
     let until = Instant::now() + Duration::from_secs(120);
     let mut handles = Vec::new();

@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures::{Stream, StreamExt};
-use nostr::prelude::{Event, EventId, Filter, Keys, Kind, Timestamp};
+use nostr::prelude::{
+    Event, EventId, Filter, Keys, Kind, RelayMessage, RelayUrl, SubscriptionId, Timestamp,
+};
 use nostr_sdk::prelude::{Client, ClientNotification};
 use serde_json::Value;
 use tokio::io::{AsyncWrite, BufReader};
@@ -39,6 +41,12 @@ const SEEN_CAP: usize = 100_000;
 /// How far an `open`'s rumor may be dated from the bridge's clock, seconds. Those within are remembered until
 /// they leave the window, so none is taken twice.
 const OPEN_SKEW: u64 = 300;
+/// How long after it starts a bridge sets aside the wraps its relays held for it when it subscribed: until no
+/// `open` an earlier run of it could have taken (dated at most [`OPEN_SKEW`] past that run's clock) is within
+/// [`OPEN_SKEW`] of its own.
+const HELD_FOR: u64 = 2 * OPEN_SKEW;
+/// `open`s set aside at most ([`HeldBack`]); past them the bridge takes no `open` until the end of [`HELD_FOR`].
+const HELD_CAP: usize = 100_000;
 /// Paid `open`s remembered; while this many are, the bridge takes no new one.
 const OPENS_CAP: usize = 100_000;
 /// With token admission, the `open`s one token may make in a window of twice [`OPEN_SKEW`] that starts with the
@@ -195,7 +203,7 @@ impl Bridge {
         }
         client.connect().and_wait(config.timeouts.connect).await;
         let started = unix_now();
-        client
+        let subscription = client
             .subscribe(vec![
                 Filter::new()
                     .kind(Kind::GiftWrap)
@@ -203,7 +211,8 @@ impl Bridge {
                     .since(Timestamp::from_secs(started.saturating_sub(OPEN_SKEW))),
             ])
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())?
+            .value;
         let announcement = Announcement {
             bridge: config.keys.public_key(),
             network: config.network.clone(),
@@ -240,6 +249,8 @@ impl Bridge {
             nicks: HashSet::new(),
             per_directory: HashMap::new(),
             seen: HashSet::new(),
+            subscription,
+            held_back: HeldBack::new(started + HELD_FOR, HELD_CAP),
             opens,
             opens_by_expiry,
             replies: Arc::new(Semaphore::new(REPLIES_IN_FLIGHT)),
@@ -309,6 +320,10 @@ struct Hub {
     /// Sessions per directory.
     per_directory: HashMap<usize, usize>,
     seen: HashSet<EventId>,
+    /// The bridge's subscription to the wraps for it.
+    subscription: SubscriptionId,
+    /// The `open`s the relays held for the bridge when it subscribed, set aside.
+    held_back: HeldBack,
     /// The rumor ids of paid `open`s still within [`OPEN_SKEW`], and when each leaves it.
     opens: HashSet<EventId>,
     /// The same, ordered by when each leaves the window (dates may arrive out of order).
@@ -325,6 +340,139 @@ struct Hub {
     asked: HashMap<[u8; 32], (u64, u32)>,
     announcement: Announcement,
     announced_at: Instant,
+}
+
+/// The `open`s a bridge started again sets aside. A relay hands it the wraps it held for it, and nothing says
+/// which `open`s among them the bridge took before it stopped: each would make a session again for a client that
+/// has gone, holding that client's nick. So for its first minutes (until `until`), an `open` a relay sends before it
+/// says it has sent all it held (EOSE) is set aside, and not heard from any relay again until its date leaves
+/// [`OPEN_SKEW`]: by then its client has given up on it. (No `open` from a relay that never says so is taken until
+/// `until`.) It is set aside by its rumor, so however many wraps carry one `open` it takes one place. Past `cap` set
+/// aside, none more is remembered: then no `open` from any relay is taken until `until`.
+pub(crate) struct HeldBack {
+    until: u64,
+    cap: usize,
+    caught_up: HashSet<RelayUrl>,
+    /// Rumor ids, each with when its date leaves [`OPEN_SKEW`].
+    set_aside: HashMap<EventId, u64>,
+    /// The same, in that order.
+    leaving: BTreeSet<(u64, EventId)>,
+    full: bool,
+}
+
+impl HeldBack {
+    /// Set aside until `until` (inclusive), at most `cap`.
+    pub(crate) fn new(until: u64, cap: usize) -> HeldBack {
+        HeldBack {
+            until,
+            cap,
+            caught_up: HashSet::new(),
+            set_aside: HashMap::new(),
+            leaving: BTreeSet::new(),
+            full: false,
+        }
+    }
+
+    /// `relay` said it has sent all it held.
+    pub(crate) fn caught_up(&mut self, relay: RelayUrl, now: u64) {
+        if now <= self.until {
+            self.caught_up.insert(relay);
+        }
+    }
+
+    /// Whether the rumor `rumor` was set aside: not heard, from any relay.
+    pub(crate) fn holds(&self, rumor: &EventId, now: u64) -> bool {
+        self.set_aside.get(rumor).is_some_and(|&gone| now <= gone)
+    }
+
+    /// Whether the `open` with rumor id `rumor`, from `relay`, may be taken. When not, it is set aside until `gone`
+    /// (inclusive; when its date leaves [`OPEN_SKEW`]), if there is room and `pays(true)` pays for it: one whose
+    /// payer cannot pay takes no place. `pays(charge)` says whether its payer can pay for one more, paying only with
+    /// `charge`; it is asked only for an `open` that would be set aside.
+    pub(crate) fn may_open(
+        &mut self,
+        relay: &RelayUrl,
+        rumor: EventId,
+        gone: u64,
+        now: u64,
+        mut pays: impl FnMut(bool) -> bool,
+    ) -> bool {
+        if self.holds(&rumor, now) {
+            return false;
+        }
+        if now > self.until {
+            return true;
+        }
+        if self.full {
+            return false;
+        }
+        if self.caught_up.contains(relay) {
+            return true;
+        }
+        if self.set_aside.len() >= self.cap {
+            // A place whose `open` has left the window is free, though upkeep has not come round to it yet.
+            self.prune(now);
+        }
+        if self.set_aside.len() >= self.cap {
+            // Only an `open` that could take a place shuts every relay, and it pays nothing.
+            if pays(false) {
+                self.full = true;
+            }
+            return false;
+        }
+        if pays(true) {
+            self.set_aside.insert(rumor, gone);
+            self.leaving.insert((gone, rumor));
+        }
+        false
+    }
+
+    /// Forget each `open` set aside once its date has left [`OPEN_SKEW`], and the rest once the time is up.
+    pub(crate) fn forget(&mut self, now: u64) {
+        self.prune(now);
+        if now > self.until && (self.full || !self.caught_up.is_empty()) {
+            (self.caught_up, self.full) = (HashSet::new(), false);
+        }
+    }
+
+    /// Forget each `open` set aside whose date has left [`OPEN_SKEW`] by `now`.
+    fn prune(&mut self, now: u64) {
+        while let Some(&(gone, rumor)) = self.leaving.first() {
+            if gone >= now {
+                break;
+            }
+            self.leaving.pop_first();
+            if self.set_aside.get(&rumor) == Some(&gone) {
+                self.set_aside.remove(&rumor);
+            }
+        }
+    }
+}
+
+/// Whether the token whose hash is `hash` has an attempt left at `now`, for one more `open`; with `charge`, it
+/// spends it, and without, nothing changes. Refusals cost a token nothing, so each token makes only so many `open`s
+/// at a time: [`OPENS_PER_TOKEN`] in a window of twice [`OPEN_SKEW`] from the first it is charged for. (A window
+/// begun while a bridge starts lasts past its hold.)
+pub(crate) fn attempt(
+    asked: &mut HashMap<[u8; 32], (u64, u32)>,
+    hash: [u8; 32],
+    now: u64,
+    charge: bool,
+) -> bool {
+    if !charge {
+        return asked
+            .get(&hash)
+            .is_none_or(|&(until, made)| now > until || made < OPENS_PER_TOKEN);
+    }
+    let (until, made) = asked.entry(hash).or_insert((0, 0));
+    if now > *until {
+        (*until, *made) = (now + 2 * OPEN_SKEW, 0);
+    }
+    if *made >= OPENS_PER_TOKEN {
+        return false;
+    }
+    *made += 1;
+    true
 }
 
 /// Send `body` as frame `n` of `session` from the bridge to `to` on `relays`.
@@ -370,7 +518,18 @@ impl Hub {
             tokio::select! {
                 notification = self.notifications.next() => match notification {
                     None | Some(ClientNotification::Shutdown) => break,
-                    Some(ClientNotification::Event { event, .. }) => self.take(&event),
+                    // Every relay's copy, in the order that relay sent it, with its end of stored events.
+                    Some(ClientNotification::Message { relay_url, message }) => match *message {
+                        RelayMessage::Event { subscription_id, event }
+                            if *subscription_id == self.subscription =>
+                        {
+                            self.take(&relay_url, &event)
+                        }
+                        RelayMessage::EndOfStoredEvents(id) if *id == self.subscription => {
+                            self.held_back.caught_up(relay_url, unix_now());
+                        }
+                        _ => {}
+                    },
                     Some(_) => {}
                 },
                 report = reports.recv() => match report {
@@ -399,10 +558,11 @@ impl Hub {
         });
     }
 
-    fn take(&mut self, event: &Event) {
+    fn take(&mut self, relay: &RelayUrl, event: &Event) {
         if event.kind != Kind::GiftWrap {
             return;
         }
+        let now = unix_now();
         if self.seen.len() >= SEEN_CAP {
             self.seen.clear();
         }
@@ -412,19 +572,84 @@ impl Hub {
         let Ok(received) = open_frame(&self.config.keys, event) else {
             return;
         };
+        let rumor = received.rumor.compute_id();
+        if self.held_back.holds(&rumor, now) {
+            return;
+        }
         let key = (received.sender, received.frame.session.clone());
-        match self.sessions.get(&key) {
-            // A full queue drops the frame: the session then closes with `gap`.
-            Some(live) => {
-                let _ = live.frames.try_send(received.frame);
-            }
-            None => self.open(key, &received),
+        // A full queue drops the frame: the session then closes with `gap`. (A session's frames are taken from
+        // every relay: it opened since the bridge started, so none of them can be a replay.)
+        if let Some(live) = self.sessions.get(&key) {
+            let _ = live.frames.try_send(received.frame);
+            return;
+        }
+        // An `open` already handled, or spent on before a restart (the tokens log), is not heard again: neither set
+        // aside nor paid for again.
+        if self.opens.contains(&rumor) {
+            return;
+        }
+        // Only an `open` the bridge's terms admit is set aside: one they refuse could not open a session anyway,
+        // and must not take a place among those set aside.
+        let Some(holder) = self.admitted(&received) else {
+            return;
+        };
+        // One set aside stays out until its date leaves the window.
+        let gone = received
+            .rumor
+            .created_at
+            .as_secs()
+            .saturating_add(OPEN_SKEW);
+        // A token pays for an `open` set aside from its attempts, as for one taken: so it fills only so many places.
+        let asked = &mut self.asked;
+        let pays = |charge| holder.is_none_or(|hash| attempt(asked, hash, now, charge));
+        if self.held_back.may_open(relay, rumor, gone, now, pays) {
+            self.open(key, &received, rumor, holder);
         }
     }
 
-    /// A new session's `open`. Until it is paid, dated within [`OPEN_SKEW`], new, and names only the bridge's
-    /// relays, the bridge keeps nothing and sends nothing: answering for free would let anyone make it work.
-    fn open(&mut self, key: SessionKey, received: &Received) {
+    /// Whether `received` is an `open` the bridge's terms admit: dated within [`OPEN_SKEW`], naming only the
+    /// bridge's relays, and paid; with token admission, the token's hash ([`TokenBook::holder`]). It only checks:
+    /// nothing is held or spent.
+    fn admitted(&mut self, received: &Received) -> Option<Option<[u8; 32]>> {
+        let Body::Open {
+            relays, admission, ..
+        } = &received.frame.body
+        else {
+            return None;
+        };
+        if received.frame.n != 0 {
+            return None;
+        }
+        let dated = received.rumor.created_at.as_secs();
+        // Answers go only to the bridge's own relays: it never connects where a client points it.
+        if unix_now().abs_diff(dated) > OPEN_SKEW
+            || !relays.iter().all(|r| self.config.relays.contains(r))
+        {
+            return None;
+        }
+        match self.config.admission {
+            Admission::Pow(bits) => {
+                (admission == "pow" && work(&received.rumor) >= bits).then_some(None)
+            }
+            Admission::None => Some(None),
+            Admission::Token => self
+                .tokens
+                .as_mut()
+                .and_then(|book| book.holder(admission))
+                .map(Some),
+        }
+    }
+
+    /// A new session's `open`, with rumor id `rumor`, [`admitted`](Hub::admitted) (`holder` is what that gave).
+    /// Until it is also new, the bridge keeps nothing and sends nothing: answering for free would let anyone make it
+    /// work.
+    fn open(
+        &mut self,
+        key: SessionKey,
+        received: &Received,
+        rumor: EventId,
+        holder: Option<[u8; 32]>,
+    ) {
         let Body::Open {
             relays,
             directory,
@@ -437,46 +662,18 @@ impl Hub {
         else {
             return;
         };
-        if received.frame.n != 0 {
-            return;
-        }
         let dated = received.rumor.created_at.as_secs();
-        // Answers go only to the bridge's own relays: it never connects where a client points it.
-        if unix_now().abs_diff(dated) > OPEN_SKEW
-            || !relays.iter().all(|r| self.config.relays.contains(r))
-            || self.opens.len() >= OPENS_CAP
-        {
+        if self.opens.len() >= OPENS_CAP {
             return;
         }
-        // A token is checked here and spent only on a session that opens.
-        let (paid, holder) = match self.config.admission {
-            Admission::Pow(bits) => (admission == "pow" && work(&received.rumor) >= bits, None),
-            Admission::None => (true, None),
-            Admission::Token => {
-                match self.tokens.as_mut().and_then(|book| book.holder(admission)) {
-                    Some(hash) => (true, Some(hash)),
-                    None => (false, None),
-                }
-            }
-        };
-        if !paid {
-            return;
-        }
-        let rumor = received.rumor.compute_id();
+        // A token is spent only on a session that opens.
         if self.opens.contains(&rumor) {
             return;
         }
-        // Refusals cost a token nothing, so each token makes only so many `open`s at a time.
-        if let Some(hash) = holder {
-            let now = unix_now();
-            let (until, made) = self.asked.entry(hash).or_insert((0, 0));
-            if now > *until {
-                (*until, *made) = (now + 2 * OPEN_SKEW, 0);
-            }
-            if *made >= OPENS_PER_TOKEN {
-                return;
-            }
-            *made += 1;
+        if let Some(hash) = holder
+            && !attempt(&mut self.asked, hash, unix_now(), true)
+        {
+            return;
         }
         self.opens.insert(rumor);
         self.opens_by_expiry.insert((dated + OPEN_SKEW, rumor));
@@ -622,6 +819,7 @@ impl Hub {
     /// Forget the `open`s that left the window, and publish the announcement again when due.
     async fn upkeep(&mut self) {
         let now = unix_now();
+        self.held_back.forget(now);
         // Kept while its date can still be taken: until `dated + OPEN_SKEW` inclusive.
         while let Some(&(until, rumor)) = self.opens_by_expiry.first() {
             if until >= now {

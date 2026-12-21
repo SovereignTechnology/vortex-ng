@@ -251,6 +251,27 @@ def scenario(root, core, a, b, lab):
     }
 
 
+def explain(core, a):
+    """A's coins by outpoint and what each one's transaction spent, and A's close records as they are now: what
+    a coin the test could not label was, and what LND said about it. Amounts and outpoints only."""
+    for utxo in a.cli("listunspent").get("utxos", []):
+        # lncli prints an outpoint as "txid:index"; proto JSON has an object.
+        point = utxo.get("outpoint")
+        if isinstance(point, str):
+            txid, _, index = point.partition(":")
+        else:
+            txid, index = (point or {}).get("txid_str", "?"), (point or {}).get("output_index", 0)
+        try:
+            vin = core.call("getrawtransaction", txid, True).get("vin", [])
+            spent = [f"{i['txid']}:{i['vout']}" for i in vin if "txid" in i]
+        except Exception as e:  # pylint: disable=broad-except
+            spent = f"(not read: {e})"
+        print(f"--- A's coin {txid}:{index} {utxo.get('amount_sat')} sat, its tx spent {spent}", file=sys.stderr)
+    for channel in a.cli("closedchannels").get("channels", []):
+        print(f"--- A's {channel.get('close_type', 'COOPERATIVE_CLOSE')} close {channel.get('closing_tx_hash')}: "
+              f"{json.dumps(channel.get('resolutions', []))}", file=sys.stderr)
+
+
 def main():
     root = os.path.abspath(sys.argv[1])
     os.makedirs(root, mode=0o700)
@@ -266,6 +287,10 @@ def main():
             with open(a.log_path, errors="replace") as f:
                 swept = [line for line in f if "sweep" in line.lower() and ("tx" in line.lower())]
             print("--- LND A's sweep lines:", *swept[-40:], sep="", file=sys.stderr)
+            try:
+                explain(core, a)
+            except Exception as e:  # pylint: disable=broad-except
+                print(f"--- could not explain the coins: {e}", file=sys.stderr)
         return test.returncode
     except Exception as e:  # pylint: disable=broad-except
         print(f"drive: {e}", file=sys.stderr)

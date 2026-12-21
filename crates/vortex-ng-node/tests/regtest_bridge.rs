@@ -19,7 +19,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use nostr::prelude::Keys;
-use nostr_sdk::prelude::MockRelay;
 use vortex_ng_bridge::Limits;
 use vortex_ng_bridge::announce::AnnouncedDirectory;
 use vortex_ng_bridge::frame::Admission;
@@ -34,6 +33,7 @@ use vortex_ng_core::nick::NickIdentity;
 use vortex_ng_core::offer::Pit;
 use vortex_ng_maker::{Maker, MakerConfig};
 use vortex_ng_node::{MakerReport, MakerService, OfferFee, OfferPolicy, run_taker, serve_maker};
+use vortex_ng_nostr::testing::mock_relay;
 use vortex_ng_onion::testing::TestDirectory;
 use vortex_ng_onion::{OnionChannel, OnionConfig, PeerPolicy, Serve, Tunnel};
 use vortex_ng_taker::{DEFAULT_BONDLESS_ALLOWANCE, Taker, TakerConfig, podle_for};
@@ -104,7 +104,7 @@ async fn a_bridged_taker_confirms_a_round_with_a_maker_on_the_directory() {
 
     // The directory (with nick authentication), a relay, and a bridge to the directory over that relay.
     let directory = TestDirectory::start("regtest", Some("test-directory:5222")).await;
-    let relay = MockRelay::run().await.unwrap();
+    let relay = mock_relay().await;
     let relay_url = relay.url().await.to_string();
     let here = directory.directory();
     let bridge = Bridge::start(BridgeConfig {
