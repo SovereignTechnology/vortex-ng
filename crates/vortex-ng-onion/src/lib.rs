@@ -1119,12 +1119,15 @@ impl Channel for OnionChannel {
     // time, and the line goes within it (a direct connection, one way, connects and sends within one time); when
     // the task's time is up whatever it still does ends with it. The line takes a place in every directory's room
     // before it starts anywhere: it goes to every directory, or to none. While one room is full it waits, at most
-    // MAX_UNLINKED lines at once, and past those it is refused: the caller hears that it went nowhere.
+    // MAX_UNLINKED lines at once, and past those it is refused: the caller hears that it went nowhere. `Ok` says
+    // the line was taken, not that it arrived: as with any channel, a line taken that reaches no directory (or
+    // waits out its time without a place) is not reported.
     // A publication under way when the channel stops still finishes within its time, if the runtime goes on: it
-    // carries a commitment the other makers should learn of either way. Through a tunnel, the line written is only
-    // handed over: the tunnel's own task still carries it, and the close, on (a bridge's to the relays). The
-    // place is kept until that task ends and closes the stream, within one time more, so that a way that stalls
-    // after taking the line cannot let more than MAX_UNLINKED publications be under way at once.
+    // carries a commitment the other makers should learn of either way. A line still waiting then never starts.
+    // Through a tunnel, the line written is only handed over: the tunnel's own task still carries it, and the
+    // close, on (a bridge's to the relays). The place is kept until that task ends and closes the stream, within
+    // one time more, so that a way that stalls after taking the line cannot let more than MAX_UNLINKED
+    // publications be under way at once.
     async fn publish_unlinked(&self, line: &str) -> Result<(), ChannelError> {
         // A fresh nick on a way out of its own, for each directory; nothing about it leads back to ours.
         let throwaway = NickIdentity::generate();
@@ -1195,9 +1198,18 @@ impl Channel for OnionChannel {
             // been given back. A line still waiting then is dropped.
             Err(full) => {
                 let rooms = self.unlinked.clone();
+                let channel = Arc::downgrade(&self.shared);
+                let deadline = tokio::time::Instant::now() + longest;
                 self.waiting
                     .spawn_within(longest, async move {
                         loop {
+                            // A line not under way yet never starts once the channel has stopped, or past its time.
+                            let stopped = channel
+                                .upgrade()
+                                .is_none_or(|shared| shared.stop.load(Ordering::SeqCst));
+                            if stopped || tokio::time::Instant::now() >= deadline {
+                                return;
+                            }
                             if let Ok(places) = places_in(&rooms) {
                                 start(places);
                                 return;

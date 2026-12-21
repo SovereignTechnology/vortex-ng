@@ -301,6 +301,37 @@ async fn a_tunneled_publication_keeps_its_place_until_the_tunnel_is_done() {
 }
 
 #[tokio::test]
+async fn a_line_still_waiting_when_the_channel_stops_never_goes() {
+    let directory = TestDirectory::start("regtest", None).await;
+    let (release, stalled) = tokio::sync::watch::channel(false);
+    let mut cfg = config(&[&directory], "regtest");
+    cfg.tunnel = Some(Arc::new(Stalling { release: stalled }));
+    let maker = OnionChannel::connect(NickIdentity::generate(), cfg, &Outbound::Direct)
+        .await
+        .unwrap();
+    settled(&[&directory], 1).await;
+    let line = format!("!hp2 {}", "cd".repeat(32));
+    let published = || {
+        directory
+            .received()
+            .iter()
+            .filter(|(_, kind, l)| *kind == PUBMSG && l.ends_with(&line))
+            .count()
+    };
+    for _ in 0..MAX_UNLINKED {
+        maker.publish_unlinked(&line).await.unwrap();
+    }
+    assert!(eventually(|| published() == MAX_UNLINKED).await);
+    // One more waits for a place; the channel stops; then the places come free. The lines under way finished,
+    // and the one waiting does not start.
+    maker.publish_unlinked(&line).await.unwrap();
+    maker.shutdown().await;
+    release.send(true).unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(published(), MAX_UNLINKED);
+}
+
+#[tokio::test]
 async fn lines_are_bounded() {
     let long = format!("{}\n", "x".repeat(wire::MAX_RECEIVE_LINE + 10));
     let mut reader = BufReader::new(long.as_bytes());
