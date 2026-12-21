@@ -1036,6 +1036,40 @@ fn wallet_coins(
     Ok((inputs, podle))
 }
 
+/// The options `coinjoin` takes with a value, besides those of the Bitcoin node and the LND node.
+const COINJOIN_VALUED: [&str; 18] = [
+    "wallet",
+    "password-file",
+    "relays",
+    "directories",
+    "bridge",
+    "bridge-tokens",
+    "irc",
+    "pit",
+    "amount",
+    "makers",
+    "min-makers",
+    "mixdepth",
+    "destination",
+    "fee-rate",
+    "max-maker-fee",
+    "wait",
+    "proxy",
+    "min-confirmations",
+];
+/// The flags `coinjoin` takes.
+const COINJOIN_FLAGS: [&str; 9] = [
+    "yes",
+    "allow-bondless-fees",
+    "strict-routes",
+    "from-closes",
+    "from-lnd",
+    "merge-closes",
+    "direct",
+    "sweep",
+    "avoid-used",
+];
+
 /// `vortex-ng coinjoin`: one CoinJoin as the taker.
 pub(crate) fn coinjoin(rest: &[String]) -> Result<(), Failure> {
     coinjoin_round(rest).map(|_| ())
@@ -1044,43 +1078,10 @@ pub(crate) fn coinjoin(rest: &[String]) -> Result<(), Failure> {
 /// One CoinJoin as the taker; returns our CoinJoin output when it went to this wallet (no `--destination`), and
 /// the makers that took part.
 fn coinjoin_round(rest: &[String]) -> Result<(Option<OutPoint>, Vec<UsedMaker>), Failure> {
-    let mut valued = vec![
-        "wallet",
-        "password-file",
-        "relays",
-        "directories",
-        "bridge",
-        "bridge-tokens",
-        "irc",
-        "pit",
-        "amount",
-        "makers",
-        "min-makers",
-        "mixdepth",
-        "destination",
-        "fee-rate",
-        "max-maker-fee",
-        "wait",
-        "proxy",
-        "min-confirmations",
-    ];
+    let mut valued = COINJOIN_VALUED.to_vec();
     valued.extend(RPC_OPTIONS);
     valued.extend(lightning::OPTIONS);
-    let args = parse(
-        rest,
-        &valued,
-        &[
-            "yes",
-            "allow-bondless-fees",
-            "strict-routes",
-            "from-closes",
-            "from-lnd",
-            "merge-closes",
-            "direct",
-            "sweep",
-            "avoid-used",
-        ],
-    )?;
+    let args = parse(rest, &valued, &COINJOIN_FLAGS)?;
     let sweep = args.flag("sweep");
     if sweep && args.flag("from-lnd") {
         return Err(usage(
@@ -1505,6 +1506,17 @@ fn coinjoin_round(rest: &[String]) -> Result<(Option<OutPoint>, Vec<UsedMaker>),
         let _ = claims.release(&claimed);
         return Err(e);
     }
+    // The round's makers are kept out of later rounds before the transaction can go anywhere: once it may
+    // be out, a mix must not choose them again. Not recorded, it is not broadcast. This comes before the look at
+    // the clock below, since another command may keep this one waiting for the file.
+    if let Some(log) = &avoid_log
+        && let Err(e) = log.record(&used, unix_now().saturating_add(AVOID_FOR_SECS))
+    {
+        let _ = claims.release(&claimed);
+        return Err(failed(format!(
+            "the round's makers could not be recorded ({e}): nothing was broadcast"
+        )));
+    }
     // The round, or the node's answers, may have run late: a broadcast after the coins' hold or the node's
     // lease ended could meet another spend of them. Nothing is broadcast yet, so they can still go back.
     if unix_now() >= held_until
@@ -1516,16 +1528,6 @@ fn coinjoin_round(rest: &[String]) -> Result<(Option<OutPoint>, Vec<UsedMaker>),
         return Err(failed(
             "the coins' hold or the node's lease ran out before the broadcast: nothing was broadcast",
         ));
-    }
-    // The round's makers are kept out of later rounds before the transaction can go anywhere: once it may
-    // be out, a mix must not choose them again. Not recorded, it is not broadcast.
-    if let Some(log) = &avoid_log
-        && let Err(e) = log.record(&used, unix_now().saturating_add(AVOID_FOR_SECS))
-    {
-        let _ = claims.release(&claimed);
-        return Err(failed(format!(
-            "the round's makers could not be recorded ({e}): nothing was broadcast"
-        )));
     }
     // A failed call does not prove the transaction did not get out, so the coins are never simply given
     // back from here: the node could pick one and conflict with it. The hold in `<wallet>.claims` runs out
@@ -1577,11 +1579,13 @@ fn coinjoin_round(rest: &[String]) -> Result<(Option<OutPoint>, Vec<UsedMaker>),
 }
 
 /// The options of `mix` that each of its rounds takes as they are.
-const MIX_PASSED: [&str; 11] = [
+const MIX_PASSED: [&str; 13] = [
     "wallet",
     "password-file",
     "relays",
     "directories",
+    "bridge",
+    "bridge-tokens",
     "irc",
     "pit",
     "makers",
@@ -1592,11 +1596,13 @@ const MIX_PASSED: [&str; 11] = [
 ];
 /// The flags of `mix` that each of its rounds takes as they are.
 const MIX_FLAGS: [&str; 3] = ["allow-bondless-fees", "strict-routes", "direct"];
-/// How often a mix looks at the node while it waits for a round's coin to confirm.
+/// How often a mix looks at the node while it waits for a round's coin to confirm, or for the node itself.
 const MIX_POLL: Duration = Duration::from_secs(10);
-/// The longest a mix waits for a round's coin to reach the confirmations the next round needs: a day of blocks,
-/// for a transaction with a low fee.
-const MIX_CONFIRM_LIMIT: Duration = Duration::from_secs(24 * 3600);
+/// The longest a mix waits for a round's coin to reach the confirmations the next round needs (a day of blocks,
+/// for a transaction with a low fee), or for a node that does not answer.
+const MIX_WAIT_LIMIT: Duration = Duration::from_secs(24 * 3600);
+/// How often a mix that waits says so.
+const MIX_TELL: Duration = Duration::from_secs(30 * 60);
 
 /// `--gap <min>-<max>`: whole minutes, at most a day, the first no larger than the second.
 fn mix_gap(text: &str) -> Result<(u64, u64), Failure> {
@@ -1618,45 +1624,90 @@ fn mix_gap(text: &str) -> Result<(u64, u64), Failure> {
     Ok((low, high))
 }
 
-/// Waits until every coin of `coins` is [`PODLE_MIN_CONFIRMATIONS`] deep: the depth makers want of the coin a
-/// round commits to. With `skip_spent`, a coin the node no longer has (spent since) is waited for no more;
-/// without it, that is waited out like a coin not mined. A coin that is not mined, or a chain with no new
-/// blocks, stops the mix after [`MIX_CONFIRM_LIMIT`].
-fn wait_deep(chain: &CoreRpc, coins: &[OutPoint], skip_spent: bool) -> Result<(), Failure> {
-    let mut waited = Duration::ZERO;
-    let mut told = false;
-    loop {
-        let mut shallow = None;
-        for coin in coins {
-            let depth = match chain.utxo(coin).map_err(failed)? {
-                Some(utxo) if utxo.confirmations >= PODLE_MIN_CONFIRMATIONS => continue,
-                Some(utxo) => format!("{} confirmation(s)", utxo.confirmations),
-                None if skip_spent => continue,
-                None => "not on the node".to_string(),
+/// A mix's node, which may be away for a while: a mix runs for hours, and a node is restarted meanwhile. `connect`
+/// logs in to it anew, since a restarted node has a new cookie; `poll` is how often it is asked again.
+struct MixNode<C> {
+    chain: CoreRpc,
+    connect: C,
+    poll: Duration,
+    limit: Duration,
+}
+
+impl<C: Fn() -> Result<CoreRpc, Failure>> MixNode<C> {
+    /// Wait until the node answers, logged in to again. One that is away for longer than the limit, or a login
+    /// that cannot be tried at all, stops the mix.
+    fn back(&mut self) -> Result<(), Failure> {
+        let started = Instant::now();
+        let mut told: Option<Instant> = None;
+        loop {
+            let why = match (self.connect)() {
+                Ok(chain) => {
+                    self.chain = chain;
+                    if told.is_some() {
+                        println!("The node answers again.");
+                    }
+                    return Ok(());
+                }
+                Err(Failure::Failed(why)) => why,
+                Err(usage) => return Err(usage),
             };
-            shallow = Some((coin, depth));
-            break;
+            if started.elapsed() >= self.limit {
+                return Err(failed(format!(
+                    "the node did not answer for {} hours: the mix stops here ({why})",
+                    self.limit.as_secs() / 3600
+                )));
+            }
+            if told.is_none_or(|at| at.elapsed() >= MIX_TELL) {
+                println!("The node does not answer ({why}): waiting for it.");
+                told = Some(Instant::now());
+            }
+            std::thread::sleep(self.poll);
         }
-        let Some((coin, depth)) = shallow else {
-            return Ok(());
-        };
-        if !told {
-            println!(
-                "Waiting for {coin} to reach {PODLE_MIN_CONFIRMATIONS} confirmations ({depth})."
-            );
-            told = true;
+    }
+
+    /// Waits until every coin of `coins` is [`PODLE_MIN_CONFIRMATIONS`] deep: the depth makers want of the coin a
+    /// round commits to. With `skip_spent`, a coin the node no longer has (spent since) is waited for no more;
+    /// without it, that is waited out like a coin not mined. A coin that is not mined, or a chain with no new
+    /// blocks, stops the mix after the limit; a node that does not answer is waited for ([`MixNode::back`]), and
+    /// the time it was away does not count towards the coin's limit.
+    fn wait_deep(&mut self, coins: &[OutPoint], skip_spent: bool) -> Result<(), Failure> {
+        let mut started = Instant::now();
+        let mut told: Option<Instant> = None;
+        loop {
+            let mut shallow = None;
+            for coin in coins {
+                let depth = match self.chain.utxo(coin) {
+                    Ok(Some(utxo)) if utxo.confirmations >= PODLE_MIN_CONFIRMATIONS => continue,
+                    Ok(Some(utxo)) => format!("{} confirmation(s)", utxo.confirmations),
+                    Ok(None) if skip_spent => continue,
+                    Ok(None) => "not on the node".to_string(),
+                    Err(e) => {
+                        let asked = Instant::now();
+                        self.back()?;
+                        started += asked.elapsed();
+                        format!("not known ({e})")
+                    }
+                };
+                shallow = Some((coin, depth));
+                break;
+            }
+            let Some((coin, depth)) = shallow else {
+                return Ok(());
+            };
+            if started.elapsed() >= self.limit {
+                return Err(failed(format!(
+                    "{coin}: {depth} after {} hours: the mix stops here",
+                    self.limit.as_secs() / 3600
+                )));
+            }
+            if told.is_none_or(|at| at.elapsed() >= MIX_TELL) {
+                println!(
+                    "Waiting for {coin} to reach {PODLE_MIN_CONFIRMATIONS} confirmations (now: {depth})."
+                );
+                told = Some(Instant::now());
+            }
+            std::thread::sleep(self.poll);
         }
-        if waited >= MIX_CONFIRM_LIMIT {
-            return Err(failed(format!(
-                "{coin} is {depth} after {} hours: the mix stops here",
-                MIX_CONFIRM_LIMIT.as_secs() / 3600
-            )));
-        }
-        if !waited.is_zero() && waited.as_secs().is_multiple_of(1800) {
-            println!("Still waiting for {coin}: {depth}.");
-        }
-        std::thread::sleep(MIX_POLL);
-        waited += MIX_POLL;
     }
 }
 
@@ -1702,8 +1753,24 @@ pub(crate) fn mix(rest: &[String]) -> Result<(), Failure> {
     if args.get("rpc-url").is_none() {
         return Err(usage("`--rpc-url` is required: a taker needs a node"));
     }
+    if args.get("rpc-user").is_some() && args.get("rpc-password-file").is_none() {
+        return Err(usage(
+            "`mix` runs unattended between rounds: with `--rpc-user`, give the node's password in \
+             `--rpc-password-file`",
+        ));
+    }
+    // Where the makers are met is read now, not after the first round's wait.
+    let meeting = meeting(&args)?;
     let file = wallet::open(&args)?;
-    let chain = node(&args, file.network())?;
+    let network = file.network();
+    meeting.allowed_on(network, Way::of(&args, Some(network))?.is_proxied())?;
+    let connect = || node(&args, network);
+    let mut node = MixNode {
+        chain: connect()?,
+        connect,
+        poll: MIX_POLL,
+        limit: MIX_WAIT_LIMIT,
+    };
     let (pit, _) = wallet::pit(&args)?;
     let avoid_log = AvoidLog::open(Path::new(args.required("wallet").map_err(Failure::Usage)?))
         .map_err(failed)?;
@@ -1738,7 +1805,7 @@ pub(crate) fn mix(rest: &[String]) -> Result<(), Failure> {
         let mixdepth = (from + k) % MIXDEPTHS;
         if let Some(coin) = previous {
             // The coin the last round paid to this mixdepth: until it confirms, the wallet does not count it.
-            wait_deep(&chain, &[coin], false)?;
+            node.wait_deep(&[coin], false)?;
             let span = gap_high - gap_low + 1;
             let gap = gap_low + vortex_ng_core::tx::random_u64() % span;
             if gap > 0 {
@@ -1749,14 +1816,16 @@ pub(crate) fn mix(rest: &[String]) -> Result<(), Failure> {
         // Every coin this round sweeps is five deep, the depth makers want of a commitment: the coins the sweep
         // would take now (none another command holds) are waited for, any spent meanwhile dropped, and the round
         // takes no coin shallower than that (`--min-confirmations`), a payment that arrived meanwhile included.
-        let coins = round_coins(&args, &file, pit, &chain, mixdepth)?;
+        // The node may have gone away during the gap.
+        node.back()?;
+        let coins = round_coins(&args, &file, pit, &node.chain, mixdepth)?;
         if coins.is_empty() {
             return Err(failed(format!(
                 "round {} of {rounds}: mixdepth {mixdepth} holds no coin of this pit to sweep",
                 k + 1
             )));
         }
-        wait_deep(&chain, &coins, true)?;
+        node.wait_deep(&coins, true)?;
         println!("Round {} of {rounds}: sweeping mixdepth {mixdepth}.", k + 1);
         if !used_in_mix.is_empty() {
             avoid_log
@@ -1805,6 +1874,12 @@ pub(crate) fn mix(rest: &[String]) -> Result<(), Failure> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use vortex_ng_core::bitcoin::Txid;
+    use vortex_ng_core::bitcoin::hashes::Hash;
     use vortex_ng_nostr::nip11::RelayDocument;
 
     use super::*;
@@ -1834,6 +1909,208 @@ mod tests {
                 "{wrong}"
             );
         }
+    }
+
+    #[test]
+    fn a_mix_passes_on_every_option_its_rounds_take() {
+        // What a mix does not take: it sets these for each round itself, or they do not go with a sweep.
+        let not_taken = [
+            "amount",
+            "min-makers",
+            "mixdepth",
+            "destination",
+            "min-confirmations",
+        ];
+        for name in COINJOIN_VALUED {
+            assert_ne!(
+                MIX_PASSED.contains(&name),
+                not_taken.contains(&name),
+                "--{name}"
+            );
+        }
+        let not_taken = [
+            "yes",
+            "from-closes",
+            "from-lnd",
+            "merge-closes",
+            "sweep",
+            "avoid-used",
+        ];
+        for name in COINJOIN_FLAGS {
+            assert_ne!(
+                MIX_FLAGS.contains(&name),
+                not_taken.contains(&name),
+                "--{name}"
+            );
+        }
+    }
+
+    /// A node on regtest that answers what a waiting mix asks, one request per connection. After the first
+    /// `gettxout` (one confirmation) it restarts: `away` connections are dropped, and it then takes only the
+    /// new cookie it wrote to its cookie file, and says the coin is five deep.
+    struct RestartingNode {
+        url: String,
+        cookie_file: PathBuf,
+        /// Requests refused for the old cookie once the node was back.
+        refused: Arc<AtomicUsize>,
+        dir: PathBuf,
+    }
+
+    impl RestartingNode {
+        fn start(away: usize) -> RestartingNode {
+            let dir = std::env::temp_dir().join(format!(
+                "vortex-ng-mix-node-{}-{:016x}",
+                std::process::id(),
+                vortex_ng_core::tx::random_u64()
+            ));
+            std::fs::create_dir(&dir).unwrap();
+            let cookie_file = dir.join(".cookie");
+            std::fs::write(&cookie_file, "__cookie__:first").unwrap();
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let refused = Arc::new(AtomicUsize::new(0));
+            let (file, count) = (cookie_file.clone(), Arc::clone(&refused));
+            std::thread::spawn(move || {
+                let mut cookie = "__cookie__:first";
+                let mut to_drop = 0;
+                for stream in listener.incoming() {
+                    let Ok(stream) = stream else { return };
+                    if to_drop > 0 {
+                        to_drop -= 1;
+                        continue;
+                    }
+                    let restarted = cookie != "__cookie__:first";
+                    match answer(stream, cookie, restarted) {
+                        Some(true) if !restarted => {
+                            cookie = "__cookie__:second";
+                            std::fs::write(&file, cookie).unwrap();
+                            to_drop = away;
+                        }
+                        Some(_) => {}
+                        None => {
+                            count.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                }
+            });
+            RestartingNode {
+                url,
+                cookie_file,
+                refused,
+                dir,
+            }
+        }
+
+        fn mix_node(&self, limit: Duration) -> MixNode<impl Fn() -> Result<CoreRpc, Failure>> {
+            let given = [
+                "--rpc-url",
+                &self.url,
+                "--rpc-cookie-file",
+                self.cookie_file.to_str().unwrap(),
+            ]
+            .map(String::from);
+            let connect = move || {
+                let args = Args::parse(&given, &RPC_OPTIONS, &[]).unwrap();
+                node(&args, Network::Regtest)
+            };
+            let Ok(chain) = connect() else {
+                panic!("the first login")
+            };
+            MixNode {
+                chain,
+                connect,
+                poll: Duration::from_millis(20),
+                limit,
+            }
+        }
+    }
+
+    impl Drop for RestartingNode {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// Answer one request: whether it asked for a coin, or `None` when its login was refused.
+    fn answer(stream: std::net::TcpStream, cookie: &str, deep: bool) -> Option<bool> {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use vortex_ng_core::bitcoin::base64::Engine;
+        use vortex_ng_core::bitcoin::base64::engine::general_purpose::STANDARD;
+        let login = format!("authorization: basic {}", STANDARD.encode(cookie));
+        let (mut length, mut let_in) = (0, false);
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        loop {
+            let mut line = String::new();
+            // A client that went away without a request has asked for nothing.
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                return Some(false);
+            }
+            let line = line.trim_end();
+            if line.is_empty() {
+                break;
+            }
+            if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length: ") {
+                length = n.parse().unwrap();
+            }
+            let_in |= line.eq_ignore_ascii_case(&login);
+        }
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).unwrap();
+        let mut stream = stream;
+        if !let_in {
+            let _ = stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n");
+            return None;
+        }
+        let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let coin = request["method"] == "gettxout";
+        let result = if coin {
+            serde_json::json!({"confirmations": if deep { 5 } else { 1 }, "value": 0.001, "coinbase": false,
+                "scriptPubKey": {"hex": "0014751e76e8199196d454941c45d1b3a323f1433bd6"}})
+        } else {
+            serde_json::json!({"chain": "regtest", "blocks": 200})
+        };
+        let text =
+            serde_json::json!({"result": result, "error": null, "id": request["id"]}).to_string();
+        let _ = stream.write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{text}",
+                text.len()
+            )
+            .as_bytes(),
+        );
+        Some(coin)
+    }
+
+    #[test]
+    fn a_waiting_mix_rides_out_its_nodes_restart() {
+        let coin = OutPoint {
+            txid: Txid::from_byte_array([7; 32]),
+            vout: 0,
+        };
+        // Each failed call opens two connections (the client tries a second one): a few polls find nobody.
+        let node = RestartingNode::start(8);
+        let mut waiting = node.mix_node(Duration::from_secs(20));
+        if let Err(Failure::Failed(why) | Failure::Usage(why)) = waiting.wait_deep(&[coin], false) {
+            panic!("the mix stopped: {why}");
+        }
+        // The node took only its new cookie, so the mix logged in again.
+        assert!(matches!(waiting.chain.tip_height(), Ok(200)));
+        let refused = node.refused.load(Ordering::SeqCst);
+        assert!(refused <= 1, "{refused} tries with the old cookie");
+    }
+
+    #[test]
+    fn a_mix_does_not_wait_for_ever_for_its_node() {
+        let coin = OutPoint {
+            txid: Txid::from_byte_array([7; 32]),
+            vout: 0,
+        };
+        let node = RestartingNode::start(usize::MAX);
+        let mut waiting = node.mix_node(Duration::from_millis(300));
+        let Err(Failure::Failed(why)) = waiting.wait_deep(&[coin], false) else {
+            panic!("the node never came back")
+        };
+        assert!(why.contains("the mix stops here"), "{why}");
     }
 
     #[test]
