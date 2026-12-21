@@ -45,6 +45,8 @@ const OPEN_SKEW: u64 = 300;
 /// `open` an earlier run of it could have taken (dated at most [`OPEN_SKEW`] past that run's clock) is within
 /// [`OPEN_SKEW`] of its own.
 const HELD_FOR: u64 = 2 * OPEN_SKEW;
+/// `open`s set aside at most ([`HeldBack`]); past them the bridge takes no `open` until the end of [`HELD_FOR`].
+const HELD_CAP: usize = 100_000;
 /// Paid `open`s remembered; while this many are, the bridge takes no new one.
 const OPENS_CAP: usize = 100_000;
 /// With token admission, the `open`s one token may make in a window of twice [`OPEN_SKEW`] that starts with the
@@ -248,9 +250,7 @@ impl Bridge {
             per_directory: HashMap::new(),
             seen: HashSet::new(),
             subscription,
-            held_until: started + HELD_FOR,
-            caught_up: HashSet::new(),
-            held: HashSet::new(),
+            held_back: HeldBack::new(started + HELD_FOR, HELD_CAP),
             opens,
             opens_by_expiry,
             replies: Arc::new(Semaphore::new(REPLIES_IN_FLIGHT)),
@@ -322,12 +322,8 @@ struct Hub {
     seen: HashSet<EventId>,
     /// The bridge's subscription to the wraps for it.
     subscription: SubscriptionId,
-    /// Until when the wraps a relay held when the bridge subscribed are set aside ([`HELD_FOR`]).
-    held_until: u64,
-    /// The relays that have said they sent all they held (EOSE).
-    caught_up: HashSet<RelayUrl>,
-    /// The wraps set aside, so that none is heard from another relay, or from the same one again, either.
-    held: HashSet<EventId>,
+    /// The `open`s the relays held for the bridge when it subscribed, set aside.
+    held_back: HeldBack,
     /// The rumor ids of paid `open`s still within [`OPEN_SKEW`], and when each leaves it.
     opens: HashSet<EventId>,
     /// The same, ordered by when each leaves the window (dates may arrive out of order).
@@ -344,6 +340,73 @@ struct Hub {
     asked: HashMap<[u8; 32], (u64, u32)>,
     announcement: Announcement,
     announced_at: Instant,
+}
+
+/// The `open`s a bridge started again sets aside. A relay hands it the wraps it held for it, and nothing says
+/// which `open`s among them the bridge took before it stopped: each would make a session again for a client that
+/// has gone, holding that client's nick. So an `open` a relay sends before it says it has sent all it held (EOSE)
+/// is set aside, and not heard from any relay again, until none of them could still be within [`OPEN_SKEW`]. (No
+/// `open` from a relay that never says so is taken until then.) Past `cap` set aside, none is remembered any more:
+/// then no `open` from any relay is taken until then.
+pub(crate) struct HeldBack {
+    until: u64,
+    cap: usize,
+    caught_up: HashSet<RelayUrl>,
+    set_aside: HashSet<EventId>,
+    full: bool,
+}
+
+impl HeldBack {
+    /// Set aside until `until` (inclusive), at most `cap`.
+    pub(crate) fn new(until: u64, cap: usize) -> HeldBack {
+        HeldBack {
+            until,
+            cap,
+            caught_up: HashSet::new(),
+            set_aside: HashSet::new(),
+            full: false,
+        }
+    }
+
+    /// `relay` said it has sent all it held.
+    pub(crate) fn caught_up(&mut self, relay: RelayUrl, now: u64) {
+        if now <= self.until {
+            self.caught_up.insert(relay);
+        }
+    }
+
+    /// Whether the wrap `id` was set aside: not heard, from any relay.
+    pub(crate) fn holds(&self, id: &EventId, now: u64) -> bool {
+        now <= self.until && self.set_aside.contains(id)
+    }
+
+    /// Whether the `open` in wrap `id`, from `relay`, may be taken; when not, it is set aside.
+    pub(crate) fn may_open(&mut self, relay: &RelayUrl, id: EventId, now: u64) -> bool {
+        if now > self.until {
+            return true;
+        }
+        if self.full {
+            return false;
+        }
+        if self.caught_up.contains(relay) {
+            return true;
+        }
+        if self.set_aside.len() < self.cap {
+            self.set_aside.insert(id);
+        } else {
+            self.full = true;
+        }
+        false
+    }
+
+    /// Once the time is up, forget it all.
+    pub(crate) fn forget(&mut self, now: u64) {
+        if now > self.until
+            && (self.full || !self.set_aside.is_empty() || !self.caught_up.is_empty())
+        {
+            (self.caught_up, self.set_aside, self.full) = (HashSet::new(), HashSet::new(), false);
+        }
+    }
 }
 
 /// Send `body` as frame `n` of `session` from the bridge to `to` on `relays`.
@@ -397,7 +460,7 @@ impl Hub {
                             self.take(&relay_url, &event)
                         }
                         RelayMessage::EndOfStoredEvents(id) if *id == self.subscription => {
-                            self.caught_up.insert(relay_url);
+                            self.held_back.caught_up(relay_url, unix_now());
                         }
                         _ => {}
                     },
@@ -433,21 +496,9 @@ impl Hub {
         if event.kind != Kind::GiftWrap {
             return;
         }
-        // A relay hands a bridge started again the wraps it held for it, and nothing says which `open`s among
-        // them the bridge took before it stopped: each would make a session again for a client that has gone,
-        // holding that client's nick. So what a relay sends before it says it has sent all it held is set aside,
-        // until none of it could be an `open` still within [`OPEN_SKEW`]. (A relay that never says so is not
-        // heard until then.)
-        if unix_now() <= self.held_until {
-            if self.held.contains(&event.id) {
-                return;
-            }
-            if !self.caught_up.contains(relay) {
-                if self.held.len() < SEEN_CAP {
-                    self.held.insert(event.id);
-                }
-                return;
-            }
+        let now = unix_now();
+        if self.held_back.holds(&event.id, now) {
+            return;
         }
         if self.seen.len() >= SEEN_CAP {
             self.seen.clear();
@@ -459,12 +510,15 @@ impl Hub {
             return;
         };
         let key = (received.sender, received.frame.session.clone());
-        match self.sessions.get(&key) {
-            // A full queue drops the frame: the session then closes with `gap`.
-            Some(live) => {
-                let _ = live.frames.try_send(received.frame);
-            }
-            None => self.open(key, &received),
+        // A full queue drops the frame: the session then closes with `gap`. (A session's frames are taken from
+        // every relay: it opened since the bridge started, so none of them can be a replay.)
+        if let Some(live) = self.sessions.get(&key) {
+            let _ = live.frames.try_send(received.frame);
+            return;
+        }
+        let opens = received.frame.n == 0 && matches!(received.frame.body, Body::Open { .. });
+        if opens && self.held_back.may_open(relay, event.id, now) {
+            self.open(key, &received);
         }
     }
 
@@ -668,9 +722,7 @@ impl Hub {
     /// Forget the `open`s that left the window, and publish the announcement again when due.
     async fn upkeep(&mut self) {
         let now = unix_now();
-        if now > self.held_until && !self.held.is_empty() {
-            (self.held, self.caught_up) = (HashSet::new(), HashSet::new());
-        }
+        self.held_back.forget(now);
         // Kept while its date can still be taken: until `dated + OPEN_SKEW` inclusive.
         while let Some(&(until, rumor)) = self.opens_by_expiry.first() {
             if until >= now {

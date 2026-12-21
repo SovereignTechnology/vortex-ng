@@ -24,7 +24,7 @@ use crate::admit::{OpenTerms, check_proof, mine, prove, work};
 use crate::announce::{AnnouncedDirectory, BridgeAddress, announcement_event, read_announcement};
 use crate::frame::{Admission, Body, Close, Frame, MAX_PIECE_COST, pieces};
 use crate::link::{Joiner, Reorder, frame_rumor, open_frame, random_hex, wrap_frame};
-use crate::service::{Bridge, BridgeConfig, Timeouts};
+use crate::service::{Bridge, BridgeConfig, HeldBack, Timeouts};
 use crate::token;
 use crate::tunnel::{BridgeTunnel, Bridges, Conflict, find_announcement};
 
@@ -1613,6 +1613,34 @@ fn token_config(relay: &str, directory: &TestDirectory, tokens: &std::path::Path
         directory_outbound: Outbound::Direct,
         timeouts: Timeouts::default(),
     }
+}
+
+#[test]
+fn opens_set_aside_past_the_cap_keep_every_open_out_until_the_time_is_up() {
+    let relay = |port: u16| {
+        nostr::prelude::RelayUrl::parse(&format!("ws://127.0.0.1:{port}"))
+            .unwrap_or_else(|e| panic!("relay url: {e}"))
+    };
+    let (slow, caught_up) = (relay(1), relay(2));
+    let id = |n: u8| EventId::from_byte_array([n; 32]);
+    let mut held = HeldBack::new(100, 2);
+    held.caught_up(caught_up.clone(), 50);
+    // An `open` a relay sends before it catches up is set aside, and heard from no relay again; one from a relay
+    // that caught up is taken.
+    assert!(!held.may_open(&slow, id(1), 50));
+    assert!(held.holds(&id(1), 50));
+    assert!(held.may_open(&caught_up, id(9), 50));
+    assert!(!held.holds(&id(9), 50));
+    assert!(!held.may_open(&slow, id(2), 50));
+    // Past the cap, one more is not remembered: so from then on no `open` is taken, from any relay.
+    assert!(!held.may_open(&slow, id(3), 50));
+    assert!(!held.holds(&id(3), 50));
+    assert!(!held.may_open(&caught_up, id(3), 60));
+    assert!(!held.may_open(&caught_up, id(10), 100));
+    // Once the time is up, all of it is forgotten.
+    held.forget(101);
+    assert!(!held.holds(&id(1), 101));
+    assert!(held.may_open(&slow, id(3), 101));
 }
 
 #[tokio::test]

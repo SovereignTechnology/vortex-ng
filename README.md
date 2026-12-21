@@ -166,7 +166,8 @@ work (default 24); vortex-ng's clients do up to 28 and leave out a bridge that a
 again does not answer the `open`s its relays held for it when it subscribed, since it cannot tell which it
 answered before it stopped: a client whose `open` went out while the bridge was down gets no answer and sends
 another. For its first ten minutes it counts on each relay saying when it has sent all it held (EOSE, as relays
-do); one that does not is not heard until then.
+do): it takes no `open` from one that does not until then (an open session's frames still come through), and none
+at all if its relays held more than 100,000.
 
 With `--tokens-file <file>` instead, a session costs one session of a token the operator issued.
 `vortex-ng bridge tokens` mints them: `--count` tokens (default 1), each good for `--sessions` sessions (default
