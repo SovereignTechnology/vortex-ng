@@ -2335,9 +2335,9 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use vortex_ng_core::bitcoin::Txid;
     use vortex_ng_core::bitcoin::blockdata::constants::genesis_block;
     use vortex_ng_core::bitcoin::hashes::Hash;
+    use vortex_ng_core::bitcoin::{BlockHash, Txid};
     use vortex_ng_core::bitcoin::{Script, TxOut};
     use vortex_ng_ln::funding::FundingError;
     use vortex_ng_nostr::nip11::RelayDocument;
@@ -2579,7 +2579,7 @@ mod tests {
             soon(),
             |chain| {
                 asked.fetch_add(1, Ordering::SeqCst);
-                chain.block_hash(0)
+                chain.block(&BlockHash::all_zeros())
             },
         );
         assert!(matches!(odd, Err(ChainError::Parse(_))), "{odd:?}");
