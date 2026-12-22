@@ -58,17 +58,17 @@ impl PitWallet {
 
     /// Bring every mixdepth up to the source's tip. A new wallet starts at `birthday` (blocks below it
     /// are not scanned). If the source reorganised, the wallet rewinds to the highest checkpoint the
-    /// source still agrees with and re-applies from there. Returns the synced height.
+    /// source still agrees with and re-applies from there. Returns the synced height. When the source fails
+    /// ([`WalletError::Source`]), the blocks applied so far stay, and another call goes on from them.
     pub fn sync(&mut self, source: &impl BlockSource, birthday: u32) -> Result<u32, WalletError> {
-        let source_err = |e: String| WalletError::CannotConnect(format!("block source: {e}"));
-        let tip = source.tip_height().map_err(source_err)?;
+        let tip = source.tip_height().map_err(WalletError::Source)?;
         // Find the highest checkpoint the source agrees with (genesis always, on the right network).
         let mut connect = None;
         for cp in self.checkpoints() {
             if cp.height > tip {
                 continue;
             }
-            if source.block_hash(cp.height).map_err(source_err)? == cp.hash {
+            if source.block_hash(cp.height).map_err(WalletError::Source)? == cp.hash {
                 connect = Some(cp);
                 break;
             }
@@ -84,8 +84,8 @@ impl PitWallet {
         };
         let mut connected_to = connect;
         while height <= tip {
-            let hash = source.block_hash(height).map_err(source_err)?;
-            let block = source.block(&hash).map_err(source_err)?;
+            let hash = source.block_hash(height).map_err(WalletError::Source)?;
+            let block = source.block(&hash).map_err(WalletError::Source)?;
             if block.block_hash() != hash {
                 return Err(WalletError::CannotConnect(
                     "source returned another block".into(),

@@ -7,12 +7,12 @@
 //! file is rewritten from what the maker remembers once it reaches [`REWRITE_AT`] lines, so a flood of
 //! announcements, which cost nothing to send, cannot grow it without end.
 //!
-//! A last line cut short (a crash while writing it) is dropped when the file is opened, and a write that fails
-//! is cut back off. Any other line that is not a commitment is an error: read as empty, the file would let
-//! used commitments see the coins again.
+//! A last line cut short (a crash while writing it, or a write that failed) is dropped when the file is opened,
+//! and before the next line is written. Any other line that is not a commitment is an error: read as empty, the
+//! file would let used commitments see the coins again.
 
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use vortex_ng_core::bitcoin::hex::{DisplayHex, FromHex};
@@ -20,6 +20,8 @@ use vortex_ng_maker::{CommitmentKeeper, MAX_COMMITMENTS, Seen};
 
 /// Lines at which the file is rewritten: what the maker remembers is at most twice [`MAX_COMMITMENTS`].
 const REWRITE_AT: usize = 3 * MAX_COMMITMENTS;
+/// A line's length: the tag, a space, 64 hex digits and the newline.
+const LINE_BYTES: u64 = 67;
 /// Bytes past which announced commitments are no longer written, should rewriting keep failing (a line is
 /// 67 bytes, so a rewritten file is under 14 MB, and one due for rewriting under 21 MB).
 const ANNOUNCED_UP_TO: u64 = 32 * 1024 * 1024;
@@ -32,9 +34,10 @@ pub(crate) type Remembered = Vec<(Seen, [u8; 32])>;
 /// The commitments file of one maker.
 pub(crate) struct SeenLog {
     path: PathBuf,
-    /// Open to append; `None` after a rewrite, until the next line ([`SeenLog::writer`]).
+    /// Open to append, its last line whole; `None` after a rewrite or a write that failed, until the next line
+    /// ([`SeenLog::writer`]).
     file: Option<File>,
-    /// The file's length after the last whole line.
+    /// The file's length.
     size: u64,
     lines: usize,
     rewrite_at: usize,
@@ -63,6 +66,19 @@ fn parse(line: &str) -> Option<(Seen, [u8; 32])> {
     <[u8; 32]>::from_hex(hex)
         .ok()
         .map(|commitment| (seen, commitment))
+}
+
+/// The length of a commitments file up to its last newline: what follows is a line cut short.
+fn whole_lines(file: &mut File) -> std::io::Result<u64> {
+    let from = file.metadata()?.len().saturating_sub(LINE_BYTES);
+    file.seek(SeekFrom::Start(from))?;
+    let mut tail = Vec::new();
+    file.read_to_end(&mut tail)?;
+    match tail.iter().rposition(|byte| *byte == b'\n') {
+        Some(at) => Ok(from + at as u64 + 1),
+        None if from == 0 => Ok(0),
+        None => Err(std::io::Error::other("its last line is not a commitment")),
+    }
 }
 
 /// Make a new file's directory entry durable.
@@ -132,13 +148,20 @@ impl SeenLog {
 
     /// The file to append to. A rewrite may put a new file at `path` and still fail after that, so whether it
     /// succeeded or not, the next line goes to the file `path` names by then: in one that no longer has a name it
-    /// would be lost. An error when there is none to open.
+    /// would be lost. What a failed write left of its line is cut off first, or the next would run into it. An
+    /// error when there is no file to open, or it cannot be cut.
     fn writer(&mut self) -> std::io::Result<&mut File> {
         let file = match self.file.take() {
             Some(file) => file,
             None => {
-                let file = crate::files::open_plain(&self.path, OpenOptions::new().append(true))?;
-                self.size = file.metadata()?.len();
+                let mut file = crate::files::open_plain(
+                    &self.path,
+                    OpenOptions::new().read(true).append(true),
+                )?;
+                self.size = whole_lines(&mut file)?;
+                if self.size < file.metadata()?.len() {
+                    file.set_len(self.size)?;
+                }
                 file
             }
         };
@@ -178,10 +201,8 @@ impl CommitmentKeeper for SeenLog {
                 Ok(())
             }
             Err(e) => {
-                // Whatever part of the line went out would run into the next one.
-                if let Some(file) = &self.file {
-                    let _ = file.set_len(self.size);
-                }
+                // Part of the line may be in the file: `writer` cuts it off before the next one.
+                self.file = None;
                 Err(format!("{}: {e}", self.path.display()))
             }
         }
@@ -371,9 +392,46 @@ mod tests {
     fn a_write_that_fails_is_an_error() {
         let (dir, wallet) = wallet_in_new_dir("full");
         let (mut log, _) = SeenLog::open(&wallet).unwrap();
+        for seen in [Seen::Verified, Seen::Announced] {
+            log.fail_writes().unwrap();
+            assert!(log.keep(seen, &[1; 32]).is_err());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn what_a_failed_write_left_is_cut_off_before_the_next_line() {
+        let (dir, wallet) = wallet_in_new_dir("partial");
+        let file = dir.join("wallet.json.commitments");
+        let (mut log, _) = SeenLog::open(&wallet).unwrap();
+        for byte in 1..=3 {
+            log.keep(Seen::Verified, &[byte; 32]).unwrap();
+        }
+        let kept = |bytes: &[u8]| -> String {
+            bytes
+                .iter()
+                .map(|byte| line(Seen::Verified, &[*byte; 32]))
+                .collect()
+        };
+        // The second time, the file with the name is a shorter one than the maker wrote.
+        for (whole, next) in [(kept(&[1, 2, 3]), 4), (kept(&[7]), 5), (String::new(), 6)] {
+            let part = &line(Seen::Verified, &[next; 32])[..66];
+            std::fs::write(&file, format!("{whole}{part}")).unwrap();
+            log.fail_writes().unwrap();
+            assert!(log.keep(Seen::Verified, &[next; 32]).is_err());
+            log.keep(Seen::Verified, &[next; 32]).unwrap();
+            let text = std::fs::read_to_string(&file).unwrap();
+            assert_eq!(text, whole + &kept(&[next]));
+            assert_eq!(log.size, text.len() as u64);
+        }
+        // A last line longer than any this program writes is left alone, and nothing passes for kept.
+        let other = "x".repeat(68);
+        std::fs::write(&file, &other).unwrap();
         log.fail_writes().unwrap();
-        assert!(log.keep(Seen::Verified, &[1; 32]).is_err());
-        assert!(log.keep(Seen::Announced, &[2; 32]).is_err());
+        for _ in 0..2 {
+            assert!(log.keep(Seen::Verified, &[8; 32]).is_err());
+        }
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), other);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

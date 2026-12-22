@@ -35,7 +35,7 @@ use vortex_ng_taker::{
     PODLE_MIN_PERCENT, TAKER_DUST_SAT, Taker, TakerConfig, TakerError, choose_coins,
     estimated_cost, least_sweep_amount, podle_for, verify_bond,
 };
-use vortex_ng_wallet::{MIXDEPTHS, PitWallet};
+use vortex_ng_wallet::{MIXDEPTHS, PitWallet, WalletError};
 
 use crate::args::Args;
 use crate::avoid::{AVOID_FOR_SECS, AvoidLog};
@@ -1654,6 +1654,8 @@ const MIX_POLL: Duration = Duration::from_secs(10);
 /// The longest a mix waits for a round's coin to reach the confirmations the next round needs (a day of blocks,
 /// for a transaction with a low fee), or for a node that does not answer.
 const MIX_WAIT_LIMIT: Duration = Duration::from_secs(24 * 3600);
+/// Times a mix syncs the wallet for a round before it takes the node's error for its answer.
+const MIX_SYNCS: u32 = 3;
 /// How often a mix that waits says so.
 const MIX_TELL: Duration = Duration::from_secs(30 * 60);
 
@@ -1715,6 +1717,26 @@ impl<C: Fn() -> Result<CoreRpc, Failure>> MixNode<C> {
                 told = Some(Instant::now());
             }
             std::thread::sleep(self.poll);
+        }
+    }
+
+    /// Bring `wallet` up to the node's tip. A node that goes away meanwhile is waited for ([`MixNode::back`]), and
+    /// the sync goes on from the blocks it got to. One that answers and still fails it (its old blocks pruned,
+    /// say) stops the mix.
+    fn sync(&mut self, wallet: &mut PitWallet, birthday: u32) -> Result<u32, Failure> {
+        let mut syncs = 1;
+        loop {
+            match wallet.sync(&self.chain, birthday) {
+                Err(WalletError::Source(why)) if syncs < MIX_SYNCS => {
+                    println!(
+                        "The node failed while the wallet was read from it ({why}): trying again."
+                    );
+                    syncs += 1;
+                    std::thread::sleep(self.poll);
+                    self.back()?;
+                }
+                done => return done.map_err(failed),
+            }
         }
     }
 
@@ -1783,11 +1805,11 @@ fn round_coins(
     args: &Args,
     file: &vortex_ng_wallet::file::WalletFile,
     pit: Pit,
-    chain: &CoreRpc,
+    node: &mut MixNode<impl Fn() -> Result<CoreRpc, Failure>>,
     mixdepth: u32,
 ) -> Result<Vec<OutPoint>, Failure> {
     let (mut pit_wallet, claims) = open_pit_wallet(args, file, pit)?;
-    let height = pit_wallet.sync(chain, file.birthday()).map_err(failed)?;
+    let height = node.sync(&mut pit_wallet, file.birthday())?;
     let held = claims.held_by_others().map_err(failed)?;
     Ok(spendable_coins(args, &pit_wallet, mixdepth, height, &held)?
         .into_iter()
@@ -1885,7 +1907,7 @@ pub(crate) fn mix(rest: &[String]) -> Result<(), Failure> {
         // takes no coin shallower than that (`--min-confirmations`), a payment that arrived meanwhile included.
         // The node may have gone away during the gap.
         node.back()?;
-        let coins = round_coins(&args, &file, pit, &node.chain, mixdepth)?;
+        let coins = round_coins(&args, &file, pit, &mut node, mixdepth)?;
         if coins.is_empty() {
             return Err(failed(format!(
                 "round {} of {rounds}: mixdepth {mixdepth} holds no coin of this pit to sweep",
@@ -1955,6 +1977,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use vortex_ng_core::bitcoin::Txid;
+    use vortex_ng_core::bitcoin::blockdata::constants::genesis_block;
     use vortex_ng_core::bitcoin::hashes::Hash;
     use vortex_ng_nostr::nip11::RelayDocument;
 
@@ -2166,6 +2189,8 @@ mod tests {
                 serde_json::json!({"confirmations": depth, "value": 0.001, "coinbase": false,
                     "scriptPubKey": {"hex": "0014751e76e8199196d454941c45d1b3a323f1433bd6"}})
             })
+        } else if request["method"] == "getblockhash" {
+            serde_json::json!(genesis_block(Network::Regtest).block_hash())
         } else {
             serde_json::json!({"chain": "regtest", "blocks": 200})
         };
@@ -2197,6 +2222,32 @@ mod tests {
         assert!(matches!(waiting.chain.tip_height(), Ok(200)));
         let refused = node.refused.load(Ordering::SeqCst);
         assert!(refused <= 1, "{refused} tries with the old cookie");
+    }
+
+    #[test]
+    fn a_mix_syncs_its_wallet_through_its_nodes_restart() {
+        // The BIP84 test mnemonic (a public test vector, not anyone's wallet).
+        let words = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+        let seed = vortex_ng_wallet::Seed::from_mnemonic(words, "", Network::Regtest).unwrap();
+        let wallet = || PitWallet::new(&seed, Pit::Sw0).unwrap();
+        let coin = OutPoint {
+            txid: Txid::from_byte_array([7; 32]),
+            vout: 0,
+        };
+        let node = RestartingNode::start(8, false);
+        let mut waiting = node.mix_node(Duration::from_secs(20));
+        // The node goes away once it has answered this. The wallet is newer than its tip, so no block is read.
+        assert!(waiting.chain.utxo(&coin).is_ok());
+        assert!(waiting.chain.tip_height().is_err());
+        if let Err(Failure::Failed(why) | Failure::Usage(why)) = waiting.sync(&mut wallet(), 201) {
+            panic!("the mix stopped: {why}");
+        }
+        assert!(matches!(waiting.chain.tip_height(), Ok(200)));
+        // A node that answers and has no block to give is not away: the mix stops, and does not wait a day.
+        let Err(Failure::Failed(why)) = waiting.sync(&mut wallet(), 1) else {
+            panic!("a block came from nowhere")
+        };
+        assert!(why.contains("block source"), "{why}");
     }
 
     #[test]

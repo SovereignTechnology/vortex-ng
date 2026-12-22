@@ -160,7 +160,8 @@ without a bond once it takes a new nick, and two rounds that run at once on one 
 round that cannot find enough makers it has not used stops the mix, and so does one that would not spend the
 coin the round before it paid. `mix` runs unattended between rounds, so it reads the wallet password from
 `--password-file` (and with `--rpc-user`, the node's from `--rpc-password-file`). A node that goes away between
-rounds (a restart, say) is waited for, up to a day.
+rounds (a restart, say) is waited for, up to a day; one that goes away during a round can end it, and the mix
+with it.
 
 Commands on one wallet share <wallet>.claims: a coin held by a maker's round, a coinjoin or a pool is never put
 into another, and no address is handed out twice, so `maker` and `pool` can run on one wallet at once.
