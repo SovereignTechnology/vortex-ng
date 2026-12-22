@@ -76,7 +76,8 @@ otherwise cancel the open and start again with a new one.
   abandon the channel while the transaction could still confirm, even if the broadcast reported a failure: the
   transaction may be out all the same, and the funds of an abandoned channel whose funding confirms are lost. It
   may abandon the channel once a transaction that conflicts with the funding transaction has confirmed. The channel
-  can open only with this one transaction, so the taker SHOULD keep it, signed, from before its first attempt.
+  can open only with this one transaction, so the taker SHOULD store it, signed, before its first attempt: it can
+  then be sent again, and after a crash, no stored transaction means that nothing was broadcast.
 - A taker MUST NOT replace the transaction (RBF): a new txid invalidates the channel. To raise the fee it uses
   CPFP from its change output.
 

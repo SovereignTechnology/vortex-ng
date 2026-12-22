@@ -361,8 +361,8 @@ async fn a_round_funds_a_channel_with_the_takers_own_output() {
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let (txid, vout) = funded(&stdout);
     let tx = rpc.raw_transaction(&txid).unwrap().unwrap();
-    // Whatever stops the command, it has said by then what the operator needs: the channel's outpoint before the peer
-    // is asked to sign, and the signed transaction before it is broadcast.
+    // Whatever stops the command, the operator has by then what they need: the channel's outpoint, and where the
+    // signed transaction will be, before the peer is asked to sign; and that file before the broadcast.
     let said = |text: String| {
         stdout
             .find(&text)
@@ -371,12 +371,30 @@ async fn a_round_funds_a_channel_with_the_takers_own_output() {
     let asked = said(format!("peer to sign for {txid}:{vout}."));
     let signed = said(format!("The channel is pending at {txid}:{vout}"));
     let sending = said(format!("Broadcasting {txid}"));
-    let whole = said(serialize_hex(&tx));
     let sent = said(format!("Broadcast {txid}"));
     assert!(
-        asked < signed && signed < sending && sending < whole && whole < sent,
+        asked < signed && signed < sending && sending < sent,
         "{stdout}"
     );
+    let copy = format!("{taker}.funding-{txid}.hex");
+    assert!(stdout[asked..signed].contains(&copy), "{stdout}");
+    assert!(stdout[sending..sent].contains(&copy), "{stdout}");
+    assert_eq!(
+        std::fs::read_to_string(&copy).unwrap().trim_end(),
+        serialize_hex(&tx)
+    );
+    let mode = std::fs::metadata(&copy).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let copies = || {
+        std::fs::read_dir(&dir)
+            .unwrap()
+            .filter(|entry| {
+                let name = entry.as_ref().unwrap().file_name();
+                name.to_string_lossy().contains(".funding-")
+            })
+            .count()
+    };
+    assert_eq!(copies(), 1);
     let equal: Vec<_> = tx
         .output
         .iter()
@@ -421,6 +439,7 @@ async fn a_round_funds_a_channel_with_the_takers_own_output() {
         pending.contains("\"pending_open_channels\": []"),
         "an open stayed pending: {pending}"
     );
+    assert_eq!(copies(), 1, "a round that was not broadcast kept a copy");
     println!("the failed round's open was cancelled");
 
     // A public anchors channel while A's own wallet is empty: LND would keep 10,000 sat there to fee-bump it,

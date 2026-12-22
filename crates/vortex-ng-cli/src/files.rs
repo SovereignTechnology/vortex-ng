@@ -1,5 +1,5 @@
-//! The small files kept beside a wallet file (`<wallet>.claims`, `.avoid`, `.commitments`), opened without
-//! following a symbolic link someone put in their place, and replaced whole.
+//! The small files kept beside a wallet file (`<wallet>.claims`, `.avoid`, `.commitments`, `.funding-<txid>.hex`),
+//! opened without following a symbolic link someone put in their place, and replaced whole.
 
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, Write};
