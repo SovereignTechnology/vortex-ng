@@ -1251,8 +1251,8 @@ impl Opening {
             // command hears of it: so whoever stops the command knows by now where to look, and what to do.
             println!(
                 "Asking the channel's peer to sign for {at}. If this command is stopped and the LND node lists a \
-                 pending channel there, abandon that channel only if there has been no {}: the signed transaction \
-                 is kept there before it is broadcast.",
+                 pending channel there, abandon that channel only if there has been no {}, and no such file \
+                 ending in .new: the signed transaction is kept there before it is broadcast.",
                 copy.display()
             );
         }

@@ -306,9 +306,10 @@ one round the makers can link them, since every one of them sees the round's com
   - If the process is stopped or killed during the round, nobody lets the channel go. The command names the
     channel's outpoint and that file before it asks the peer to sign. Once the command has ended, a channel your
     node lists as pending at `<txid>:<vout>` is safe to abandon (`lncli abandonchannel --i_know_what_i_am_doing`)
-    only if there has been no `<wallet>.funding-<txid>.hex`: it is not there, and you have neither deleted it nor
-    sent the transaction from it. Otherwise the rule above holds. Go by the file, not by what the command printed:
-    a lost terminal or a closed pipe shows less than happened.
+    only if there has been no `<wallet>.funding-<txid>.hex`, and none ending in `.hex.new` (left by a command
+    stopped while it wrote the file): neither is there, and you have neither deleted one nor sent the transaction
+    from one. Otherwise the rule above holds. Go by the files, not by what the command printed: a lost terminal or
+    a closed pipe shows less than happened.
   - **The Bitcoin node (`--rpc-url`) must be your own, over loopback or a tunnel.** It is asked whether it would
     take the signed transaction before the channel is past letting go. A node, or somebody in between on plain
     HTTP, that kept the transaction, called it refused and sent it after the channel was abandoned would lose
