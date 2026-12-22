@@ -307,6 +307,8 @@ one round the makers can link them, since every one of them sees the round's com
     HTTP, that kept the transaction, called it refused and sent it after the channel was abandoned would lose
     you the channel's coins.
   - The peer waits eight minutes for the whole round, so `--wait` is at most 120.
+  - LND opens no channel while it takes in a new block. The command asks again for up to a minute, before anything of
+    the round is held or shown to a maker.
   - **This macaroon is as good as the node's money.** LND has no permission for "open with a funding shim only":
     whoever holds it can open channels with the node's own coins and abandon its channels, which can lose their
     coins. Keep it mode 600, and bake it for exactly these calls (`WalletBalance` only for `--public`):

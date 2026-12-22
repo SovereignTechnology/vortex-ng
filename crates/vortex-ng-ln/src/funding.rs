@@ -26,6 +26,9 @@
 //!   moment the verify is sent, letting the open go watches the node's stream and then asks the node to
 //!   abandon the channel, whatever the stream said (a node that shuts down also ends it with an error). That
 //!   is safe because the taker never signed and the transaction cannot go out.
+//!
+//! LND opens no channel, and accepts none, while its wallet takes in a new block. A round may well start right after
+//! one (its coins have just confirmed), so an open refused for that is asked for again, for a while.
 
 use std::io::{ErrorKind, Read};
 use std::net::{Shutdown, TcpStream};
@@ -46,13 +49,22 @@ use vortex_ng_core::bitcoin::{
 };
 use vortex_ng_core::tx::random_bytes;
 
-use crate::lnd::{Lnd, LndError};
+use crate::lnd::{Lnd, LndError, error_text, parse_http};
 
 /// From the peer's `accept_channel` to its `funding_signed`: the draft's bound (LND drops a stalled open at
 /// 10 minutes).
 pub const FUNDING_WINDOW: Duration = Duration::from_secs(8 * 60);
 /// How long the node has to answer the open with the funding output to pay.
 const OPEN_ANSWER: Duration = Duration::from_secs(60);
+/// What LND answers to an open while its wallet is behind the chain, and how long the open is asked for again.
+const BEHIND: &str = "before the wallet is fully synced";
+const CATCH_UP: Duration = Duration::from_secs(60);
+/// What an LND peer sends when its own wallet is behind. It says the same of many other failures, so the open is asked
+/// for again only this long after this node was last behind itself: both hear of a block at about the same time.
+const PEER_FAILED: &str = "funding failed due to internal error";
+const PEER_CATCH_UP: Duration = Duration::from_secs(15);
+/// How often it is asked for again.
+const CATCH_UP_POLL: Duration = Duration::from_secs(2);
 /// The most a stream of updates may hold unread: far more than LND's updates for one open.
 const MAX_PENDING_BYTES: usize = 1024 * 1024;
 /// After a `psbt_verify` that failed or went unanswered, how long the node has to say whether the open went
@@ -243,15 +255,10 @@ impl std::fmt::Display for StreamEnd {
 
 /// One stream message as the update it carries, or the node's error.
 fn update(message: Value) -> Result<Value, StreamEnd> {
-    if let Some(error) = message.get("error") {
-        let text: String = error
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("no message")
-            .chars()
-            .take(200)
-            .collect();
-        return Err(StreamEnd::Refused(text));
+    if message.get("error").is_some() {
+        return Err(StreamEnd::Refused(
+            error_text(&message).unwrap_or_else(|| "no message".into()),
+        ));
     }
     message.get("result").cloned().ok_or_else(|| {
         StreamEnd::Lost("a stream message with neither result nor error".to_string())
@@ -380,6 +387,61 @@ fn stream_head(raw: &[u8]) -> Result<Option<(u16, usize, bool)>, String> {
     Ok(Some((status, split + 4, chunked)))
 }
 
+/// What an answer that is not a stream says went wrong. `raw` is what has come of it, its header included; the rest is
+/// read here.
+fn refusal(mut reader: impl Read, mut raw: Vec<u8>, status: u16) -> String {
+    let unnamed = || format!("status {status}");
+    let mut buf = [0u8; 8 * 1024];
+    let mut closed = false;
+    loop {
+        // Whole by its framing, or else by the end of the connection: what is cut short does not parse below.
+        match parse_http(&raw, closed) {
+            Ok((_, body)) => {
+                return serde_json::from_slice(&body)
+                    .ok()
+                    .and_then(|answer| error_text(&answer))
+                    .unwrap_or_else(unnamed);
+            }
+            Err(_) if closed || raw.len() > MAX_PENDING_BYTES => return unnamed(),
+            Err(_) => {}
+        }
+        match reader.read(&mut buf) {
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Ok(0) | Err(_) => closed = true,
+            Ok(n) => raw.extend_from_slice(&buf[..n]),
+        }
+    }
+}
+
+/// Ask for the open, again every `poll` while a node is still taking in a new block: until `own` from now while it is
+/// this one, and until `peers` after that when the peer may be the one.
+fn ask_until_caught_up<T>(
+    own: Duration,
+    peers: Duration,
+    poll: Duration,
+    mut ask: impl FnMut() -> Result<T, FundingError>,
+) -> Result<T, FundingError> {
+    let until = Instant::now() + own;
+    let mut peer_until = Instant::now() + peers;
+    loop {
+        let refused = match ask() {
+            Ok(open) => return Ok(open),
+            Err(e) => e,
+        };
+        let now = Instant::now();
+        let again = if refused.0.contains(BEHIND) {
+            peer_until = now + peers;
+            now < until
+        } else {
+            refused.0.contains(PEER_FAILED) && now < peer_until
+        };
+        if !again {
+            return Err(refused);
+        }
+        std::thread::sleep(poll);
+    }
+}
+
 /// Read the stream on `reader` until it ends, sending each update (or the node's error) on `to`.
 fn read_updates(mut reader: impl Read, to: Sender<Result<Value, StreamEnd>>) {
     let mut raw = Vec::new();
@@ -403,16 +465,8 @@ fn read_updates(mut reader: impl Read, to: Sender<Result<Value, StreamEnd>>) {
                     Ok(None) => continue,
                     Ok(Some((status, body, chunked))) => {
                         if status != 200 || !chunked {
-                            // Not a stream: the rest is one error answer, possibly unframed.
-                            let rest = String::from_utf8_lossy(&raw[body..]).to_string();
-                            let message = serde_json::from_str::<Value>(rest.trim())
-                                .ok()
-                                .and_then(|v| {
-                                    v.get("message").and_then(Value::as_str).map(str::to_string)
-                                })
-                                .unwrap_or_else(|| format!("status {status}"));
-                            let _ = to
-                                .send(Err(StreamEnd::Refused(message.chars().take(200).collect())));
+                            let why = refusal(reader, raw, status);
+                            let _ = to.send(Err(StreamEnd::Refused(why)));
                             return;
                         }
                         let mut fresh = UpdateDecoder::default();
@@ -737,6 +791,20 @@ impl ChannelFunder for Lnd {
                 )));
             }
         }
+        ask_until_caught_up(CATCH_UP, PEER_CATCH_UP, CATCH_UP_POLL, || {
+            self.ask_open(request, network)
+        })
+    }
+}
+
+impl Lnd {
+    /// Ask the node for the open once, under a pending id of its own. An error leaves nothing of it behind.
+    fn ask_open(
+        &self,
+        request: &OpenRequest,
+        network: Network,
+    ) -> Result<Box<dyn PendingChannel>, FundingError> {
+        let peer = request.peer.serialize();
         let pending_id = random_bytes::<32>();
         let taproot = request.kind == ChannelKind::Taproot;
         let body = json!({
@@ -884,6 +952,109 @@ mod tests {
                 .push(chunk("not json\n").as_bytes())
                 .is_err()
         );
+    }
+
+    /// Hands out its pieces one read at a time, as a connection may.
+    struct Pieces(std::collections::VecDeque<Vec<u8>>);
+
+    impl Read for Pieces {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let Some(piece) = self.0.pop_front() else {
+                return Ok(0);
+            };
+            buf[..piece.len()].copy_from_slice(&piece);
+            Ok(piece.len())
+        }
+    }
+
+    #[test]
+    fn a_refused_open_says_why_however_the_answer_is_framed_or_split() {
+        let said = |pieces: &[&str]| {
+            let (to, updates) = channel();
+            let pieces = pieces.iter().map(|p| p.as_bytes().to_vec()).collect();
+            read_updates(Pieces(pieces), to);
+            let first = updates.recv().unwrap();
+            assert!(updates.recv().is_err(), "one answer");
+            first
+        };
+        let refused = |why: &str| Err(StreamEnd::Refused(why.to_string()));
+        // LND's own answer to an open it refuses before the stream begins, its message under `error`.
+        let why = "channels cannot be created before the wallet is fully synced";
+        let body = format!("{{\"error\":{{\"code\":2,\"message\":\"{why}\",\"details\":[]}}}}\n");
+        let head = "HTTP/1.1 500 Internal Server Error\r\n";
+        let sized = format!("{head}Content-Length: {}\r\n\r\n", body.len());
+        let chunks = format!("{}0\r\n\r\n", chunk(&body));
+        let chunked = format!("{head}Transfer-Encoding: chunked\r\n\r\n");
+        assert_eq!(said(&[&format!("{sized}{body}")]), refused(why));
+        assert_eq!(said(&[&sized, &body[..20], &body[20..]]), refused(why));
+        assert_eq!(said(&[&chunked, &chunks[..9], &chunks[9..]]), refused(why));
+        assert_eq!(said(&[head, "\r\n", &body]), refused(why));
+        // At the top level, as its other calls answer.
+        assert_eq!(
+            said(&[
+                &format!("{head}\r\n"),
+                r#"{"code":5,"message":"no such thing"}"#
+            ]),
+            refused("no such thing")
+        );
+        // A peer's reason comes after its key and the channel's id, and is not cut off.
+        let long = format!(
+            "remote canceled funding, possibly timed out: received funding error from {}: chan_id={}, err={PEER_FAILED}",
+            "02".repeat(33),
+            "07".repeat(32)
+        );
+        let answer = format!("{{\"error\":{{\"message\":\"{long}\"}}}}");
+        assert_eq!(said(&[&format!("{head}\r\n"), &answer]), refused(&long));
+        // Nor does it steer the terminal it is shown on.
+        assert_eq!(
+            said(&[
+                &format!("{head}\r\n"),
+                r#"{"error":{"message":"a\u001b[2Jb\nc"}}"#
+            ]),
+            refused("a [2Jb c")
+        );
+        // No reason, or half of one: the status is all there is.
+        assert_eq!(
+            said(&[&format!("{head}\r\n"), "oops"]),
+            refused("status 500")
+        );
+        assert_eq!(said(&[&sized, &body[..20]]), refused("status 500"));
+    }
+
+    #[test]
+    fn an_open_is_asked_for_again_while_a_node_takes_in_a_block() {
+        let long = Duration::from_secs(20);
+        // The node's answers in turn, the last one for good; how often it was asked comes back too.
+        let run = |own: Duration, peers: Duration, answers: Vec<Result<u8, &str>>| {
+            let mut asked = 0;
+            let got = ask_until_caught_up(own, peers, Duration::ZERO, || {
+                asked += 1;
+                answers[(asked - 1).min(answers.len() - 1)].map_err(funding_fail)
+            });
+            (got.map_err(|e| e.0), asked)
+        };
+        let behind = "the node: channels cannot be created before the wallet is fully synced";
+        let peer = "the node: remote canceled funding: err=funding failed due to internal error";
+        // This node behind, then its peer, then neither.
+        assert_eq!(
+            run(long, long, vec![Err(behind), Err(behind), Err(peer), Ok(7)]),
+            (Ok(7), 4)
+        );
+        // The peer's time only starts once this node has caught up.
+        assert_eq!(
+            run(long, Duration::ZERO, vec![Err(behind), Err(peer)]),
+            (Err(peer.to_string()), 2)
+        );
+        // Either one for too long: its answer is the error.
+        for why in [behind, peer] {
+            assert_eq!(
+                run(Duration::ZERO, Duration::ZERO, vec![Err(why)]),
+                (Err(why.to_string()), 1)
+            );
+        }
+        // Any other refusal stands at once.
+        let full = "the node: err=Number of pending channels exceed maximum";
+        assert_eq!(run(long, long, vec![Err(full)]), (Err(full.to_string()), 1));
     }
 
     #[test]

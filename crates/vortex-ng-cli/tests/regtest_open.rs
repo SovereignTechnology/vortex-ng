@@ -8,7 +8,8 @@
 //!   LND's anchor reserve; once it can, it opens, and B announces it.
 //! - An open of a private anchors channel, whose peer signed for a transaction that never goes out: LND names the
 //!   output it was given, and abandoning the channel leaves nothing pending on A.
-//! - An open the peer refuses: an error at once, and nothing pending on A.
+//! - An open asked for while the nodes take in new blocks: LND refuses it until it has them, and it is asked again.
+//! - An open the peer refuses: an error at once with the peer's reason, and nothing pending on A.
 //!
 //! A's own wallet is empty until the public channel: every coin the first round spends is a vortex-ng wallet's,
 //! so its funding transaction is one LND did not build and has no inputs in.
@@ -469,6 +470,8 @@ async fn a_round_funds_a_channel_with_the_takers_own_output() {
         // Private, so opened with an alias: both nodes have `protocol.option-scid-alias`, or this would fail.
         kind: ChannelKind::Anchors,
     };
+    // LND opens no channel until its wallet has the newest block: the open waits for that.
+    rpc.generate_to_address(3, &sink).unwrap();
     let mut open = lnd.open_pending(&request, Network::Regtest).unwrap();
     assert_eq!(open.funding(), None);
     open.still_open().unwrap();
@@ -545,6 +548,10 @@ async fn a_round_funds_a_channel_with_the_takers_own_output() {
     assert!(
         asked.elapsed() < Duration::from_secs(30),
         "a refusal is told at once, not waited out"
+    );
+    assert!(
+        refused.contains("pending channels exceed maximum"),
+        "not the peer's reason: {refused}"
     );
     let pending = lncli("VORTEX_NG_LNCLI_A", &["pendingchannels"]);
     assert!(

@@ -295,13 +295,7 @@ impl Lnd {
         let value: Value = serde_json::from_slice(&answer)
             .map_err(|_| fail(format!("{path}: the answer ({status}) is not JSON")))?;
         if status != 200 {
-            let message: String = value
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("no message")
-                .chars()
-                .take(200)
-                .collect();
+            let message = error_text(&value).unwrap_or_else(|| "no message".into());
             return Err(fail(format!("{path}: {status}: {message}")));
         }
         Ok(value)
@@ -771,9 +765,26 @@ fn parse_coins(utxos: &Value, closes: &HashMap<Txid, CloseKind>) -> Result<Vec<L
         .collect()
 }
 
+/// What an error answer says went wrong: at its top level or, from a streaming call, under `error`. Part of it can be
+/// another node's words, so nothing in it reaches a terminal as a control character. The most kept is well past what
+/// LND puts before a peer's reason (some 220 characters: the peer's key, the channel's id).
+pub(crate) fn error_text(answer: &Value) -> Option<String> {
+    let text = answer
+        .get("error")
+        .unwrap_or(answer)
+        .get("message")?
+        .as_str()?;
+    Some(
+        text.chars()
+            .take(400)
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect(),
+    )
+}
+
 /// `(status, body)` of an HTTP/1.1 response read to the end of the connection. `clean_end` says the
 /// connection ended properly: without it, only a body whose framing proves it complete is accepted.
-fn parse_http(raw: &[u8], clean_end: bool) -> Result<(u16, Vec<u8>), String> {
+pub(crate) fn parse_http(raw: &[u8], clean_end: bool) -> Result<(u16, Vec<u8>), String> {
     let split = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
