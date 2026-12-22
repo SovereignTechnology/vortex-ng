@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 
 use vortex_ng_chain::ChainLookup;
 pub use vortex_ng_channel::{Channel, ChannelError, Incoming, Next};
-use vortex_ng_core::bitcoin::Transaction;
 use vortex_ng_core::bitcoin::secp256k1::Secp256k1;
+use vortex_ng_core::bitcoin::{OutPoint, Transaction};
 use vortex_ng_core::bond::BondProof;
 use vortex_ng_core::command::{Command, ENCRYPTED, Outgoing, parse_plaintext};
 use vortex_ng_core::line::PrivMsg;
@@ -26,8 +26,8 @@ use vortex_ng_maker::Maker;
 pub use vortex_ng_nostr::channel::{CONNECT_TIMEOUT, OFFER_TTL};
 use vortex_ng_nostr::client::unix_now;
 use vortex_ng_taker::{
-    Progress, Taker, TakerConfig, TakerError, VerifiedBond, candidate_nicks, claimed_bond,
-    select_makers, usable_fee, verify_bond,
+    BondError, Progress, Taker, TakerConfig, TakerError, VerifiedBond, candidate_nicks,
+    claimed_bond, select_makers, usable_fee, verify_bond,
 };
 use vortex_ng_wallet::sync::BlockSource;
 
@@ -70,27 +70,55 @@ fn blocking<T>(work: impl FnOnce() -> T) -> T {
 /// Check the `!tbond` proofs of the nicks worth it: those with an offer the taker would consider
 /// (`candidates`), at most [`MAX_BOND_LOOKUPS`] of them, against a tip read once. A proof is made out to
 /// the nick the maker knows us by: `me(maker)`.
-fn verify_bonds(
+fn check_bonds(
     proofs: &HashMap<String, String>,
     candidates: &HashSet<String>,
     me: impl Fn(&str) -> String,
     chain: &impl ChainLookup,
     now: u64,
     cfg: &TakerConfig,
-) -> HashMap<String, VerifiedBond> {
+) -> CheckedBonds {
+    let mut checked = CheckedBonds::default();
     let Ok(height) = chain.tip_height() else {
-        return HashMap::new();
+        return checked;
     };
-    proofs
+    for (nick, proof) in proofs
         .iter()
         .filter(|(nick, _)| candidates.contains(*nick))
         .take(MAX_BOND_LOOKUPS)
-        .filter_map(|(nick, proof)| {
-            verify_bond(proof, &me(nick), nick, chain, height, now, cfg.bond_params)
-                .ok()
-                .map(|bond| (nick.clone(), bond))
-        })
-        .collect()
+    {
+        match verify_bond(proof, &me(nick), nick, chain, height, now, cfg.bond_params) {
+            Ok(bond) => {
+                checked.verified.insert(nick.clone(), bond);
+            }
+            Err(BondError::Refused(_)) => {
+                checked.refused.insert(nick.clone());
+            }
+            Err(BondError::Unknown(_)) => {}
+        }
+    }
+    checked
+}
+
+/// What came of the bonds makers showed. A nick in neither was not looked up, or the node could not say.
+#[derive(Debug, Default)]
+struct CheckedBonds {
+    verified: HashMap<String, VerifiedBond>,
+    /// The nicks whose proof does not hold.
+    refused: HashSet<String>,
+}
+
+impl CheckedBonds {
+    /// The bond to remember maker `nick` by: the one it proved, or the one it claims when nobody could say
+    /// whether it is real, since the maker can come back under another nick with it. A claim that does not hold is
+    /// not remembered: a maker could name somebody else's bond, and have that maker left out of later rounds.
+    fn to_remember(&self, nick: &str, proof: Option<&String>, me: &str) -> Option<OutPoint> {
+        match self.verified.get(nick) {
+            Some(bond) => Some(bond.outpoint),
+            None if self.refused.contains(nick) => None,
+            None => claimed_bond(proof?, me, nick),
+        }
+    }
 }
 
 /// Why a driver stopped.
@@ -880,16 +908,17 @@ pub struct Avoid {
     /// Nicks to leave out.
     pub nicks: HashSet<String>,
     /// Bond outpoints to leave out, whichever nick shows them.
-    pub bonds: HashSet<vortex_ng_core::bitcoin::OutPoint>,
+    pub bonds: HashSet<OutPoint>,
 }
 
-/// A maker that took part in a round: its nick, and the bond it showed (with a value above zero), if any.
+/// A maker that took part in a round: its nick, and the bond it showed, if any (one that proved false is not
+/// reported; one the node could not be asked about is).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UsedMaker {
     /// The maker's nick in the round.
     pub nick: String,
     /// The outpoint of the bond it showed us.
-    pub bond: Option<vortex_ng_core::bitcoin::OutPoint>,
+    pub bond: Option<OutPoint>,
 }
 
 /// Run one CoinJoin as the taker: ask for the orderbook, gather the makers' private answers (offers and
@@ -979,7 +1008,7 @@ pub async fn run_taker_with<C: Channel>(
         Some(route) => client.nick_on(route).to_string(),
         None => client.nick().to_string(),
     };
-    let bonds = blocking(|| verify_bonds(&proofs, &candidates, me, chain, unix_now(), cfg));
+    let bonds = blocking(|| check_bonds(&proofs, &candidates, me, chain, unix_now(), cfg));
     // A maker is left out for the bond it claims, whether or not the chain could be asked about it just now: a
     // node that does not answer must not bring a used maker back.
     let shunned: HashSet<&String> = if avoid.bonds.is_empty() {
@@ -1002,7 +1031,14 @@ pub async fn run_taker_with<C: Channel>(
             taker.covers(offer) && !avoid.nicks.contains(nick) && !shunned.contains(nick)
         })
         .collect();
-    let chosen = select_makers(&offers, &bonds, cfg);
+    let chosen = select_makers(&offers, &bonds.verified, cfg);
+    let remembered: HashMap<String, OutPoint> = chosen
+        .iter()
+        .filter_map(|(nick, _)| {
+            let bond = bonds.to_remember(nick, proofs.get(nick), &me(nick))?;
+            Some((nick.clone(), bond))
+        })
+        .collect();
     let in_round: HashSet<String> = chosen.iter().map(|(nick, _)| nick.clone()).collect();
     // Where a channel can reach a chosen maker more directly, it gets ready before the first line goes.
     let ready: Vec<(String, C::Route)> = chosen
@@ -1057,10 +1093,7 @@ pub async fn run_taker_with<C: Channel>(
                             .maker_nicks()
                             .into_iter()
                             .map(|nick| UsedMaker {
-                                bond: bonds
-                                    .get(&nick)
-                                    .filter(|bond| bond.value > 0)
-                                    .map(|bond| bond.outpoint),
+                                bond: remembered.get(&nick).copied(),
                                 nick,
                             })
                             .collect();

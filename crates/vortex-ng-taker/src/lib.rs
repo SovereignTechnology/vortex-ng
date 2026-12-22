@@ -101,6 +101,23 @@ pub struct VerifiedBond {
     pub value: u64,
 }
 
+/// Why a `!tbond` proof does not count.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BondError {
+    /// It does not hold: a signature fails, or the chain has no such bond.
+    Refused(String),
+    /// The chain could not be asked, so nobody can say.
+    Unknown(String),
+}
+
+impl std::fmt::Display for BondError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BondError::Refused(why) | BondError::Unknown(why) => f.write_str(why),
+        }
+    }
+}
+
 /// Verify maker `maker_nick`'s `!tbond` proof to us, `taker_nick`, and value it, as JMP-0001 "Fidelity
 /// Bonds" specifies: both signatures verify, the UTXO is confirmed and pays the freeze script's P2WSH, the
 /// certificate has not expired at `height` (the tip, read once by the caller). The value counts from the time
@@ -113,12 +130,12 @@ pub fn verify_bond(
     height: u32,
     now: u64,
     params: BondValueParams,
-) -> Result<VerifiedBond, String> {
-    let proof = BondProof::from_base64(proof).map_err(|e| e.to_string())?;
+) -> Result<VerifiedBond, BondError> {
+    let proof = BondProof::from_base64(proof).map_err(|e| BondError::Refused(e.to_string()))?;
     proof
         .verify_signatures(&Secp256k1::verification_only(), taker_nick, maker_nick)
-        .map_err(|e| e.to_string())?;
-    let utxo = chain.utxo(&proof.outpoint)?;
+        .map_err(|e| BondError::Refused(e.to_string()))?;
+    let utxo = chain.utxo(&proof.outpoint).map_err(BondError::Unknown)?;
     let confirmations = utxo.as_ref().map_or(0, |u| u.confirmations);
     proof
         .check_utxo(
@@ -126,13 +143,13 @@ pub fn verify_bond(
             utxo.as_ref().map(|u| u.script_pubkey.as_script()),
             confirmations,
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| BondError::Refused(e.to_string()))?;
     let value = utxo.map_or(0, |u| u.value.to_sat());
     let confirmed_at = height
         .checked_add(1)
         .and_then(|h| h.checked_sub(confirmations))
-        .ok_or("more confirmations than blocks")?;
-    let time = chain.block_time(confirmed_at)?;
+        .ok_or_else(|| BondError::Unknown("more confirmations than blocks".into()))?;
+    let time = chain.block_time(confirmed_at).map_err(BondError::Unknown)?;
     Ok(VerifiedBond {
         outpoint: proof.outpoint,
         value: bond_value(
@@ -390,33 +407,34 @@ pub fn sweep_amount(
                 .ok_or_else(|| err(nick, "the sweep's amount is outside its offer"))
         })
     };
-    let too_little = || TakerError::Funds("too little to sweep once fees are paid".into());
-    // Fees grow with the amount: step down until the amount and its fees fit the budget, then up while a
-    // larger amount still fits (fees in whole satoshis can leave room).
-    let mut amount = budget.min(cfg.amount);
-    for _ in 0..64 {
-        let fee = fees(amount)?;
-        if amount.saturating_add(fee) <= budget {
-            break;
+    let fits = |amount: u64| -> Result<bool, TakerError> {
+        Ok(amount.saturating_add(fees(amount)?) <= budget)
+    };
+    // The largest amount that fits with its fees. Fees never fall as the amount grows, so everything up to it
+    // fits and nothing above it does: halve the range until one amount is left. Nothing below the largest
+    // least size is asked about, since an offer has no fee there.
+    let mut high = budget.min(cfg.amount);
+    let mut low = 0;
+    if let Some((nick, offer)) = chosen.iter().max_by_key(|(_, offer)| offer.minsize) {
+        low = offer.minsize;
+        if low > high || !fits(low)? {
+            return Err(err(nick, "the sweep's amount is outside its offer"));
         }
-        amount = budget.checked_sub(fee).ok_or_else(too_little)?;
     }
-    if amount.saturating_add(fees(amount)?) > budget {
-        return Err(TakerError::Internal(
-            "no sweep amount fits the makers' fees".into(),
+    while low < high {
+        let middle = high - (high - low) / 2;
+        if fits(middle)? {
+            low = middle;
+        } else {
+            high = middle - 1;
+        }
+    }
+    if low <= TAKER_DUST_SAT {
+        return Err(TakerError::Funds(
+            "too little to sweep once fees are paid".into(),
         ));
     }
-    for _ in 0..64 {
-        let next = budget.saturating_sub(fees(amount)?).min(cfg.amount);
-        if next <= amount || next.saturating_add(fees(next)?) > budget {
-            break;
-        }
-        amount = next;
-    }
-    if amount <= TAKER_DUST_SAT {
-        return Err(too_little());
-    }
-    Ok(amount)
+    Ok(low)
 }
 
 /// The least a sweep of `cfg.amount` over `taker_inputs` coins can send once its makers are chosen: the total
@@ -738,13 +756,13 @@ impl Taker {
     }
 
     /// Spend every input with no change output of ours, as joinmarket's sweep does: the round's amount is
-    /// worked out in [`Taker::start`] from the chosen makers' fees ([`sweep_amount`]), and `cfg.amount` is
-    /// only the most it may be: give the inputs' total, or the amount is held down and the rest goes to the
-    /// miners (refused, below). What is left over after the amount and the maker fees is the mining fee; a
-    /// maker bringing more than [`ASSUMED_MAKER_INPUTS`] inputs, which the estimate allowed for, is left out like
-    /// any whose `!ioauth` does not hold up; a fee left below half the target rate (or 1 sat/vB) is refused, and so
-    /// is one above what was priced at the fill (or twice the target), plus the fees of makers left out after
-    /// they were filled, as a bug. Makers see an ordinary round.
+    /// worked out in [`Taker::start`] from the chosen makers' fees ([`sweep_amount`]), and `cfg.amount` is only
+    /// the most it may be: give the inputs' total, or the amount is held down and the rest would go to the
+    /// miners, which `start` refuses. What is left over after the amount and the maker fees is the mining fee;
+    /// a maker bringing more than [`ASSUMED_MAKER_INPUTS`] inputs, which the estimate allowed for, is left out
+    /// like any whose `!ioauth` does not hold up; a fee left below half the target rate (or 1 sat/vB) is
+    /// refused, and so is one above what was priced at the fill plus the fees of makers left out after they
+    /// were filled, as a bug. Makers see an ordinary round.
     pub fn sweep(mut self) -> Taker {
         self.sweep = true;
         self
@@ -787,18 +805,39 @@ impl Taker {
         if chosen.len() < self.cfg.makers {
             return Err(TakerError::Funds("not enough suitable offers".into()));
         }
-        // A sweep's bound (`cfg.amount`), and the mining fee it priced for these makers.
-        let mut sweep_bound = (0, 0);
         if self.sweep {
             let total = self
                 .inputs
                 .iter()
                 .fold(0u64, |sum, (_, out)| sum.saturating_add(out.value.to_sat()));
-            sweep_bound = (
-                self.cfg.amount,
-                sweep_mining_estimate(&self.cfg, self.inputs.len(), chosen.len()),
-            );
+            let bound = self.cfg.amount;
             self.cfg.amount = sweep_amount(&self.cfg, self.inputs.len(), total, &chosen)?;
+            // What the miners get once the amount and the fees are paid: the estimate, and the few satoshis that
+            // fees in whole satoshis leave over. The contributions first: the amount and the fees can be more
+            // than our coins alone.
+            let (txfees, cjfees) =
+                chosen
+                    .iter()
+                    .fold((0u64, 0u64), |(txfees, cjfees), (_, offer)| {
+                        (
+                            txfees.saturating_add(offer.txfee),
+                            cjfees.saturating_add(offer.fee_for(self.cfg.amount).unwrap_or(0)),
+                        )
+                    });
+            self.sweep_mining = total
+                .saturating_add(txfees)
+                .saturating_sub(self.cfg.amount)
+                .saturating_sub(cjfees);
+            // An amount held down by its bound leaves the rest of the coins to the miners as well. Nobody priced
+            // that, so the round ends here, before any `!fill`.
+            let estimate = sweep_mining_estimate(&self.cfg, self.inputs.len(), chosen.len());
+            if self.cfg.amount == bound && self.sweep_mining > estimate {
+                return Err(TakerError::Internal(format!(
+                    "the sweep is held to {bound} sat, which would leave {} sat of mining fee where {estimate} \
+                     is the estimate",
+                    self.sweep_mining
+                )));
+            }
             // Makers check the committed coin against the amount they are sent, known only now: a coin worth
             // less than they accept is refused here, before any `!fill` goes out.
             let committed = self.podle.outpoint().ok().and_then(|committed| {
@@ -850,30 +889,6 @@ impl Taker {
             .makers
             .values()
             .fold(0u64, |sum, slot| sum.saturating_add(slot.cjfee));
-        if self.sweep {
-            let ours = self
-                .inputs
-                .iter()
-                .fold(0u64, |sum, (_, out)| sum.saturating_add(out.value.to_sat()));
-            let txfees = self
-                .makers
-                .values()
-                .fold(0u64, |sum, slot| sum.saturating_add(slot.offer.txfee));
-            // What the miners get once the amount and the fees are paid: the estimate plus the whole satoshis
-            // the fees left over. When the bound held the amount down, the rest would go to the miners too;
-            // that was never priced, so only the estimate counts and the build refuses the excess.
-            // The contributions first: the amount and the fees can be more than our coins alone.
-            let left = ours
-                .saturating_add(txfees)
-                .saturating_sub(self.cfg.amount)
-                .saturating_sub(self.filled_cjfees);
-            let (bound, estimate) = sweep_bound;
-            self.sweep_mining = if self.cfg.amount < bound {
-                left
-            } else {
-                left.min(estimate)
-            };
-        }
         Ok(out)
     }
 
@@ -1255,7 +1270,6 @@ impl Taker {
                     )
                 })?;
             let w = weight(outputs.len());
-            let target = fee_for(w);
             let floor =
                 (w * (self.cfg.fee_rate_sat_per_kwu / 2).max(MIN_RELAY_SAT_PER_KWU)).div_ceil(1000);
             if paid < floor {
@@ -1264,17 +1278,13 @@ impl Taker {
                      left, at least {floor} needed"
                 )));
             }
-            // Never more than the fee the sweep priced at the fill (or twice the target, when the makers brought
-            // fewer inputs than allowed for), plus the fees of makers left out since: anything more is a bug, and
-            // would go to the miners.
+            // Never more than the fee the sweep priced at the fill, plus the fees of makers left out since:
+            // anything more is a bug, and would go to the miners.
             let left_out = self.filled_cjfees.saturating_sub(fees_to_makers);
-            let ceiling = target
-                .saturating_mul(2)
-                .max(self.sweep_mining)
-                .saturating_add(left_out);
+            let ceiling = self.sweep_mining.saturating_add(left_out);
             if paid > ceiling {
                 return Err(TakerError::Internal(format!(
-                    "the sweep would pay {paid} sat of mining fee where {target} is the target"
+                    "the sweep would pay {paid} sat of mining fee where at most {ceiling} was priced"
                 )));
             }
         } else if taker_change > TAKER_DUST_SAT {

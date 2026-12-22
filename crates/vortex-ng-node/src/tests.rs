@@ -494,7 +494,7 @@ fn bond_lookups_are_bounded_and_only_for_candidates() {
     // Every nick a candidate: the cap holds.
     let all: HashSet<String> = proofs.keys().cloned().collect();
     let chain = CountingChain::default();
-    let bonds = verify_bonds(
+    let bonds = check_bonds(
         &proofs,
         &all,
         |_| "J5taker".into(),
@@ -502,13 +502,18 @@ fn bond_lookups_are_bounded_and_only_for_candidates() {
         1_800_000_000,
         &cfg,
     );
-    assert!(bonds.is_empty(), "no such UTXOs");
+    assert!(bonds.verified.is_empty(), "no such UTXOs");
+    assert_eq!(
+        bonds.refused.len(),
+        MAX_BOND_LOOKUPS,
+        "and the node said so"
+    );
     assert_eq!(chain.tips.load(SeqCst), 1, "the tip is read once");
     assert_eq!(chain.utxos.load(SeqCst), MAX_BOND_LOOKUPS);
     // A hundred candidates: a lookup for each of them and for nobody else.
     let some: HashSet<String> = all.iter().take(100).cloned().collect();
     let chain = CountingChain::default();
-    verify_bonds(
+    check_bonds(
         &proofs,
         &some,
         |_| "J5taker".into(),
@@ -519,7 +524,7 @@ fn bond_lookups_are_bounded_and_only_for_candidates() {
     assert_eq!(chain.utxos.load(SeqCst), 100);
     // No candidates: no lookups at all.
     let chain = CountingChain::default();
-    verify_bonds(
+    check_bonds(
         &proofs,
         &HashSet::new(),
         |_| "J5taker".into(),
@@ -528,6 +533,80 @@ fn bond_lookups_are_bounded_and_only_for_candidates() {
         &cfg,
     );
     assert_eq!(chain.utxos.load(SeqCst), 0);
+}
+
+/// A node with no coins, away (`None`) for its tip or for a coin.
+struct NoUtxos {
+    tip: Option<u32>,
+    utxo: Option<()>,
+}
+
+impl ChainLookup for NoUtxos {
+    fn utxo(&self, _: &OutPoint) -> Result<Option<Utxo>, String> {
+        self.utxo.map(|()| None).ok_or("the node is away".into())
+    }
+    fn tip_height(&self) -> Result<u32, String> {
+        self.tip.ok_or("the node is away".into())
+    }
+    fn block_time(&self, _: u32) -> Result<u32, String> {
+        Err("the node is away".into())
+    }
+}
+
+#[test]
+fn a_maker_is_remembered_by_a_bond_nobody_could_check_but_not_by_a_false_one() {
+    use vortex_ng_core::bitcoin::secp256k1::{Secp256k1, SecretKey};
+    use vortex_ng_core::bond::BondTemplate;
+    let secp = Secp256k1::new();
+    let key = SecretKey::from_slice(&[7; 32]).unwrap();
+    let outpoint = OutPoint {
+        txid: Txid::from_byte_array([7; 32]),
+        vout: 1,
+    };
+    let proof = BondTemplate::new(&secp, &key, outpoint, 1_893_456_000, 300)
+        .proof(&secp, "J5taker", "J5maker")
+        .to_base64()
+        .unwrap();
+    let proofs = HashMap::from([("J5maker".to_string(), proof)]);
+    let candidates: HashSet<String> = proofs.keys().cloned().collect();
+    let check = |chain: &NoUtxos| {
+        let us = |_: &str| "J5taker".to_string();
+        check_bonds(
+            &proofs,
+            &candidates,
+            us,
+            chain,
+            1_800_000_000,
+            &pit_config(),
+        )
+    };
+    let shown = proofs.get("J5maker");
+    // The node is away, for its tip or for the coin: the bond the maker claims.
+    for away in [
+        NoUtxos {
+            tip: None,
+            utxo: None,
+        },
+        NoUtxos {
+            tip: Some(300),
+            utxo: None,
+        },
+    ] {
+        let checked = check(&away);
+        assert_eq!(
+            checked.to_remember("J5maker", shown, "J5taker"),
+            Some(outpoint)
+        );
+        // No proof, or one made out to another taker, names no bond.
+        assert_eq!(checked.to_remember("J5maker", None, "J5taker"), None);
+        assert_eq!(checked.to_remember("J5maker", shown, "J5other"), None);
+    }
+    // The node has no such coin: the maker may have named somebody else's.
+    let checked = check(&NoUtxos {
+        tip: Some(300),
+        utxo: Some(()),
+    });
+    assert_eq!(checked.to_remember("J5maker", shown, "J5taker"), None);
 }
 
 #[tokio::test(flavor = "multi_thread")]
