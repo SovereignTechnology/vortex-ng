@@ -36,7 +36,7 @@ use vortex_ng_nostr::socks::Outbound;
 use vortex_ng_onion::wire::is_v3_onion;
 use vortex_ng_onion::{Directory, OnionChannel, OnionConfig, PeerPolicy, Serve};
 use vortex_ng_taker::{
-    ASSUMED_MAKER_INPUTS, Coin, DEFAULT_BONDLESS_ALLOWANCE, PODLE_MIN_CONFIRMATIONS,
+    ASSUMED_MAKER_INPUTS, BondError, Coin, DEFAULT_BONDLESS_ALLOWANCE, PODLE_MIN_CONFIRMATIONS,
     PODLE_MIN_PERCENT, TAKER_DUST_SAT, Taker, TakerConfig, TakerError, choose_coins,
     estimated_cost, least_sweep_amount, podle_for, verify_bond,
 };
@@ -668,7 +668,8 @@ pub(crate) fn orderbook(rest: &[String]) -> Result<(), Failure> {
             BondValueParams::default(),
         ) {
             Ok(bond) => bond.value.to_string(),
-            Err(_) => "invalid".into(),
+            Err(BondError::Refused(_)) => "invalid".into(),
+            Err(BondError::Unknown(_)) => "unverified".into(),
         }
     };
     println!(
@@ -1331,12 +1332,27 @@ impl RoundSteps for Steps<'_> {
 
 /// `vortex-ng coinjoin`: one CoinJoin as the taker.
 pub(crate) fn coinjoin(rest: &[String]) -> Result<(), Failure> {
-    coinjoin_round(rest).map(|_| ())
+    coinjoin_round(rest, None).map(|_| ())
 }
 
-/// One CoinJoin as the taker; returns our CoinJoin output when it went to this wallet (no `--destination`), and
-/// the makers that took part.
-fn coinjoin_round(rest: &[String]) -> Result<(Option<OutPoint>, Vec<UsedMaker>), Failure> {
+/// The round goes on only if it spends `coin`, the one the round before it in a mix paid: the wallet can hold
+/// others in the mixdepth, and a sweep of those alone would not carry the mix on.
+fn spends(inputs: &[(OutPoint, TxOut)], coin: &OutPoint) -> Result<(), Failure> {
+    if inputs.iter().any(|(outpoint, _)| outpoint == coin) {
+        return Ok(());
+    }
+    Err(failed(format!(
+        "{coin}, the coin of the round before, is not among the coins to spend now (another command on this wallet \
+         spent it or holds it?): nothing was sent"
+    )))
+}
+
+/// One CoinJoin as the taker, which must spend the coin `from`, if one is given; returns our CoinJoin output when
+/// it went to this wallet (no `--destination`), and the makers that took part.
+fn coinjoin_round(
+    rest: &[String],
+    from: Option<OutPoint>,
+) -> Result<(Option<OutPoint>, Vec<UsedMaker>), Failure> {
     let mut valued = COINJOIN_VALUED.to_vec();
     valued.extend(RPC_OPTIONS);
     valued.extend(lightning::OPTIONS);
@@ -1528,6 +1544,10 @@ fn coinjoin_round(rest: &[String]) -> Result<(Option<OutPoint>, Vec<UsedMaker>),
             (inputs, podle, None)
         }
     };
+    // Checked on the very inputs that are held, looked up again and spent below.
+    if let Some(coin) = &from {
+        spends(&inputs, coin)?;
+    }
 
     // The channel's node, asked now so that a wrong option stops the command before anything is held.
     let to_open = match opening {
@@ -2189,7 +2209,8 @@ pub(crate) fn mix(rest: &[String]) -> Result<(), Failure> {
         }
     }
     // Every maker and bond of this mix stays out of its later rounds, however long it runs: the ledger keeps one
-    // for a week from its last record, so the makers of earlier rounds are recorded again before each round.
+    // for a week from its last record, so the makers of earlier rounds are recorded again before each round, and
+    // once more after the last, for the week from there.
     let mut used_in_mix: Vec<UsedMaker> = Vec::new();
     let mut previous: Option<OutPoint> = None;
     for k in 0..rounds {
@@ -2238,7 +2259,7 @@ pub(crate) fn mix(rest: &[String]) -> Result<(), Failure> {
                     PODLE_MIN_CONFIRMATIONS.to_string(),
                 ]),
         );
-        let (ours, used) = coinjoin_round(&round).map_err(|e| match e {
+        let (ours, used) = coinjoin_round(&round, previous).map_err(|e| match e {
             Failure::Failed(why) => failed(format!(
                 "round {} of {rounds} (mixdepth {mixdepth}): {why}",
                 k + 1
@@ -2247,6 +2268,15 @@ pub(crate) fn mix(rest: &[String]) -> Result<(), Failure> {
         })?;
         used_in_mix.extend(used);
         if k + 1 == rounds {
+            // The mix itself is done, and each of these is in the ledger from its own round.
+            if let Err(e) =
+                avoid_log.record(&used_in_mix, unix_now().saturating_add(AVOID_FOR_SECS))
+            {
+                eprintln!(
+                    "vortex-ng: the mix's makers could not be kept out for a week from now ({e}): those of its \
+                     earlier rounds may be used again sooner."
+                );
+            }
             break;
         }
         let Some(coin) = ours else {
@@ -2276,6 +2306,22 @@ mod tests {
     use vortex_ng_nostr::nip11::RelayDocument;
 
     use super::*;
+
+    #[test]
+    fn a_round_of_a_mix_spends_the_coin_of_the_round_before() {
+        let coin = |byte: u8| OutPoint {
+            txid: Txid::from_byte_array([byte; 32]),
+            vout: 0,
+        };
+        let input = |byte: u8| (coin(byte), TxOut::NULL);
+        assert!(spends(&[input(1), input(2)], &coin(2)).is_ok());
+        // It was spent, and others are left in the mixdepth: the round does not go on with those.
+        let refused = spends(&[input(1), input(3)], &coin(2));
+        assert!(
+            matches!(&refused, Err(Failure::Failed(why)) if why.contains("the coin of the round before")),
+            "a sweep went on without the mix's coin"
+        );
+    }
 
     #[test]
     fn a_directory_given_twice_keeps_its_identity() {

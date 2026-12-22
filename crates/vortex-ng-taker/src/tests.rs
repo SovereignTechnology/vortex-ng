@@ -1363,6 +1363,53 @@ fn a_sweep_with_relative_fees_takes_the_largest_amount_that_fits() {
 }
 
 #[test]
+fn a_sweep_with_high_relative_fees_leaves_nothing_unpriced() {
+    // One coin and one tr0 maker: 42 + (1 + 3) * 230 + 3 * 172 = 1,478 wu, 3,695 sat. Fees of a percent and more
+    // are within the default limit for a small sweep (2,000 sat), and each step of a search that moves by the
+    // last fee overshoots there.
+    for (rate, makers) in [("0.1", 1), ("0.1", 2), ("0.03", 2), ("0.01", 2), ("0.3", 2)] {
+        for our_total in [30_000u64, 1_000_000, 987_654_321] {
+            let mut cfg = choice_cfg(our_total);
+            cfg.pit = Pit::Tr0;
+            let chosen: Vec<(String, Offer)> = sweep_offers(rate, 1_000)
+                .into_iter()
+                .take(makers)
+                .map(|(nick, offer)| {
+                    let wide = Offer {
+                        maxsize: u64::MAX,
+                        ..offer
+                    };
+                    (nick, wide)
+                })
+                .collect();
+            let amount = sweep_amount(&cfg, 1, our_total, &chosen).unwrap();
+            let budget = our_total + 100 * makers as u64 - sweep_mining_estimate(&cfg, 1, makers);
+            let fees = |a: u64| -> u64 { chosen.iter().map(|(_, o)| o.fee_for(a).unwrap()).sum() };
+            let left = budget - amount - fees(amount);
+            assert!(
+                left <= makers as u64,
+                "{rate} x{makers} of {our_total}: {left} sat unpriced"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_sweep_asks_no_offer_for_a_fee_below_its_least_size() {
+    // The largest amount, about 992,900 sat, is just inside the offers; half of it, say, is not.
+    let mut cfg = choice_cfg(1_000_000);
+    cfg.pit = Pit::Tr0;
+    let amount = sweep_amount(&cfg, 1, 1_000_000, &sweep_offers("0.0005", 990_000)).unwrap();
+    assert!((990_000..1_000_000).contains(&amount), "{amount}");
+    // What is left once the fees are paid does not reach the least size: the maker is named.
+    let refused = sweep_amount(&cfg, 1, 1_000_000, &sweep_offers("0.0005", 999_000));
+    assert!(
+        matches!(&refused, Err(TakerError::Maker(_, why)) if why.contains("outside its offer")),
+        "{refused:?}"
+    );
+}
+
+#[test]
 fn a_sweep_never_goes_above_the_bound_its_offers_were_chosen_for() {
     let mut cfg = choice_cfg(400_000);
     cfg.pit = Pit::Tr0;
@@ -1583,12 +1630,18 @@ fn sweep_round_priced(
 
 #[test]
 fn a_sweep_held_below_its_coins_is_refused_rather_than_paid_to_the_miners() {
-    // Held to 400,000 sat out of 600,000, nearly 200,000 would be left as mining fee: the build refuses.
-    let refused = sweep_round(Pit::Tr0, 400_000);
-    assert!(
-        matches!(&refused, Err(TakerError::Internal(why)) if why.contains("mining fee")),
-        "{refused:?}"
-    );
+    // Held to 400,000 sat out of 600,000, nearly 200,000 would be left as mining fee: refused, before any `!fill`.
+    // So is a hundred satoshis too many: with 600,000 + 200 - 6,280 - 1,000 = 592,920 sat to send, a bound of
+    // 592,820 leaves them.
+    for bound in [400_000, 592_820] {
+        let refused = sweep_round(Pit::Tr0, bound);
+        assert!(
+            matches!(&refused, Err(TakerError::Internal(why)) if why.contains("the sweep is held to")),
+            "{bound}: {refused:?}"
+        );
+    }
+    // Held to just what it can send, nothing is left over.
+    assert!(sweep_round(Pit::Tr0, 592_920).is_ok());
     // With the coin's whole value as the bound, the same round goes through.
     let tx = sweep_round(Pit::Tr0, 600_000).unwrap();
     assert_eq!(tx.output.len(), 5);

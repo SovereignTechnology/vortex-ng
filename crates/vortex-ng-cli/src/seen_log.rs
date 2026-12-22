@@ -13,7 +13,6 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use vortex_ng_core::bitcoin::hex::{DisplayHex, FromHex};
@@ -65,26 +64,7 @@ fn parse(line: &str) -> Option<(Seen, [u8; 32])> {
         .map(|commitment| (seen, commitment))
 }
 
-/// Write `text` to `fresh`, durably, and put it in `path`'s place: the new file, open to append.
-fn replace(fresh: &Path, path: &Path, text: &str) -> std::io::Result<File> {
-    // A new file, never one already there (nor where a link there points).
-    match std::fs::remove_file(fresh) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
-        _ => {}
-    }
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(fresh)?;
-    file.write_all(text.as_bytes())?;
-    file.sync_all()?;
-    std::fs::rename(fresh, path)?;
-    sync_dir(path)?;
-    crate::files::open_plain(path, OpenOptions::new().append(true))
-}
-
-/// Make a new or renamed file's directory entry durable.
+/// Make a new file's directory entry durable.
 fn sync_dir(path: &Path) -> std::io::Result<()> {
     match path.parent() {
         Some(dir) if !dir.as_os_str().is_empty() => File::open(dir)?.sync_all(),
@@ -194,14 +174,13 @@ impl CommitmentKeeper for SeenLog {
     }
 
     fn rewrite(&mut self, remembered: &[(Seen, [u8; 32])]) -> Result<(), String> {
-        let mut fresh = self.path.as_os_str().to_owned();
-        fresh.push(".new");
-        let fresh = PathBuf::from(fresh);
         let mut text = String::with_capacity(remembered.len() * 67);
         for (seen, commitment) in remembered {
             text.push_str(&line(*seen, commitment));
         }
-        match replace(&fresh, &self.path, &text) {
+        let replaced = crate::files::replace(&self.path, &text)
+            .and_then(|()| crate::files::open_plain(&self.path, OpenOptions::new().append(true)));
+        match replaced {
             Ok(file) => {
                 self.file = file;
                 self.size = text.len() as u64;
@@ -211,7 +190,6 @@ impl CommitmentKeeper for SeenLog {
             }
             Err(e) => {
                 // The old file stands, with the old handle; try again after a good many more lines.
-                let _ = std::fs::remove_file(&fresh);
                 self.rewrite_at = self.lines + MAX_COMMITMENTS;
                 Err(format!("{}: {e}", self.path.display()))
             }
