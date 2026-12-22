@@ -168,6 +168,8 @@ pub struct Lnd {
     address: String,
     tls: Arc<ClientConfig>,
     macaroon: Zeroizing<String>,
+    /// How long the node may keep a read or a write waiting: [`IO_TIMEOUT`].
+    io_timeout: Duration,
 }
 
 impl std::fmt::Debug for Lnd {
@@ -218,12 +220,14 @@ impl Lnd {
             address: address.to_string(),
             tls: Arc::new(tls),
             macaroon: hex,
+            io_timeout: IO_TIMEOUT,
         })
     }
 
     /// A TLS connection to the node with `request` sent on it, and a second handle to its socket, so that
-    /// whoever holds that can end a connection another thread reads from. `read_timeout` none: the reader
-    /// waits as long as the node stays silent (a stream of updates).
+    /// whoever holds that can end a connection another thread reads from. `read_timeout` is for the answer; none:
+    /// the reader waits as long as the node stays silent (a stream of updates). Until the request is sent, a node
+    /// that says nothing (writing it reads the TLS handshake too) is given up after the usual time either way.
     pub(crate) fn send(
         &self,
         method: &str,
@@ -239,8 +243,8 @@ impl Lnd {
             .ok_or_else(|| fail(format!("{}: no address", self.address)))?;
         let tcp = TcpStream::connect_timeout(&to, CONNECT_TIMEOUT)
             .map_err(|e| fail(format!("{}: {e}", self.address)))?;
-        tcp.set_read_timeout(read_timeout).map_err(fail)?;
-        tcp.set_write_timeout(Some(IO_TIMEOUT)).map_err(fail)?;
+        tcp.set_read_timeout(Some(self.io_timeout)).map_err(fail)?;
+        tcp.set_write_timeout(Some(self.io_timeout)).map_err(fail)?;
         let handle = tcp.try_clone().map_err(fail)?;
         // The name is not what is checked (the certificate is), and this one tells a watcher nothing.
         let name = ServerName::try_from("localhost").map_err(fail)?;
@@ -259,6 +263,7 @@ impl Lnd {
             .and_then(|()| stream.write_all(body.as_bytes()))
             .and_then(|()| stream.flush())
             .map_err(|e| fail(format!("{}: {e}", self.address)))?;
+        stream.sock.set_read_timeout(read_timeout).map_err(fail)?;
         Ok((stream, handle))
     }
 
@@ -268,7 +273,7 @@ impl Lnd {
         path: &str,
         body: Option<&Value>,
     ) -> Result<Value, LndError> {
-        let (mut stream, _) = self.send(method, path, body, Some(IO_TIMEOUT))?;
+        let (mut stream, _) = self.send(method, path, body, Some(self.io_timeout))?;
 
         let mut raw = Vec::new();
         let mut chunk = [0u8; 16 * 1024];
@@ -1204,5 +1209,32 @@ mod tests {
             assert!(error.0.contains(why), "{mode:o}: {error}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_node_silent_in_the_tls_handshake_is_given_up_also_by_a_stream() {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let algorithms = provider.signature_verification_algorithms;
+        let cert = CertificateDer::from(vec![0]);
+        let tls = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(Pinned { cert, algorithms }))
+            .with_no_client_auth();
+        // Takes the connection (the kernel does) and never says a word.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let lnd = Lnd {
+            address: silent.local_addr().unwrap().to_string(),
+            tls: Arc::new(tls),
+            macaroon: Zeroizing::new(String::new()),
+            io_timeout: Duration::from_millis(200),
+        };
+        // On a thread of its own, so that waiting for ever fails this test instead of hanging it.
+        let (done, answer) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(lnd.send("POST", "/v1/channels/stream", None, None).is_err());
+        });
+        assert!(answer.recv_timeout(Duration::from_secs(20)).unwrap());
     }
 }

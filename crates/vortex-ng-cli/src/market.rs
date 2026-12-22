@@ -12,7 +12,7 @@ use vortex_ng_channel::Channel;
 use vortex_ng_channel::set::{ChannelSet, DynChannel};
 use vortex_ng_core::bitcoin::consensus::encode::serialize_hex;
 use vortex_ng_core::bitcoin::secp256k1::PublicKey;
-use vortex_ng_core::bitcoin::{Address, Network, OutPoint, ScriptBuf, Transaction, TxOut, Txid};
+use vortex_ng_core::bitcoin::{Address, Network, OutPoint, Script, ScriptBuf, Transaction, TxOut};
 use vortex_ng_core::bond::BondValueParams;
 use vortex_ng_core::lnclose::CloseEvidence;
 use vortex_ng_core::nick::NickIdentity;
@@ -131,7 +131,8 @@ const RPC_IN_WARMUP: i32 = -28;
 
 /// Ask the node something at a round's end, through a restart of it: one that does not answer, or is still starting,
 /// is logged in to again (a restarted node has a new cookie) and asked once more, until `until`. Any answer it gives
-/// is final. `log_in` is `None` when it cannot be reached yet: then the old login is tried on.
+/// is final. `log_in` is `None` when it cannot be reached yet: then the old login is tried on. Nothing is asked again
+/// once `until` has passed: what is asked may be a broadcast, and the coins are only held until then.
 fn ask_through_restart<T>(
     chain: &mut CoreRpc,
     log_in: impl Fn() -> Option<CoreRpc>,
@@ -160,6 +161,10 @@ fn ask_through_restart<T>(
         std::thread::sleep(ASK_AGAIN);
         if let Some(fresh) = log_in() {
             *chain = fresh;
+        }
+        // The login may have taken its time too.
+        if Instant::now() >= until {
+            return Err(away);
         }
     }
 }
@@ -1168,6 +1173,18 @@ fn channel_words(request: &OpenRequest) -> String {
     )
 }
 
+/// Where `tx` pays `script`.
+fn funding_at(tx: &Transaction, script: &Script) -> Option<OutPoint> {
+    let vout = tx
+        .output
+        .iter()
+        .position(|out| out.script_pubkey == *script)?;
+    Some(OutPoint {
+        txid: tx.compute_txid(),
+        vout: u32::try_from(vout).ok()?,
+    })
+}
+
 /// The channel a round opens, from the node's open until the round's transaction is out. Until
 /// [`Opening::sending`] nothing can have been broadcast, so however the command ends, dropping this lets the
 /// channel go: cancelled before the peer signed, abandoned after. From then on it is never let go, since the
@@ -1193,21 +1210,33 @@ impl Opening {
     /// Have the peer sign for the round's transaction: only once it has may the taker sign.
     fn verify(&mut self, tx: &Transaction, prevouts: &[TxOut]) -> Result<(), String> {
         let open = self.channel()?;
+        if let Some(at) = funding_at(tx, open.funding_script()) {
+            // Killed from here on, the command cannot let the channel go, and the node may hold it before this
+            // command hears of it: so whoever stops the command knows by now where to look, and what to do.
+            println!(
+                "Asking the channel's peer to sign for {at}. If this command is stopped before it says \
+                 \"Broadcasting\" and the LND node lists a pending channel there, abandon that channel."
+            );
+        }
         open.verify(tx, prevouts).map_err(|e| e.to_string())?;
         if let Some(funding) = open.funding() {
-            // Killed from here on, the command cannot let the channel go: whoever stops it knows what to do.
-            println!(
-                "The channel is pending at {funding}: its peer has signed. If this command is stopped before it \
-                 says \"Broadcasting\", abandon that channel on the LND node."
-            );
+            println!("The channel is pending at {funding}: its peer has signed.");
         }
         Ok(())
     }
 
-    /// The round's transaction `txid` is about to be broadcast: from here the channel stays, whatever happens.
-    fn sending(&mut self, txid: Txid) {
+    /// The round's transaction `tx` is about to be broadcast: from here the channel stays, whatever happens.
+    fn sending(&mut self, tx: &Transaction) {
         if self.open.is_some() {
-            println!("Broadcasting {txid}: from here the channel is not to be abandoned.");
+            // The channel waits for this very transaction, and only this command has it whole: killed before the
+            // node takes it, the command must have left it somewhere.
+            println!(
+                "Broadcasting {}: from here the channel is not to be abandoned. The signed transaction, to send \
+                 by hand (`bitcoin-cli sendrawtransaction`) if this command is stopped and the node does not \
+                 have it: {}",
+                tx.compute_txid(),
+                serialize_hex(tx)
+            );
         }
         self.sending = true;
     }
@@ -1925,7 +1954,7 @@ fn coinjoin_round(
     // by itself, and the node's lease is kept (a day, or past the mempool's expiry). If the node does not
     // take the longer lease, the one it has runs on, and it may offer the coins again sooner. A channel the
     // round funds stays on its node for the same reason.
-    pending.sending(tx.compute_txid());
+    pending.sending(&tx);
     let broadcast = ask_through_restart(&mut chain, log_in_again, ask_until, |chain| {
         chain.broadcast(&tx)
     });
@@ -1944,11 +1973,9 @@ fn coinjoin_round(
     }
     let txid = broadcast.map_err(|e| {
         if opens_channel {
-            // The channel waits for this very transaction, and only this command has it whole.
             eprintln!(
-                "vortex-ng: the round's signed transaction, to send by hand (`bitcoin-cli sendrawtransaction`) \
-                 if the node has not taken it: {}",
-                serialize_hex(&tx)
+                "vortex-ng: the channel waits for the round's signed transaction (printed above): send it by hand \
+                 if the node has not taken it."
             );
         }
         failed(e)
@@ -2338,7 +2365,6 @@ mod tests {
     use vortex_ng_core::bitcoin::blockdata::constants::genesis_block;
     use vortex_ng_core::bitcoin::hashes::Hash;
     use vortex_ng_core::bitcoin::{BlockHash, Txid};
-    use vortex_ng_core::bitcoin::{Script, TxOut};
     use vortex_ng_ln::funding::FundingError;
     use vortex_ng_nostr::nip11::RelayDocument;
 
@@ -2473,7 +2499,7 @@ mod tests {
         assert!(
             after(true, &|pending| {
                 pending.verify(&tx, &[]).unwrap();
-                pending.sending(tx.compute_txid());
+                pending.sending(&tx);
             })
             .is_empty()
         );
@@ -2481,7 +2507,7 @@ mod tests {
         assert!(
             after(true, &|pending| {
                 pending.verify(&tx, &[]).unwrap();
-                pending.sending(tx.compute_txid());
+                pending.sending(&tx);
                 let funding = OutPoint {
                     txid: tx.compute_txid(),
                     vout: 0,
@@ -2597,6 +2623,29 @@ mod tests {
             |chain| chain.utxo(&coin),
         );
         assert!(matches!(gone, Err(ChainError::Transport(_))), "{gone:?}");
+        // Nor is it asked again when the login took until then, though that is when it came back: what is asked may
+        // be a broadcast.
+        let node = RestartingNode::start(1, false);
+        let MixNode {
+            mut chain, connect, ..
+        } = node.mix_node(Duration::from_secs(20));
+        assert!(chain.utxo(&coin).is_ok());
+        let asked = AtomicUsize::new(0);
+        let until = Instant::now() + ASK_AGAIN + Duration::from_secs(1);
+        let late = ask_through_restart(
+            &mut chain,
+            || {
+                std::thread::sleep(until.saturating_duration_since(Instant::now()));
+                connect().ok()
+            },
+            until,
+            |chain| {
+                asked.fetch_add(1, Ordering::SeqCst);
+                chain.utxo(&coin)
+            },
+        );
+        assert!(matches!(late, Err(ChainError::Transport(_))), "{late:?}");
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
     }
 
     #[test]

@@ -5,6 +5,7 @@ CoinJoin output. A gets a macaroon baked with the calls the README names for `--
 
 Usage (tools/lnd-itest/run.sh): open.py <empty work directory>, with bitcoind, lnd and lncli on PATH.
 """
+import json
 import os
 import subprocess
 import sys
@@ -38,7 +39,6 @@ def main():
         procs.append(b.proc)
         macaroon = f"{root}/open.macaroon"
         a.bake(macaroon, OPEN_PERMISSIONS)
-        lncli = lambda node: " ".join(node.command())  # noqa: E731 (paths here have no spaces)
         env = {
             "VORTEX_NG_REGTEST_RPC": f"http://127.0.0.1:{drive.CORE_RPC}",
             "VORTEX_NG_REGTEST_COOKIE": core.cookie,
@@ -46,8 +46,9 @@ def main():
             "VORTEX_NG_LND_CERT": f"{a.dir}/tls.cert",
             "VORTEX_NG_LND_MACAROON": macaroon,
             "VORTEX_NG_OPEN_PEER": f"{b.pub}@127.0.0.1:{b.p2p}",
-            "VORTEX_NG_LNCLI_A": lncli(a),
-            "VORTEX_NG_LNCLI_B": lncli(b),
+            # lncli for each node, as a JSON list (a path may hold a space).
+            "VORTEX_NG_LNCLI_A": json.dumps(a.command()),
+            "VORTEX_NG_LNCLI_B": json.dumps(b.command()),
         }
         test = subprocess.run(
             ["cargo", "test", "--locked", "-p", "vortex-ng-cli", "--test", "regtest_open", "--", "--nocapture"],

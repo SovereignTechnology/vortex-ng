@@ -189,10 +189,11 @@ paid with this wallet's coins (ADR 0004). Once this command is on its channels t
 names the output; the round runs; after every maker has signed, the node gets the unsigned transaction, and
 only once the peer has signed the channel's first commitment does the taker sign. If the round fails before
 the broadcast, the command lets the channel go: cancelled before the peer signed, abandoned after. If you stop
-it yourself (Ctrl-C) it cannot: it names the pending channel once the peer has signed, and until it says
-`Broadcasting` that channel is safe to abandon by hand. From then on the transaction may be out, even if the
-broadcast call fails, so the channel stays pending on the node and the command says so: abandoned while its
-transaction can still confirm, a channel's coins are lost. The peer waits eight minutes for the whole round, so
+it yourself (Ctrl-C) it cannot: it names the channel's outpoint before it asks the peer to sign, and until it
+says `Broadcasting` a channel pending there is safe to abandon by hand. From then on the transaction may be out,
+even if the broadcast call fails, so the channel stays pending on the node and the command says so: abandoned
+while its transaction can still confirm, a channel's coins are lost. The signed transaction is printed before it
+is broadcast, to send by hand if the node never took it. The peer waits eight minutes for the whole round, so
 `--wait` is at most 120. The Bitcoin node (`--rpc-url`) sees the signed transaction before the channel is past
 letting go, so it must be your own, over loopback or a tunnel: one that kept the transaction, called it refused
 and sent it later would lose you the channel's coins.

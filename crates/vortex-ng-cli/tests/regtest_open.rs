@@ -27,6 +27,7 @@ use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 use vortex_ng_chain::{Auth, CoreRpc};
+use vortex_ng_core::bitcoin::consensus::encode::serialize_hex;
 use vortex_ng_core::bitcoin::hashes::Hash;
 use vortex_ng_core::bitcoin::secp256k1::PublicKey;
 use vortex_ng_core::bitcoin::{
@@ -71,16 +72,20 @@ fn vortex(args: &[&str]) -> Output {
     output
 }
 
-/// `lncli` on one node, as open.py names it in `var`; its answer as text.
-fn lncli(var: &str, args: &[&str]) -> String {
-    let command = std::env::var(var).unwrap();
-    let mut parts = command.split_whitespace();
-    let output = Command::new(parts.next().unwrap())
-        .args(parts)
+/// `lncli` with `args` on one node, which open.py names in `var` as a JSON list.
+fn run_lncli(var: &str, args: &[&str]) -> Output {
+    let command: Vec<String> = serde_json::from_str(&std::env::var(var).unwrap()).unwrap();
+    Command::new(&command[0])
+        .args(&command[1..])
         .args(args)
         .stdin(Stdio::null())
         .output()
-        .unwrap();
+        .unwrap()
+}
+
+/// `lncli` with `args` on one node; its answer as text.
+fn lncli(var: &str, args: &[&str]) -> String {
+    let output = run_lncli(var, args);
     assert!(
         output.status.success(),
         "lncli {args:?}: {}",
@@ -220,7 +225,7 @@ async fn a_round_funds_a_channel_with_the_takers_own_output() {
     std::fs::create_dir(&dir).unwrap();
     let file = |name: &str| dir.join(name).to_str().unwrap().to_string();
     let password = file("password");
-    std::fs::write(&password, "a regtest password").unwrap();
+    std::fs::write(&password, format!("{:016x}", random_u64())).unwrap();
     std::fs::set_permissions(&password, std::fs::Permissions::from_mode(0o600)).unwrap();
     let new_wallet = |wallet: &str| {
         vortex(&[
@@ -353,8 +358,25 @@ async fn a_round_funds_a_channel_with_the_takers_own_output() {
     // A private taproot channel, funded in a tr0 round.
     let output = round("tr0", "2", &[]);
     assert!(output.status.success(), "{}", shown(&output));
-    let (txid, vout) = funded(&String::from_utf8_lossy(&output.stdout));
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let (txid, vout) = funded(&stdout);
     let tx = rpc.raw_transaction(&txid).unwrap().unwrap();
+    // Whatever stops the command, it has said by then what the operator needs: the channel's outpoint before the peer
+    // is asked to sign, and the signed transaction before it is broadcast.
+    let said = |text: String| {
+        stdout
+            .find(&text)
+            .unwrap_or_else(|| panic!("not said: {text}\n{stdout}"))
+    };
+    let asked = said(format!("peer to sign for {txid}:{vout}."));
+    let signed = said(format!("The channel is pending at {txid}:{vout}"));
+    let sending = said(format!("Broadcasting {txid}"));
+    let whole = said(serialize_hex(&tx));
+    let sent = said(format!("Broadcast {txid}"));
+    assert!(
+        asked < signed && signed < sending && sending < whole && whole < sent,
+        "{stdout}"
+    );
     let equal: Vec<_> = tx
         .output
         .iter()
@@ -522,16 +544,15 @@ async fn a_round_funds_a_channel_with_the_takers_own_output() {
 
     // What LND says when it is told to abandon a channel it does not hold: letting an open go after a verify that
     // failed takes these words for "nothing is pending".
-    let unknown = Command::new("sh")
-        .arg("-c")
-        .arg(format!(
-            "{} abandonchannel --i_know_what_i_am_doing {} 0",
-            std::env::var("VORTEX_NG_LNCLI_A").unwrap(),
-            Txid::from_byte_array([9; 32])
-        ))
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
+    let unknown = run_lncli(
+        "VORTEX_NG_LNCLI_A",
+        &[
+            "abandonchannel",
+            "--i_know_what_i_am_doing",
+            &Txid::from_byte_array([9; 32]).to_string(),
+            "0",
+        ],
+    );
     assert!(!unknown.status.success(), "{}", shown(&unknown));
     assert!(
         shown(&unknown).contains("unable to find closed channel summary"),
