@@ -33,7 +33,8 @@ def main():
         core.call("generatetoaddress", 1, drive.NOBODY)
         a = drive.Lnd(root, "a", core, 0, TAPROOT)
         procs.append(a.proc)
-        b = drive.Lnd(root, "b", core, 1, TAPROOT)
+        # LND's default, and what most peers have: B refuses an open while it holds one pending.
+        b = drive.Lnd(root, "b", core, 1, TAPROOT, max_pending=1)
         procs.append(b.proc)
         macaroon = f"{root}/open.macaroon"
         a.bake(macaroon, OPEN_PERMISSIONS)
