@@ -937,6 +937,13 @@ pub(crate) fn balance(rest: &[String]) -> Result<(), Failure> {
     Ok(())
 }
 
+/// `--min-confirmations`: a round spends only coins of this wallet at least this deep. A mix round asks five, the
+/// depth makers want of a commitment, so none of its inputs is shallower, a payment that arrived meanwhile included.
+fn least_confirmations(args: &Args) -> Result<u32, Failure> {
+    args.number("min-confirmations", 1, 1..=1000)
+        .map_err(Failure::Usage)
+}
+
 /// The confirmed coins of `mixdepth` a round may spend: none another command holds, and with `--from-closes`
 /// only those a channel close paid the wallet.
 fn spendable_coins(
@@ -961,11 +968,7 @@ fn spendable_coins(
         }
     }
     let mut candidates = mature;
-    // `--min-confirmations`: only coins at least this deep. A mix round asks five, the depth makers want of a
-    // commitment, so none of its inputs is shallower, a payment that arrived meanwhile included.
-    let least = args
-        .number("min-confirmations", 1, 1..=1000)
-        .map_err(Failure::Usage)?;
+    let least = least_confirmations(args)?;
     candidates.retain(|(coin, _)| coin.confirmations >= least);
     if args.flag("from-closes") {
         // Only coins a channel close paid the wallet: they are not merged with coins of another history.
@@ -1142,6 +1145,12 @@ fn coinjoin_round(
         if args.get("mixdepth").is_none() {
             return Err(usage(
                 "`--from-lnd` needs `--mixdepth`: the mixdepth whose coin the makers will see",
+            ));
+        }
+        if args.get("min-confirmations").is_some() {
+            return Err(usage(
+                "`--min-confirmations` is about this wallet's coins, `--from-lnd` spends the node's: one or the \
+                 other",
             ));
         }
     } else if args.flag("merge-closes")
@@ -1462,15 +1471,21 @@ fn coinjoin_round(
     // on this wallet whose hold has ended, or on the LND path by the node itself (its sweeper, say). Its lease
     // keeps the node from picking them from now on, but does not show they were unspent when it was taken. So
     // each coin the round spends, and the coin committed to, must still be unspent, as chosen; the node's
-    // mempool counts.
+    // mempool counts. And as deep as asked: a reorganised chain can have taken blocks from above it.
+    let least = least_confirmations(&args)?;
     for (outpoint, txout) in inputs.iter().chain(committed.iter()) {
         let still = chain.utxo(outpoint).map_err(failed);
         let unspent = matches!(&still, Ok(Some(utxo))
             if utxo.value == txout.value && utxo.script_pubkey == txout.script_pubkey);
-        if !unspent {
+        let deep = matches!(&still, Ok(Some(utxo)) if utxo.confirmations >= least);
+        if !(unspent && deep) {
             let _ = claims.release(&claimed);
             return Err(match still {
                 Err(e) => e,
+                _ if unspent => failed(format!(
+                    "coin {outpoint} is no longer {least} confirmation(s) deep (the chain reorganised): nothing \
+                     was sent"
+                )),
                 _ => failed(format!(
                     "coin {outpoint} was spent since it was chosen: nothing was sent"
                 )),
@@ -1654,7 +1669,7 @@ const MIX_POLL: Duration = Duration::from_secs(10);
 /// The longest a mix waits for a round's coin to reach the confirmations the next round needs (a day of blocks,
 /// for a transaction with a low fee), or for a node that does not answer.
 const MIX_WAIT_LIMIT: Duration = Duration::from_secs(24 * 3600);
-/// Times a mix syncs the wallet for a round before it takes the node's error for its answer.
+/// Times in a row that a node which was there all along may fail a mix's wallet sync before the mix stops.
 const MIX_SYNCS: u32 = 3;
 /// How often a mix that waits says so.
 const MIX_TELL: Duration = Duration::from_secs(30 * 60);
@@ -1689,9 +1704,9 @@ struct MixNode<C> {
 }
 
 impl<C: Fn() -> Result<CoreRpc, Failure>> MixNode<C> {
-    /// Wait until the node answers, logged in to again. One that is away for longer than the limit, or a login
-    /// that cannot be tried at all, stops the mix.
-    fn back(&mut self) -> Result<(), Failure> {
+    /// Wait until the node answers, logged in to again; whether it had to be waited for. One that is away for
+    /// longer than the limit, or a login that cannot be tried at all, stops the mix.
+    fn back(&mut self) -> Result<bool, Failure> {
         let started = Instant::now();
         let mut told: Option<Instant> = None;
         loop {
@@ -1701,7 +1716,7 @@ impl<C: Fn() -> Result<CoreRpc, Failure>> MixNode<C> {
                     if told.is_some() {
                         println!("The node answers again.");
                     }
-                    return Ok(());
+                    return Ok(told.is_some());
                 }
                 Err(Failure::Failed(why)) => why,
                 Err(usage) => return Err(usage),
@@ -1721,22 +1736,21 @@ impl<C: Fn() -> Result<CoreRpc, Failure>> MixNode<C> {
     }
 
     /// Bring `wallet` up to the node's tip. A node that goes away meanwhile is waited for ([`MixNode::back`]), and
-    /// the sync goes on from the blocks it got to. One that answers and still fails it (its old blocks pruned,
-    /// say) stops the mix.
+    /// the sync goes on from the blocks it got to, however often that happens. One that is there and still fails it
+    /// (its old blocks pruned, say) stops the mix.
     fn sync(&mut self, wallet: &mut PitWallet, birthday: u32) -> Result<u32, Failure> {
-        let mut syncs = 1;
+        let mut failures = 0;
         loop {
-            match wallet.sync(&self.chain, birthday) {
-                Err(WalletError::Source(why)) if syncs < MIX_SYNCS => {
-                    println!(
-                        "The node failed while the wallet was read from it ({why}): trying again."
-                    );
-                    syncs += 1;
-                    std::thread::sleep(self.poll);
-                    self.back()?;
-                }
+            let why = match wallet.sync(&self.chain, birthday) {
+                Err(WalletError::Source(why)) => why,
                 done => return done.map_err(failed),
+            };
+            std::thread::sleep(self.poll);
+            failures = if self.back()? { 0 } else { failures + 1 };
+            if failures == MIX_SYNCS {
+                return Err(failed(WalletError::Source(why)));
             }
+            println!("The node failed while the wallet was read from it ({why}): trying again.");
         }
     }
 
@@ -2248,6 +2262,63 @@ mod tests {
             panic!("a block came from nowhere")
         };
         assert!(why.contains("block source"), "{why}");
+    }
+
+    #[test]
+    fn only_a_node_that_is_there_and_fails_stops_a_mixs_sync() {
+        use std::cell::Cell;
+        let words = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+        let seed = vortex_ng_wallet::Seed::from_mnemonic(words, "", Network::Regtest).unwrap();
+        // Logged in to, and gone again before it is asked for anything.
+        let gone = || {
+            // Nothing listens on port 1.
+            let auth = Auth::UserPass("user".into(), "password".into());
+            CoreRpc::new("http://127.0.0.1:1", &auth, Duration::from_secs(5)).unwrap()
+        };
+        let node = RestartingNode::start(0, false);
+        let real = node.mix_node(Duration::from_secs(20)).connect;
+        let logins = Cell::new(0);
+        let mix = |outages: bool| {
+            logins.set(0);
+            let mut waiting = MixNode {
+                chain: gone(),
+                connect: || {
+                    logins.set(logins.get() + 1);
+                    match logins.get() {
+                        n if outages && n % 2 == 1 => Err(failed("away")),
+                        n if outages && n > 2 * MIX_SYNCS + 2 => real(),
+                        _ => Ok(gone()),
+                    }
+                },
+                poll: Duration::from_millis(5),
+                limit: Duration::from_secs(20),
+            };
+            let synced = waiting.sync(&mut PitWallet::new(&seed, Pit::Sw0).unwrap(), 201);
+            (synced, logins.get())
+        };
+        // More outages than failures allowed, each waited for: the sync still gets there.
+        assert!(matches!(mix(true), (Ok(_), n) if n == 2 * MIX_SYNCS + 4));
+        // With the node there each time it is looked for, it stops.
+        assert!(matches!(mix(false), (Err(Failure::Failed(_)), MIX_SYNCS)));
+    }
+
+    #[test]
+    fn a_depth_asked_for_is_never_ignored() {
+        let given = [
+            "--from-lnd",
+            "--mixdepth",
+            "0",
+            "--amount",
+            "100000",
+            "--min-confirmations",
+            "6",
+        ]
+        .map(String::from);
+        let refused = coinjoin_round(&given, None);
+        assert!(
+            matches!(&refused, Err(Failure::Usage(why)) if why.contains("`--min-confirmations`")),
+            "the node's coins were taken at any depth"
+        );
     }
 
     #[test]
