@@ -2829,6 +2829,7 @@ mod tests {
     #[test]
     fn only_a_node_that_is_there_and_fails_stops_a_mixs_sync() {
         use std::cell::Cell;
+        // The BIP84 test mnemonic (a public test vector, not anyone's wallet).
         let words = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
         let seed = vortex_ng_wallet::Seed::from_mnemonic(words, "", Network::Regtest).unwrap();
         // Logged in to, and gone again before it is asked for anything.
