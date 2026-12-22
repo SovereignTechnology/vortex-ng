@@ -154,16 +154,16 @@ out when the makers are known. `mix --rounds <n>` does <n> sweeps in a row, mixd
 five confirmations makers ask of a commitment, and every later round a random gap of `--gap` minutes (5-30
 unless given) too. A round spends no coin shallower than that (`coinjoin --min-confirmations 5`): a payment
 that reaches the mixdepth during the mix stays behind until it is five deep. `--min-confirmations <n>` alone (1
-unless given) keeps any coinjoin to this wallet's coins at least n blocks deep. Each round leaves out every
-maker, and every fidelity bond, of the rounds before it, however long the mix runs: they are kept in
-<wallet>.avoid for a week past the mix's last round, which `coinjoin --avoid-used` reads and adds to as well. A
-maker is known by its nick and its bond: somebody who runs several makers can be met again, as can a maker
-without a bond once it takes a new nick, and two rounds that run at once on one wallet may use the same maker. A
-round that cannot find enough makers it has not used stops the mix, and so does one that would not spend the
-coin the round before it paid. `mix` runs unattended between rounds, so it reads the wallet password from
-`--password-file` (and with `--rpc-user`, the node's from `--rpc-password-file`). A node that goes away between
-rounds (a restart, say) is waited for, up to a day; one that goes away during a round can end it, and the mix
-with it.
+unless given) keeps any coinjoin to this wallet's coins at least n blocks deep; it does not go with
+`--from-lnd`, which spends the node's. Each round leaves out every maker, and every fidelity bond, of the
+rounds before it, however long the mix runs: they are kept in <wallet>.avoid for a week past the mix's last
+round, which `coinjoin --avoid-used` reads and adds to as well. A maker is known by its nick and its bond:
+somebody who runs several makers can be met again, as can a maker without a bond once it takes a new nick, and
+two rounds that run at once on one wallet may use the same maker. A round that cannot find enough makers it has
+not used stops the mix, and so does one that would not spend the coin the round before it paid. `mix` runs
+unattended between rounds, so it reads the wallet password from `--password-file` (and with `--rpc-user`, the
+node's from `--rpc-password-file`). A node that goes away between rounds (a restart, say) is waited for, up to
+a day; one that goes away during a round can end it, and the mix with it.
 
 Commands on one wallet share <wallet>.claims: a coin held by a maker's round, a coinjoin or a pool is never put
 into another, and no address is handed out twice, so `maker` and `pool` can run on one wallet at once.
