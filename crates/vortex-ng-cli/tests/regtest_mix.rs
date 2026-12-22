@@ -278,7 +278,7 @@ async fn a_mix_sweeps_through_the_mixdepths_with_a_new_maker_each_round() {
     assert_eq!(
         stdout
             .lines()
-            .filter(|l| l.ends_with(" 0 sat change."))
+            .filter(|l| l.contains("; 0 sat change."))
             .count(),
         3,
         "{}",
