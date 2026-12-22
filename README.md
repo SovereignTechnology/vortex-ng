@@ -295,8 +295,9 @@ one round the makers can link them, since every one of them sees the round's com
     abandoned after. The peer keeps its side until its own timeout, and may refuse another open from the same
     node until then.
   - **The signed transaction is kept in `<wallet>.funding-<txid>.hex` before it is broadcast**, whole or not at
-    all; the channel can open only with this one. A round that cannot keep it is not broadcast. Send it by hand
-    (`bitcoin-cli sendrawtransaction`) if your node never took it, and delete the file once the channel is open.
+    all; the channel can open only with this one. Send it by hand (`bitcoin-cli sendrawtransaction`) if your node
+    never took it, and delete the file once the channel is open. A transaction that cannot be kept (a full disk,
+    say) is not broadcast: the channel stays pending then, and is safe to abandon unless you send it yourself.
   - **If the broadcast call fails, or the coins' hold ends just before it, the channel stays pending, and the
     command says so.** The transaction may be out all the same, or be sent by hand. Do not abandon such a channel
     while its transaction could still confirm: its coins would be lost. It is safe once another transaction that
@@ -305,9 +306,9 @@ one round the makers can link them, since every one of them sees the round's com
   - If the process is stopped or killed during the round, nobody lets the channel go. The command names the
     channel's outpoint and that file before it asks the peer to sign. Once the command has ended, a channel your
     node lists as pending at `<txid>:<vout>` is safe to abandon (`lncli abandonchannel --i_know_what_i_am_doing`)
-    only if there is no `<wallet>.funding-<txid>.hex` and you have not deleted it. If there is one, the rule above
-    holds. Go by the file, not by what the command printed: a lost terminal or a closed pipe shows less than
-    happened.
+    only if there has been no `<wallet>.funding-<txid>.hex`: it is not there, and you have neither deleted it nor
+    sent the transaction from it. Otherwise the rule above holds. Go by the file, not by what the command printed:
+    a lost terminal or a closed pipe shows less than happened.
   - **The Bitcoin node (`--rpc-url`) must be your own, over loopback or a tunnel.** It is asked whether it would
     take the signed transaction before the channel is past letting go. A node, or somebody in between on plain
     HTTP, that kept the transaction, called it refused and sent it after the channel was abandoned would lose

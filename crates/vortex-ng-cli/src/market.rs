@@ -1251,8 +1251,8 @@ impl Opening {
             // command hears of it: so whoever stops the command knows by now where to look, and what to do.
             println!(
                 "Asking the channel's peer to sign for {at}. If this command is stopped and the LND node lists a \
-                 pending channel there, abandon that channel only if there is no {}: the signed transaction is \
-                 kept there before it is broadcast.",
+                 pending channel there, abandon that channel only if there has been no {}: the signed transaction \
+                 is kept there before it is broadcast.",
                 copy.display()
             );
         }
@@ -1263,28 +1263,24 @@ impl Opening {
         Ok(())
     }
 
-    /// The round's transaction `tx` is about to be broadcast: once a copy of it is kept, the channel stays, whatever
-    /// happens. An error means that nothing may be broadcast. The channel stays then too (`self.sending`) unless
-    /// there is surely no copy: whoever finds one may send it.
+    /// The round's transaction `tx` is about to be kept beside the wallet, then broadcast: from here the channel stays,
+    /// whatever happens. An error means that nothing may be broadcast. The channel stays then too: a disk that failed
+    /// to keep the copy cannot be trusted to say that there is none, and whoever finds one may send it.
     fn sending(&mut self, tx: &Transaction) -> Result<(), String> {
         if self.open.is_none() {
             return Ok(());
         }
+        self.sending = true;
         let txid = tx.compute_txid();
         let copy = funding_copy(&self.wallet, &txid);
-        if let Err(e) = crate::files::replace(&copy, &format!("{}\n", serialize_hex(tx))) {
-            // It may be there all the same, when only its directory could not be synced. A look that fails does not
-            // say that it is not.
-            self.sending = !matches!(
-                std::fs::symlink_metadata(&copy),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound
-            );
-            return Err(format!(
-                "the signed transaction could not be kept in {} ({e})",
+        crate::files::replace(&copy, &format!("{}\n", serialize_hex(tx))).map_err(|e| {
+            format!(
+                "the signed transaction could not be kept in {} ({e}), so this command did not broadcast it. Unless \
+                 you send it yourself, from that file or from one beside it that ends in .new, the pending channel \
+                 is safe to abandon by hand",
                 copy.display()
-            ));
-        }
-        self.sending = true;
+            )
+        })?;
         say(format_args!(
             "Broadcasting {txid}: from here the channel is not to be abandoned. The signed transaction is in {}, to \
              send by hand (`bitcoin-cli sendrawtransaction`) if this command is stopped and the node does not have \
@@ -1309,9 +1305,9 @@ impl Drop for Opening {
         match open.funding() {
             Some(funding) if self.sending => warn(format_args!(
                 "the channel at {funding} stays pending on the LND node: this command did not see its transaction go \
-                 out, but it may be out, or sent later, and if it confirms the channel opens. The signed transaction \
-                 is in {}: send it by hand if the node has not taken it. Do not abandon the channel while it could \
-                 confirm: its {} sat would be lost. Once another transaction that spends one of its inputs has \
+                 out, but it may be out, or sent later, and if it confirms the channel opens. Look for the signed \
+                 transaction in {}, and send it by hand if the node has not taken it. Do not abandon the channel \
+                 while it could confirm: its {} sat would be lost. Once another transaction that spends one of its inputs has \
                  confirmed, abandoning it is safe.",
                 funding_copy(&self.wallet, &funding.txid).display(),
                 open.capacity_sat()
@@ -2017,30 +2013,20 @@ fn coinjoin_round(
             "the coins' hold or the node's lease ran out before the broadcast: nothing was broadcast",
         ));
     }
-    // Not kept, it is not broadcast: the channel could open only with this transaction, and whoever finds no copy
-    // of it takes the channel for one to abandon. With surely no copy anywhere, the coins can still go back.
-    let kept = pending.sending(&tx);
-    if let Err(e) = &kept
-        && !pending.sending
-    {
-        let _ = claims.release(&claimed);
-        return Err(failed(format!("{e}: nothing was broadcast")));
-    }
     // A failed call does not prove the transaction did not get out, so the coins are never simply given
     // back from here: the node could pick one and conflict with it. The hold in `<wallet>.claims` runs out
     // by itself, and the node's lease is kept (a day, or past the mempool's expiry). If the node does not
     // take the longer lease, the one it has runs on, and it may offer the coins again sooner. A channel the
-    // round funds stays on its node for the same reason. All of this holds too when there may be a copy of the
-    // transaction and it was not broadcast (the time ran out, or the copy may not last): whoever finds it may send it.
-    let broadcast = match kept {
+    // round funds stays on its node for the same reason. All of this holds from the moment there may be a copy of
+    // the transaction, broadcast or not, since whoever finds it may send it. Not kept, it is not broadcast: the
+    // channel could open only with this transaction, and whoever finds no copy takes the channel for one to abandon.
+    let broadcast = match pending.sending(&tx) {
         Ok(()) => broadcast_in_time(ran_out, || {
             ask_through_restart(&mut chain, log_in_again, ran_out, |chain| {
                 chain.broadcast(&tx)
             })
         }),
-        Err(e) => Err(failed(format!(
-            "{e}: this command did not broadcast the transaction"
-        ))),
+        Err(e) => Err(failed(e)),
     };
     if let Some(lease) = lease {
         let held = if broadcast.is_ok() {
@@ -2607,31 +2593,20 @@ mod tests {
             .is_empty()
         );
         std::fs::remove_file(&copy).unwrap();
-        // No copy can be kept, so nothing may be broadcast: the channel is let go.
-        let in_the_way = PathBuf::from(format!("{}.new", copy.display()));
-        std::fs::create_dir(&in_the_way).unwrap();
+        // No copy can be kept, so nothing may be broadcast. The channel stays, however far the disk got: here not even
+        // the directory is there, and there the new file cannot be made.
         let not_kept = |pending: &mut Opening| {
             pending.verify(&tx, &[]).unwrap();
-            assert!(
-                pending
-                    .sending(&tx)
-                    .unwrap_err()
-                    .contains("could not be kept")
-            );
+            let why = pending.sending(&tx).unwrap_err();
+            assert!(why.contains("did not broadcast"), "{why}");
         };
-        assert_eq!(after(true, &not_kept), ["abandoned"]);
-        assert!(!copy.exists());
-        // Unless a copy is there all the same (its directory was not synced, say), which tells the operator to leave
-        // the channel: it stays, and so does the copy.
-        std::fs::write(&copy, serialize_hex(&tx)).unwrap();
-        assert!(after(true, &not_kept).is_empty());
-        assert_eq!(std::fs::read_to_string(&copy).unwrap(), serialize_hex(&tx));
-        // A look that fails is no proof that there is none.
         let no_directory = |pending: &mut Opening| {
-            pending.wallet = copy.join("wallet.json");
+            pending.wallet = dir.join("gone").join("wallet.json");
             not_kept(pending);
         };
         assert!(after(true, &no_directory).is_empty());
+        std::fs::create_dir(format!("{}.new", copy.display())).unwrap();
+        assert!(after(true, &not_kept).is_empty());
         // A round without a channel has none to verify for, nothing to keep, and nothing to say.
         let mut none = Opening::none(&wallet);
         assert!(none.verify(&tx, &[]).is_err());
