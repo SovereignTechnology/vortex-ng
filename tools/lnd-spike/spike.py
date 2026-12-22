@@ -68,12 +68,7 @@ class Node(drive.Lnd):
             self._tls.check_hostname = False
         except Exception:
             # main() only stops nodes that came up: this one is stopped here, and gone before this returns.
-            self.proc.terminate()
-            try:
-                self.proc.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                self.proc.kill()
-                self.proc.wait()
+            drive.stop([self.proc])
             self.log.close()
             raise
 
@@ -252,20 +247,21 @@ def scenario_public_anchors(lab, i, s, m):
 
 def scenario_cancel(lab, i, s):
     # Checked on this probe's own shim: LND does not list funding shims in `pendingchannels`, and another
-    # scenario's channel may still be pending there. The cancel must end this open's stream, and the pending
-    # channel id must then be unknown to LND: a `psbt_verify` for it is refused.
+    # scenario's channel may still be pending there. The cancel must end this open's stream with LND's own word
+    # for it, and the pending channel id must then be unknown to LND: a `psbt_verify` for it is refused as such.
+    # Any other error, a timeout included, proves neither.
     stream, pid, psbt, _ = lab.open_psbt(i, s, private=True, ctype=TAPROOT, extra_outputs=0)
     i.post("/v1/funding/step", {"shim_cancel": {"pending_chan_id": base64.b64encode(pid).decode()}})
     try:
         next_message(stream, 30)
         ended, stream_ended = "stream went on", False
     except RuntimeError as e:
-        ended, stream_ended = str(e)[:160], True
+        ended, stream_ended = str(e)[:160], "user canceled funding" in str(e)
     try:
         lab.verify(i, pid, psbt)
         gone, verify = False, "verify accepted"
     except RuntimeError as e:
-        gone, verify = True, f"verify refused: {str(e)[:120]}"
+        gone, verify = "no channel reservation found" in str(e), f"verify refused: {str(e)[:120]}"
     report("S1.shim-cancel-before-verify", "PASS" if stream_ended and gone else "FAIL", f"{ended}; {verify}")
 
 
@@ -569,15 +565,7 @@ def main():
                     print(f"--- last lines of LND {name}:", *f.readlines()[-20:], sep="", file=sys.stderr)
         return 1
     finally:
-        for proc in reversed(procs):
-            proc.terminate()
-        for proc in reversed(procs):
-            try:
-                proc.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                # Gone before the runner removes the lab directory under it.
-                proc.kill()
-                proc.wait()
+        drive.stop(procs)
 
 
 if __name__ == "__main__":
