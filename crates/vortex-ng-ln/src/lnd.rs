@@ -667,14 +667,20 @@ pub fn keeps_reserve(coins: &[LndCoin], spending: &[OutPoint], reserve: u64) -> 
     left >= reserve
 }
 
-/// Whether a resolution's sweep is this node's own claim. Others are recorded too: a timed-out incoming HTLC
+/// Whether a resolution's sweep may be this node's own claim. Others are recorded too: a timed-out incoming HTLC
 /// is the peer's sweep, a claimed outgoing one the peer's, an anchor may be a third party's, and an anchor
 /// we did sweep was paid for with an unrelated wallet coin, so its change is not a channel's money.
+///
+/// Our own output of a commitment counts even as `UNCLAIMED`: when the node's sweeper finds the output spent by a
+/// transaction other than the one it was waiting for, LND records it so, though that transaction can be an
+/// earlier sweep of its own (`ErrRemoteSpend` in `commit_sweep_resolver.go`, v0.21). Only coins this node's wallet
+/// holds are ever looked up here ([`parse_coins`]), so a transaction that paid somebody else marks nothing.
 fn swept_by_us(resolution: &Value) -> bool {
     let field = |name| resolution.get(name).and_then(Value::as_str);
     matches!(
         (field("resolution_type"), field("outcome")),
-        (Some("COMMIT" | "INCOMING_HTLC"), Some("CLAIMED"))
+        (Some("COMMIT"), Some("CLAIMED" | "UNCLAIMED"))
+            | (Some("INCOMING_HTLC"), Some("CLAIMED"))
             | (Some("OUTGOING_HTLC"), Some("TIMEOUT"))
     )
 }
@@ -881,6 +887,7 @@ mod tests {
     const TX6: &str = "6666666666666666666666666666666666666666666666666666666666666666";
     const TX7: &str = "7777777777777777777777777777777777777777777777777777777777777777";
     const TX8: &str = "8888888888888888888888888888888888888888888888888888888888888888";
+    const TX9: &str = "9999999999999999999999999999999999999999999999999999999999999999";
 
     fn txid(text: &str) -> Txid {
         Txid::from_str(text).unwrap()
@@ -897,6 +904,7 @@ mod tests {
                 {"resolution_type": "OUTGOING_HTLC", "outcome": "CLAIMED", "sweep_txid": TX7},
                 {"resolution_type": "OUTGOING_HTLC", "outcome": "TIMEOUT", "sweep_txid": TX8},
                 {"resolution_type": "COMMIT", "outcome": "CLAIMED", "sweep_txid": ""},
+                {"resolution_type": "COMMIT", "outcome": "UNCLAIMED", "sweep_txid": TX9},
             ]},
             {"close_type": "FUNDING_CANCELED", "closing_tx_hash": TX4},
         ]}))
@@ -905,11 +913,13 @@ mod tests {
         assert_eq!(closes.get(&txid(TX2)), Some(&CloseKind::Unilateral));
         assert_eq!(closes.get(&txid(TX3)), Some(&CloseKind::Sweep));
         assert_eq!(closes.get(&txid(TX8)), Some(&CloseKind::Sweep));
+        // LND did not recognise its own sweep: it still names it.
+        assert_eq!(closes.get(&txid(TX9)), Some(&CloseKind::Sweep));
         // The peer's sweeps, an anchor's, and a channel that never paid anyone.
         for other in [TX4, TX5, TX6, TX7] {
             assert_eq!(closes.get(&txid(other)), None, "{other}");
         }
-        assert_eq!(closes.len(), 4);
+        assert_eq!(closes.len(), 5);
         // A close without a close_type field is proto3's zero value, cooperative.
         let zero = parse_closes(&json!({"channels": [{"closing_tx_hash": TX1}]})).unwrap();
         assert_eq!(zero.get(&txid(TX1)), Some(&CloseKind::Cooperative));
