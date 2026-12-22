@@ -321,10 +321,11 @@ one round the makers can link them, since every one of them sees the round's com
   mixdepth during the mix stays behind until it is five deep. Each round leaves out the makers, and the
   fidelity bonds, of the rounds before it, however long the mix runs: they are kept in `<wallet>.avoid` for a
   week past the mix's last round, which `coinjoin --avoid-used` reads and adds to too. A maker is known by its
-  nick and its bond, so somebody who runs several makers can be met again, and two rounds that run at once on one
-  wallet may use the same maker. A node that goes away between rounds (a restart, say) is waited for, up to a day;
-  every round spends the coin the one before it paid, and a mix whose coin something else spent stops. Makers see
-  ordinary rounds (issue #63; phase 1 of bipnip's CoinJoin channel cycle).
+  nick and its bond, so somebody who runs several makers can be met again, as can a maker without a bond once it
+  takes a new nick, and two rounds that run at once on one wallet may use the same maker. A node that goes away
+  between rounds (a restart, say) is waited for, up to a day; every round spends the coin the one before it
+  paid, and a mix whose coin something else spent stops. Makers see ordinary rounds (issue #63; phase 1 of
+  bipnip's CoinJoin channel cycle).
 - The commands that spend coins share `<wallet>.claims` beside the wallet file: every coin a maker's round, a
   `coinjoin` or a pool holds, until when, and the highest address index handed out on each chain, read and
   written under a file lock. A coin one of them holds is never put into another's transaction and no address

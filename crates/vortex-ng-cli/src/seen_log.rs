@@ -32,7 +32,8 @@ pub(crate) type Remembered = Vec<(Seen, [u8; 32])>;
 /// The commitments file of one maker.
 pub(crate) struct SeenLog {
     path: PathBuf,
-    file: File,
+    /// Open to append; `None` after a rewrite, until the next line ([`SeenLog::writer`]).
+    file: Option<File>,
     /// The file's length after the last whole line.
     size: u64,
     lines: usize,
@@ -121,12 +122,27 @@ impl SeenLog {
         }
         let log = SeenLog {
             path,
-            file,
+            file: Some(file),
             size: whole as u64,
             lines: remembered.len(),
             rewrite_at: REWRITE_AT,
         };
         Ok((log, remembered))
+    }
+
+    /// The file to append to. A rewrite may put a new file at `path` and still fail after that, so whether it
+    /// succeeded or not, the next line goes to the file `path` names by then: in one that no longer has a name it
+    /// would be lost. An error when there is none to open.
+    fn writer(&mut self) -> std::io::Result<&mut File> {
+        let file = match self.file.take() {
+            Some(file) => file,
+            None => {
+                let file = crate::files::open_plain(&self.path, OpenOptions::new().append(true))?;
+                self.size = file.metadata()?.len();
+                file
+            }
+        };
+        Ok(self.file.insert(file))
     }
 
     #[cfg(test)]
@@ -137,7 +153,7 @@ impl SeenLog {
 
     #[cfg(test)]
     fn fail_writes(&mut self) -> std::io::Result<()> {
-        self.file = OpenOptions::new().append(true).open("/dev/full")?;
+        self.file = Some(OpenOptions::new().append(true).open("/dev/full")?);
         Ok(())
     }
 }
@@ -148,13 +164,13 @@ impl CommitmentKeeper for SeenLog {
             return Ok(());
         }
         let text = line(seen, commitment);
-        let written = self
-            .file
-            .write_all(text.as_bytes())
-            .and_then(|()| match seen {
-                Seen::Verified => self.file.sync_data(),
+        let written = self.writer().and_then(|file| {
+            file.write_all(text.as_bytes())?;
+            match seen {
+                Seen::Verified => file.sync_data(),
                 Seen::Announced => Ok(()),
-            });
+            }
+        });
         match written {
             Ok(()) => {
                 self.size += text.len() as u64;
@@ -163,7 +179,9 @@ impl CommitmentKeeper for SeenLog {
             }
             Err(e) => {
                 // Whatever part of the line went out would run into the next one.
-                let _ = self.file.set_len(self.size);
+                if let Some(file) = &self.file {
+                    let _ = file.set_len(self.size);
+                }
                 Err(format!("{}: {e}", self.path.display()))
             }
         }
@@ -178,18 +196,16 @@ impl CommitmentKeeper for SeenLog {
         for (seen, commitment) in remembered {
             text.push_str(&line(*seen, commitment));
         }
-        let replaced = crate::files::replace(&self.path, &text)
-            .and_then(|()| crate::files::open_plain(&self.path, OpenOptions::new().append(true)));
-        match replaced {
-            Ok(file) => {
-                self.file = file;
+        self.file = None;
+        match crate::files::replace(&self.path, &text) {
+            Ok(()) => {
                 self.size = text.len() as u64;
                 self.lines = remembered.len();
                 self.rewrite_at = REWRITE_AT.max(remembered.len() + MAX_COMMITMENTS);
                 Ok(())
             }
             Err(e) => {
-                // The old file stands, with the old handle; try again after a good many more lines.
+                // The old file stands, or the new one is there after all; try again after a good many more lines.
                 self.rewrite_at = self.lines + MAX_COMMITMENTS;
                 Err(format!("{}: {e}", self.path.display()))
             }
@@ -315,6 +331,39 @@ mod tests {
         );
         assert!(!dir.join("wallet.json.commitments.new").exists());
         assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "untouched");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn after_a_rewrite_that_fails_lines_go_to_the_file_with_the_name() {
+        let (dir, wallet) = wallet_in_new_dir("failed-rewrite");
+        let (mut log, _) = SeenLog::open(&wallet).unwrap();
+        log.keep(Seen::Verified, &[1; 32]).unwrap();
+        // A directory where the new file goes: the rewrite fails and the old file stands.
+        let fresh = dir.join("wallet.json.commitments.new");
+        std::fs::create_dir(&fresh).unwrap();
+        assert!(log.rewrite(&[(Seen::Verified, [1; 32])]).is_err());
+        log.keep(Seen::Verified, &[2; 32]).unwrap();
+        // It fails after the new file took the name, as when the directory cannot be synced.
+        assert!(log.rewrite(&[(Seen::Verified, [1; 32])]).is_err());
+        let file = dir.join("wallet.json.commitments");
+        let put = dir.join("put");
+        std::fs::write(&put, line(Seen::Verified, &[7; 32])).unwrap();
+        std::fs::rename(&put, &file).unwrap();
+        log.keep(Seen::Verified, &[3; 32]).unwrap();
+        let (_, remembered) = SeenLog::open(&wallet).unwrap();
+        assert_eq!(
+            remembered,
+            vec![(Seen::Verified, [7; 32]), (Seen::Verified, [3; 32])]
+        );
+        // With no file to write to, nothing passes for kept, until there is one again.
+        assert!(log.rewrite(&[]).is_err());
+        std::fs::rename(&file, &put).unwrap();
+        assert!(log.keep(Seen::Verified, &[4; 32]).is_err());
+        std::fs::rename(&put, &file).unwrap();
+        log.keep(Seen::Verified, &[4; 32]).unwrap();
+        let (_, remembered) = SeenLog::open(&wallet).unwrap();
+        assert_eq!(remembered.len(), 3);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

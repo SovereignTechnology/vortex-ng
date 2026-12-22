@@ -155,11 +155,12 @@ that reaches the mixdepth during the mix stays behind until it is five deep. `--
 unless given) keeps any coinjoin to this wallet's coins at least n blocks deep. Each round leaves out every
 maker, and every fidelity bond, of the rounds before it, however long the mix runs: they are kept in
 <wallet>.avoid for a week past the mix's last round, which `coinjoin --avoid-used` reads and adds to as well. A
-maker is known by its nick and its bond: somebody who runs several makers can be met again, and two rounds that
-run at once on one wallet may use the same maker. A round that cannot find enough makers it has not used stops
-the mix, and so does one that would not spend the coin the round before it paid. `mix` runs unattended between
-rounds, so it reads the wallet password from `--password-file` (and with `--rpc-user`, the node's from
-`--rpc-password-file`). A node that goes away between rounds (a restart, say) is waited for, up to a day.
+maker is known by its nick and its bond: somebody who runs several makers can be met again, as can a maker
+without a bond once it takes a new nick, and two rounds that run at once on one wallet may use the same maker. A
+round that cannot find enough makers it has not used stops the mix, and so does one that would not spend the
+coin the round before it paid. `mix` runs unattended between rounds, so it reads the wallet password from
+`--password-file` (and with `--rpc-user`, the node's from `--rpc-password-file`). A node that goes away between
+rounds (a restart, say) is waited for, up to a day.
 
 Commands on one wallet share <wallet>.claims: a coin held by a maker's round, a coinjoin or a pool is never put
 into another, and no address is handed out twice, so `maker` and `pool` can run on one wallet at once.
