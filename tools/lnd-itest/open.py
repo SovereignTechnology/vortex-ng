@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Channels opened inside CoinJoin rounds (issue #65): two LND nodes A and B on regtest with taproot channels on,
 and the Rust test crates/vortex-ng-cli/tests/regtest_open.rs, whose taker opens channels from A to B as its own
-CoinJoin output. A gets a macaroon baked with the calls README names for `--open-channel`, and no more.
+CoinJoin output. A gets a macaroon baked with the calls the README names for `--open-channel`, and no more.
 
 Usage (tools/lnd-itest/run.sh): open.py <empty work directory>, with bitcoind, lnd and lncli on PATH.
 """

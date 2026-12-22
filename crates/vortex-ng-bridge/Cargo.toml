@@ -1,0 +1,32 @@
+[package]
+name = "vortex-ng-bridge"
+description = "JoinMarket's onion directory channel carried over Nostr to a bridge: the client's tunnel and the bridge service"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+vortex-ng-core = { workspace = true }
+vortex-ng-channel = { workspace = true }
+vortex-ng-nostr = { workspace = true }
+vortex-ng-onion = { workspace = true }
+nostr = { workspace = true }
+nostr-sdk = { workspace = true }
+tokio = { workspace = true }
+futures = { workspace = true }
+serde_json = { workspace = true }
+zeroize = { workspace = true }
+# The bridge's own user, whom a tokens file and the directories above it must belong to (or root).
+rustix = { workspace = true, features = ["process"] }
+
+[dev-dependencies]
+vortex-ng-nostr = { workspace = true, features = ["test-util"] }
+nostr-sdk = { workspace = true, features = ["local-relay"] }
+vortex-ng-channel = { workspace = true, features = ["test-util"] }
+vortex-ng-onion = { workspace = true, features = ["test-util"] }

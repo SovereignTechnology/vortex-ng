@@ -106,8 +106,9 @@ pub(crate) struct Selection {
     pub(crate) inputs: Vec<(OutPoint, TxOut)>,
     /// The commitment, from a coin of the vortex-ng wallet: the node cannot prove one.
     pub(crate) podle: Podle,
-    /// The value of the coin committed to.
-    pub(crate) committed_sats: u64,
+    /// The wallet's coin committed to. It is not spent in the round, but it must stay unspent until the makers
+    /// have checked the commitment.
+    pub(crate) committed: (OutPoint, TxOut),
 }
 
 /// How a selection may spend the wallet.
@@ -167,11 +168,11 @@ pub(crate) fn select(
              force close of its open anchor channels: nothing was sent"
         )));
     }
-    let (podle, committed_sats) = commitment(wallet, mixdepth, cfg.amount, height, log, held)?;
+    let (podle, committed) = commitment(wallet, mixdepth, cfg.amount, height, log, held)?;
     Ok(Selection {
         inputs,
         podle,
-        committed_sats,
+        committed,
     })
 }
 
@@ -186,7 +187,7 @@ fn commitment(
     height: u32,
     log: &PodleLog,
     held: &HashSet<OutPoint>,
-) -> Result<(Podle, u64), Failure> {
+) -> Result<(Podle, (OutPoint, TxOut)), Failure> {
     let mut fit = Vec::new();
     // A coin another command on this wallet holds is not ours to show makers as a commitment either.
     for coin in confirmed_coins(wallet, mixdepth, height)? {
@@ -210,7 +211,7 @@ fn commitment(
             .all(|podle| !log.contains(&podle.commitment()))
             && let Some(podle) = podles.into_iter().next()
         {
-            return Ok((podle, coin.utxo.txout.value.to_sat()));
+            return Ok((podle, (coin.utxo.outpoint, coin.utxo.txout.clone())));
         }
     }
     Err(failed(format!(

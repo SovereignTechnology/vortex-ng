@@ -6,6 +6,7 @@ use std::path::Path;
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
+use vortex_ng_bridge::announce::BridgeAddress;
 use vortex_ng_chain::{Auth, CoreRpc};
 use vortex_ng_channel::Channel;
 use vortex_ng_channel::set::{ChannelSet, DynChannel};
@@ -19,7 +20,9 @@ use vortex_ng_core::protocol::{NOSTR_HOSTID, ONION_HOSTID};
 use vortex_ng_core::sig::InputSigner;
 use vortex_ng_irc::codec::Hostid;
 use vortex_ng_irc::{IrcChannel, IrcConfig, IrcServer};
-use vortex_ng_ln::funding::{ChannelFunder, ChannelKind, OpenRequest, PendingChannel};
+use vortex_ng_ln::funding::{
+    ChannelFunder, ChannelKind, FUNDING_WINDOW, OpenRequest, PendingChannel,
+};
 use vortex_ng_maker::{Maker, MakerConfig};
 use vortex_ng_node::{
     Avoid, BeforeSigning, CONNECT_TIMEOUT, MAX_BOND_LOOKUPS, MakerReport, MakerService, NodeError,
@@ -40,6 +43,7 @@ use vortex_ng_wallet::{MIXDEPTHS, PitWallet};
 
 use crate::args::Args;
 use crate::avoid::{AVOID_FOR_SECS, AvoidLog};
+use crate::bridge::{Route, route};
 use crate::claims::Claims;
 use crate::podle_log::PodleLog;
 use crate::seen_log::SeenLog;
@@ -91,9 +95,14 @@ pub(crate) fn relays(args: &Args) -> Result<Vec<String>, Failure> {
 /// the round may still be answering, signing or checking its last one when the deadline passes.
 const HOLD_PAST_DEADLINE: Duration = Duration::from_secs(60);
 
+/// How long a coinjoin's steps between its round's window opening and the round itself may take: the coins'
+/// hold, their checks and the commitment's record. They come out of the round's time, so past this the round
+/// does not start.
+const BEFORE_ROUND: Duration = Duration::from_secs(60);
+
 /// A coinjoin round that gathers offers for `wait` seconds: when it must end (`now`, plus the gathering, plus five
 /// minutes for the round itself) and the Unix second its coins are held until. Both come from one moment, so
-/// setting up the round's channels (connections, the relays' NIP-11 documents) comes out of the round's time.
+/// whatever runs between that moment and the round comes out of the round's time.
 /// The hold ends [`HOLD_PAST_DEADLINE`] after the deadline at the earliest: `now_unix` is whole seconds, rounded
 /// down, so one more second is added.
 fn round_window(wait: u32, now_unix: u64, now: Instant) -> (Instant, u64) {
@@ -162,21 +171,29 @@ fn pick_relays(
 }
 
 /// Directory nodes a command may use at most.
-const MAX_DIRECTORIES: usize = 16;
+pub(crate) const MAX_DIRECTORIES: usize = 16;
 
-/// Where a command meets other peers: Nostr relays, JoinMarket's onion directory nodes, IRC servers.
+/// Where a command meets other peers: Nostr relays, JoinMarket's onion directory nodes (directly, or through
+/// bridges over Nostr), IRC servers.
 struct Meeting {
     relays: Vec<String>,
     directories: Vec<Directory>,
+    bridges: Vec<BridgeAddress>,
+    /// Tokens for those bridges that ask for one.
+    bridge_tokens: Vec<(nostr::key::PublicKey, vortex_ng_bridge::token::Token)>,
     irc: Vec<IrcServer>,
 }
 
 impl Meeting {
     fn describe(&self) -> String {
+        let directories = match (self.directories.len(), self.bridges.len()) {
+            (given, 0) => format!("{given} directory node(s)"),
+            (0, bridges) => format!("the directory nodes of {bridges} bridge(s)"),
+            (given, bridges) => format!("{given} directory node(s) through {bridges} bridge(s)"),
+        };
         format!(
-            "{} relay(s), {} directory node(s), {} IRC server(s)",
+            "{} relay(s), {directories}, {} IRC server(s)",
             self.relays.len(),
-            self.directories.len(),
             self.irc.len()
         )
     }
@@ -185,22 +202,50 @@ impl Meeting {
 /// IRC servers a command may use at most.
 const MAX_IRC: usize = 4;
 
+/// `--directories`: one to sixteen `host:port`, each with `#id` if it is not a v3 onion and names an identity
+/// (JMP-0005). A location given again is taken once, with the identity given in either place; two different
+/// identities for one location are refused, so that neither is dropped without a word.
+pub(crate) fn directories(given: &str) -> Result<Vec<Directory>, Failure> {
+    let wrong = || {
+        usage(
+            "`--directories` is one to sixteen host:port (each with #id for a directory that is not a v3 onion \
+             and names an identity), separated by commas",
+        )
+    };
+    let mut list: Vec<Directory> = Vec::new();
+    for text in given.split(',') {
+        let directory = Directory::parse_with_id(text).ok_or_else(wrong)?;
+        let Some(known) = list
+            .iter_mut()
+            .find(|d| d.host == directory.host && d.port == directory.port)
+        else {
+            list.push(directory);
+            continue;
+        };
+        match (&known.id, directory.id) {
+            (_, None) => {}
+            (None, given) => known.id = given,
+            (Some(kept), Some(given)) if *kept == given => {}
+            (Some(_), Some(_)) => {
+                return Err(Failure::Usage(format!(
+                    "`--directories` gives the directory node {}:{} two identities",
+                    known.host, known.port
+                )));
+            }
+        }
+    }
+    if list.is_empty() || list.len() > MAX_DIRECTORIES {
+        return Err(wrong());
+    }
+    Ok(list)
+}
+
 /// `--relays`, `--directories` and `--irc`: at least one of them.
 fn meeting(args: &Args) -> Result<Meeting, Failure> {
     let relays = relays(args)?;
     let directories = match args.get("directories") {
         None => Vec::new(),
-        Some(given) => {
-            let parsed: Option<Vec<Directory>> = given.split(',').map(Directory::parse).collect();
-            match parsed {
-                Some(list) if !list.is_empty() && list.len() <= MAX_DIRECTORIES => list,
-                _ => {
-                    return Err(usage(
-                        "`--directories` is one to sixteen host:port, separated by commas",
-                    ));
-                }
-            }
-        }
+        Some(given) => directories(given)?,
     };
     let irc = match args.get("irc") {
         None => Vec::new(),
@@ -216,14 +261,18 @@ fn meeting(args: &Args) -> Result<Meeting, Failure> {
             }
         }
     };
-    if relays.is_empty() && directories.is_empty() && irc.is_empty() {
+    let bridges = crate::bridge::addresses(args)?;
+    let bridge_tokens = crate::bridge::tokens(args)?;
+    if relays.is_empty() && directories.is_empty() && bridges.is_empty() && irc.is_empty() {
         return Err(usage(
-            "give at least one of `--relays`, `--directories`, `--irc`",
+            "give at least one of `--relays`, `--directories`, `--bridge`, `--irc`",
         ));
     }
     Ok(Meeting {
         relays,
         directories,
+        bridges,
+        bridge_tokens,
         irc,
     })
 }
@@ -233,11 +282,17 @@ impl Meeting {
     /// here has been tried on a live network. Outside regtest they also need Tor; that is checked first,
     /// so the rule is already in force on the day the regtest limit goes.
     fn allowed_on(&self, network: Network, proxied: bool) -> Result<(), Failure> {
-        if (self.directories.is_empty() && self.irc.is_empty()) || network == Network::Regtest {
+        let legacy =
+            !self.directories.is_empty() || !self.bridges.is_empty() || !self.irc.is_empty();
+        if !legacy || network == Network::Regtest {
             return Ok(());
         }
-        Err(failed(if proxied {
-            "JoinMarket's onion directories and IRC are enabled on regtest only in this pre-release"
+        // Through a bridge the directories need no Tor of ours: that is what a bridge is for.
+        let need_tor =
+            (!self.directories.is_empty() && self.bridges.is_empty()) || !self.irc.is_empty();
+        Err(failed(if proxied || !need_tor {
+            "JoinMarket's onion directories, bridges to them and IRC are enabled on regtest only in this \
+             pre-release"
         } else {
             "outside regtest JoinMarket's onion directories and IRC need Tor (leave out `--direct`), and in \
              this pre-release they are enabled on regtest only"
@@ -319,6 +374,12 @@ fn serve(args: &Args, meeting: &Meeting) -> Result<Serve, Failure> {
     if !is_v3_onion(host) || port == 0 {
         return Err(wrong());
     }
+    if !meeting.bridges.is_empty() {
+        return Err(usage(
+            "`--serve-onion` and `--bridge` exclude each other: a nick that reaches the directory nodes through a \
+             bridge does not serve",
+        ));
+    }
     if meeting.directories.is_empty() {
         return Err(usage(
             "`--serve-onion` needs `--directories`: takers learn a maker's onion from the directory nodes",
@@ -340,13 +401,15 @@ enum Role {
 }
 
 /// The channels a command uses, as one set, and a label for each, in the set's order (what `channel_of`
-/// indexes). `serve` is what the onion channel serves; a taker's is `Serve::None`.
+/// indexes). `serve` is what the onion channel serves; a taker's is `Serve::None`. `route` is how the onion
+/// channel reaches the directories ([`crate::bridge::route`] for `meeting`).
 async fn channels(
     network: &str,
     meeting: &Meeting,
     outbound: &Outbound,
     role: Role,
     serve: Serve,
+    route: Route,
 ) -> Result<(ChannelSet, Vec<String>), Failure> {
     let maker = NickIdentity::generate();
     let identity = || match role {
@@ -364,14 +427,26 @@ async fn channels(
         set.push(Box::new(nostr));
         labels.push("nostr".to_string());
     }
-    if !meeting.directories.is_empty() {
+    // Through bridges, when given: every directory goes through one of them.
+    let Route {
+        tunnel,
+        directories,
+    } = route;
+    let onion = !directories.is_empty();
+    if onion {
         let config = OnionConfig {
-            directories: meeting.directories.clone(),
+            directories,
             network: network.to_string(),
-            timeout: Duration::from_secs(60),
+            timeout: if tunnel.is_some() {
+                crate::bridge::ATTEMPT
+            } else {
+                Duration::from_secs(60)
+            },
             // A taker connects directly to makers that serve an onion; on regtest, where setups run without
-            // Tor, to loopback addresses too.
-            peers: if network == "regtest" {
+            // Tor, to loopback addresses too. A nick behind a bridge connects to nobody but the bridge.
+            peers: if tunnel.is_some() {
+                PeerPolicy::Relay
+            } else if network == "regtest" {
                 PeerPolicy::Local
             } else {
                 PeerPolicy::Onion
@@ -381,6 +456,7 @@ async fn channels(
             // for joinmarket-clientserver's regtest testing mode: JoinMarket-NG's directories refuse a
             // location that is not a v3 onion.
             serve,
+            tunnel,
         };
         let onion = OnionChannel::connect(identity(), config, outbound)
             .await
@@ -394,7 +470,7 @@ async fn channels(
     if !meeting.relays.is_empty() {
         domains.push(NOSTR_HOSTID.to_string());
     }
-    if !meeting.directories.is_empty() {
+    if onion {
         domains.push(ONION_HOSTID.to_string());
     }
     for server in &meeting.irc {
@@ -426,6 +502,8 @@ pub(crate) fn orderbook(rest: &[String]) -> Result<(), Failure> {
         "network",
         "relays",
         "directories",
+        "bridge",
+        "bridge-tokens",
         "irc",
         "pit",
         "wait",
@@ -451,8 +529,23 @@ pub(crate) fn orderbook(rest: &[String]) -> Result<(), Failure> {
     };
     let channel = channel_network(network);
     let (us, seen_on, book) = runtime()?.block_on(async {
-        let (mut client, labels) =
-            channels(channel, &meeting, &outbound, Role::Taker, Serve::None).await?;
+        let route = route(
+            channel,
+            &meeting.bridges,
+            &meeting.bridge_tokens,
+            &meeting.directories,
+            &outbound,
+        )
+        .await?;
+        let (mut client, labels) = channels(
+            channel,
+            &meeting,
+            &outbound,
+            Role::Taker,
+            Serve::None,
+            route,
+        )
+        .await?;
         let usable = |offer: &Offer| {
             only.is_none_or(|pit| offer.offer_type.pit == pit)
                 .then_some(0)
@@ -559,6 +652,8 @@ pub(crate) fn maker(rest: &[String]) -> Result<(), Failure> {
         "password-file",
         "relays",
         "directories",
+        "bridge",
+        "bridge-tokens",
         "irc",
         "pit",
         "fee-rel",
@@ -643,7 +738,15 @@ pub(crate) fn maker(rest: &[String]) -> Result<(), Failure> {
             )),
             _ => None,
         };
-        let (mut client, _) = channels(channel, &meeting, &outbound, Role::Maker, serve).await?;
+        let route = route(
+            channel,
+            &meeting.bridges,
+            &meeting.bridge_tokens,
+            &meeting.directories,
+            &outbound,
+        ).await?;
+        let (mut client, _) =
+            channels(channel, &meeting, &outbound, Role::Maker, serve, route).await?;
         println!(
             "maker {} in the {pit_name} pit on {}, {}",
             client.nick(),
@@ -833,7 +936,6 @@ pub(crate) fn balance(rest: &[String]) -> Result<(), Failure> {
     Ok(())
 }
 
-/// The coins of `mixdepth` for a round, and a commitment to one of them.
 /// The confirmed coins of `mixdepth` a round may spend: none another command holds, and with `--from-closes`
 /// only those a channel close paid the wallet.
 fn spendable_coins(
@@ -858,6 +960,12 @@ fn spendable_coins(
         }
     }
     let mut candidates = mature;
+    // `--min-confirmations`: only coins at least this deep. A mix round asks five, the depth makers want of a
+    // commitment, so none of its inputs is shallower, a payment that arrived meanwhile included.
+    let least = args
+        .number("min-confirmations", 1, 1..=1000)
+        .map_err(Failure::Usage)?;
+    candidates.retain(|(coin, _)| coin.confirmations >= least);
     if args.flag("from-closes") {
         // Only coins a channel close paid the wallet: they are not merged with coins of another history.
         candidates.retain(|(_, origin)| origin.is_some());
@@ -872,6 +980,7 @@ fn spendable_coins(
     Ok(candidates.into_iter().map(|(coin, _)| coin).collect())
 }
 
+/// The coins of `mixdepth` for a round, and a commitment to one of them.
 #[allow(clippy::too_many_arguments)]
 fn wallet_coins(
     args: &Args,
@@ -991,81 +1100,126 @@ fn channel_kind_name(kind: ChannelKind) -> &'static str {
 }
 
 /// Where a round that opens a channel pays, in words.
-fn channel_words(request: Option<&OpenRequest>) -> String {
-    match request {
-        Some(request) => format!(
-            "a{} {} channel to {}",
-            if request.announce {
-                "n announced"
-            } else {
-                " private"
-            },
-            channel_kind_name(request.kind),
-            &request.peer.to_string()[..16]
-        ),
-        None => String::new(),
-    }
+fn channel_words(request: &OpenRequest) -> String {
+    format!(
+        "a{} {} channel to {}",
+        if request.announce {
+            "n announced"
+        } else {
+            " private"
+        },
+        channel_kind_name(request.kind),
+        &request.peer.to_string()[..16]
+    )
 }
 
-/// The open of a channel a round funds. Dropped before the peer has signed, the open is cancelled; after, the
-/// pending channel stays unless [`Opening::abandon`] is called, since the transaction may have gone out.
-struct Opening(Option<Box<dyn PendingChannel>>);
-
-/// Let an open go whose verify did not succeed (so the taker never signed), saying what became of it.
-fn let_go(open: Box<dyn PendingChannel>) {
-    match open.cancel() {
-        Ok(None) => {}
-        Ok(Some(funding)) => println!(
-            "The node went on with the open although its verify failed; the pending channel {funding} was \
-             abandoned: its transaction was never signed."
-        ),
-        Err(e) => eprintln!("vortex-ng: the channel's open could not be cancelled: {e}"),
-    }
+/// The channel a round opens, from the node's open until the round's transaction is out. Until
+/// [`Opening::sending`] nothing can have been broadcast, so however the command ends, dropping this lets the
+/// channel go: cancelled before the peer signed, abandoned after. From then on it is never let go, since the
+/// transaction may be out: a channel abandoned while its funding can still confirm loses its coins.
+#[derive(Default)]
+struct Opening {
+    open: Option<Box<dyn PendingChannel>>,
+    sending: bool,
 }
 
 impl Opening {
-    /// The transaction `tx` never went out: let the channel go, cancelled before the peer signed, abandoned
-    /// after.
-    fn abandon(&mut self, tx: &Transaction) {
-        let Some(open) = self.0.take() else {
-            return;
-        };
-        if !open.verified() {
-            let_go(open);
-            return;
+    /// Have the peer sign for the round's transaction: only once it has may the taker sign.
+    fn verify(&mut self, tx: &Transaction, prevouts: &[TxOut]) -> Result<(), String> {
+        match self.open.as_mut() {
+            Some(open) => open.verify(tx, prevouts).map_err(|e| e.to_string()),
+            None => Err("there is no channel to verify the transaction for".into()),
         }
-        let vout = tx
-            .output
-            .iter()
-            .position(|out| out.script_pubkey.as_script() == open.funding_script());
-        let Some(vout) = vout else {
-            eprintln!("vortex-ng: the transaction does not pay the channel: nothing to abandon");
-            return;
-        };
-        let funding = OutPoint {
-            txid: tx.compute_txid(),
-            vout: vout as u32,
-        };
-        match open.abandon(funding) {
-            Ok(()) => println!(
-                "The channel's pending open was abandoned: its transaction never went out."
-            ),
-            Err(e) => {
-                eprintln!("vortex-ng: the pending channel {funding} could not be abandoned: {e}")
-            }
-        }
+    }
+
+    /// The round's transaction is about to be broadcast: from here the channel stays, whatever happens.
+    fn sending(&mut self) {
+        self.sending = true;
+    }
+
+    /// The transaction is out: the node waits for it to confirm. The channel's funding output and capacity.
+    fn funded(&mut self) -> Option<(OutPoint, u64)> {
+        let open = self.open.take()?;
+        Some((open.funding()?, open.capacity_sat()))
     }
 }
 
 impl Drop for Opening {
     fn drop(&mut self) {
-        if let Some(open) = self.0.take()
-            && !open.verified()
-        {
-            let_go(open);
+        let Some(open) = self.open.take() else {
+            return;
+        };
+        match open.funding() {
+            Some(funding) if self.sending => eprintln!(
+                "vortex-ng: the channel at {funding} stays pending on the LND node: the broadcast failed, but \
+                 the transaction may be out, and if it confirms the channel opens. Do not abandon the channel \
+                 while it could: its {} sat would be lost. Once another transaction that spends one of its \
+                 inputs has confirmed, abandoning it is safe.",
+                open.capacity_sat()
+            ),
+            Some(funding) => match open.abandon() {
+                Ok(()) => println!(
+                    "The pending channel {funding} was abandoned: its transaction never went out."
+                ),
+                Err(e) => eprintln!(
+                    "vortex-ng: the pending channel {funding} could not be abandoned ({e}). Its transaction \
+                     never went out, so it is safe to abandon by hand."
+                ),
+            },
+            None => match open.cancel() {
+                Ok(None) => {}
+                Ok(Some(funding)) => println!(
+                    "The node went on with the open although its verify failed; the pending channel {funding} \
+                     was abandoned: its transaction was never signed."
+                ),
+                Err(e) => {
+                    eprintln!("vortex-ng: the channel's open could not be cancelled: {e}");
+                }
+            },
         }
     }
 }
+
+/// The longest `--wait` of a round that opens a channel. The peer gives an open up [`FUNDING_WINDOW`] after it
+/// accepted it; the round's window (`round_window`) and a minute for the peer's signature must fit in that.
+const MAX_CHANNEL_WAIT: u32 = 120;
+
+/// The options `coinjoin` takes with a value, besides those of the Bitcoin node and the LND node.
+const COINJOIN_VALUED: [&str; 20] = [
+    "wallet",
+    "password-file",
+    "relays",
+    "directories",
+    "bridge",
+    "bridge-tokens",
+    "irc",
+    "pit",
+    "amount",
+    "makers",
+    "min-makers",
+    "mixdepth",
+    "destination",
+    "fee-rate",
+    "max-maker-fee",
+    "wait",
+    "proxy",
+    "min-confirmations",
+    "open-channel",
+    "channel-type",
+];
+/// The flags `coinjoin` takes.
+const COINJOIN_FLAGS: [&str; 10] = [
+    "yes",
+    "allow-bondless-fees",
+    "strict-routes",
+    "from-closes",
+    "from-lnd",
+    "merge-closes",
+    "direct",
+    "sweep",
+    "avoid-used",
+    "public",
+];
 
 /// `vortex-ng coinjoin`: one CoinJoin as the taker.
 pub(crate) fn coinjoin(rest: &[String]) -> Result<(), Failure> {
@@ -1075,43 +1229,10 @@ pub(crate) fn coinjoin(rest: &[String]) -> Result<(), Failure> {
 /// One CoinJoin as the taker; returns our CoinJoin output when it went to this wallet (no `--destination`), and
 /// the makers that took part.
 fn coinjoin_round(rest: &[String]) -> Result<(Option<OutPoint>, Vec<UsedMaker>), Failure> {
-    let mut valued = vec![
-        "wallet",
-        "password-file",
-        "relays",
-        "directories",
-        "irc",
-        "pit",
-        "amount",
-        "makers",
-        "min-makers",
-        "mixdepth",
-        "destination",
-        "fee-rate",
-        "max-maker-fee",
-        "wait",
-        "proxy",
-        "open-channel",
-        "channel-type",
-    ];
+    let mut valued = COINJOIN_VALUED.to_vec();
     valued.extend(RPC_OPTIONS);
     valued.extend(lightning::OPTIONS);
-    let args = parse(
-        rest,
-        &valued,
-        &[
-            "yes",
-            "allow-bondless-fees",
-            "strict-routes",
-            "from-closes",
-            "from-lnd",
-            "merge-closes",
-            "direct",
-            "sweep",
-            "avoid-used",
-            "public",
-        ],
-    )?;
+    let args = parse(rest, &valued, &COINJOIN_FLAGS)?;
     let sweep = args.flag("sweep");
     let opens_channel = args.get("open-channel").is_some();
     if opens_channel {
@@ -1164,7 +1285,7 @@ fn coinjoin_round(rest: &[String]) -> Result<(Option<OutPoint>, Vec<UsedMaker>),
     }
     let meeting = meeting(&args)?;
     let (pit, pit_name) = wallet::pit(&args)?;
-    let mut opening = match args.get("open-channel") {
+    let opening = match args.get("open-channel") {
         Some(spec) => Some(channel_to_open(&args, spec, pit)?),
         None => None,
     };
@@ -1184,6 +1305,13 @@ fn coinjoin_round(rest: &[String]) -> Result<(Option<OutPoint>, Vec<UsedMaker>),
         .number("mixdepth", 0, 0..=MIXDEPTHS - 1)
         .map_err(Failure::Usage)?;
     let wait = args.number("wait", 15, 1..=600).map_err(Failure::Usage)?;
+    if opens_channel && wait > MAX_CHANNEL_WAIT {
+        return Err(usage(&format!(
+            "`--open-channel` takes a `--wait` of at most {MAX_CHANNEL_WAIT}: the channel's peer waits {} \
+             minutes for the whole round",
+            FUNDING_WINDOW.as_secs() / 60
+        )));
+    }
     let fee_rate = match args.get("fee-rate") {
         Some(_) => Some(
             args.number("fee-rate", 1, 1..=10_000)
@@ -1270,17 +1398,13 @@ fn coinjoin_round(rest: &[String]) -> Result<(Option<OutPoint>, Vec<UsedMaker>),
     } else {
         None
     };
-    let (inputs, podle, committed_sats) = match &lnd {
+    let (inputs, podle, committed) = match &lnd {
         Some(lnd) => {
             let merge = args.flag("merge-closes");
             let spend = lightning::Spend { merge, held: &held };
             let selection =
                 lightning::select(lnd, &cfg, &pit_wallet, mixdepth, height, &log, spend)?;
-            (
-                selection.inputs,
-                selection.podle,
-                Some(selection.committed_sats),
-            )
+            (selection.inputs, selection.podle, Some(selection.committed))
         }
         None => {
             let (inputs, podle) = wallet_coins(
@@ -1298,33 +1422,43 @@ fn coinjoin_round(rest: &[String]) -> Result<(Option<OutPoint>, Vec<UsedMaker>),
     };
 
     // The channel's node, asked now so that a wrong option stops the command before anything is held.
-    let channel_node = match &opening {
-        Some(_) => Some(lightning::connect(&args, network)?),
+    let to_open = match opening {
+        Some(request) => Some((
+            lightning::connect(&args, network)?,
+            OpenRequest {
+                capacity_sat: amount,
+                ..request
+            },
+        )),
         None => None,
     };
-    let (mut cj_script, to) = match args.get("destination") {
-        // The funding output is known once the node has opened the channel, after the confirmation.
-        _ if opening.is_some() => (ScriptBuf::new(), channel_words(opening.as_ref())),
-        Some(text) => {
+    // Where the round pays. A channel's funding output is known only once the node has opened the channel.
+    let (cj_script, to) = match (&to_open, args.get("destination")) {
+        (Some((_, request)), _) => (None, channel_words(request)),
+        (None, Some(text)) => {
             let address = Address::from_str(text)
                 .map_err(|_| usage("`--destination` is not an address"))?
                 .require_network(network)
                 .map_err(|_| {
                     failed(format!("{text} is not a {} address", network_name(network)))
                 })?;
-            (address.script_pubkey(), text.to_string())
+            (Some(address.script_pubkey()), text.to_string())
         }
-        None => {
+        (None, None) => {
             let next = (mixdepth + 1) % MIXDEPTHS;
             let address = claims
                 .fresh_address(&mut pit_wallet, next, false)
                 .map_err(failed)?;
             (
-                address.script_pubkey(),
+                Some(address.script_pubkey()),
                 format!("mixdepth {next} of this wallet"),
             )
         }
     };
+    // Our CoinJoin output's script, when it stays in this wallet.
+    let cj_kept = cj_script
+        .clone()
+        .filter(|_| args.get("destination").is_none());
     let change = match &lnd {
         Some(lnd) => lnd
             .next_change_script(network, pit == Pit::Tr0)
@@ -1333,6 +1467,36 @@ fn coinjoin_round(rest: &[String]) -> Result<(Option<OutPoint>, Vec<UsedMaker>),
             .fresh_address(&mut pit_wallet, mixdepth, true)
             .map_err(failed)?
             .script_pubkey(),
+    };
+    let commitment = podle.commitment();
+    let make_taker = |cj_script: ScriptBuf| -> Result<Taker, Failure> {
+        let mut taker = Taker::new(
+            cfg.clone(),
+            mixdepth,
+            inputs.clone(),
+            podle.clone(),
+            cj_script,
+            change.clone(),
+        )
+        .and_then(|taker| taker.allow_fewer_makers(min_makers))
+        .map_err(taker_failed)?;
+        if args.flag("strict-routes") {
+            taker = taker.require_first_hand();
+        }
+        if sweep {
+            taker = taker.sweep();
+        }
+        Ok(taker)
+    };
+    // The round's taker, made before anything is asked or sent: a destination of the wrong kind for the pit is
+    // refused here, before the channels, the coins' hold or the commitment's record. A round that opens a
+    // channel makes its own once the node has named the output to pay.
+    let made = cj_script.map(&make_taker).transpose()?;
+    // A damaged avoid file stops the command here, before anything is asked or sent.
+    let avoid_log = if args.flag("avoid-used") {
+        Some(AvoidLog::open(wallet_path).map_err(failed)?)
+    } else {
+        None
     };
     let total: u64 = inputs.iter().map(|(_, out)| out.value.to_sat()).sum();
     if sweep {
@@ -1355,7 +1519,8 @@ fn coinjoin_round(rest: &[String]) -> Result<(Option<OutPoint>, Vec<UsedMaker>),
             inputs.len(),
         );
     }
-    if let Some(sats) = committed_sats {
+    if let Some((_, coin)) = &committed {
+        let sats = coin.value.to_sat();
         println!(
             "Change goes back to the LND node. The node cannot prove a commitment, so one comes from a \
              {sats} sat coin of mixdepth {mixdepth}: the makers see that coin, and can link it to this round."
@@ -1376,7 +1541,7 @@ fn coinjoin_round(rest: &[String]) -> Result<(Option<OutPoint>, Vec<UsedMaker>),
             "If makers fail, the round goes on with as few as {min_makers}: a smaller anonymity set."
         );
     }
-    if let Some(request) = &opening
+    if let Some((_, request)) = &to_open
         && request.announce
     {
         println!(
@@ -1387,19 +1552,51 @@ fn coinjoin_round(rest: &[String]) -> Result<(Option<OutPoint>, Vec<UsedMaker>),
     if !args.flag("yes") && !secret::confirm("Proceed?").map_err(failed)? {
         return Err(failed("not confirmed: nothing was sent"));
     }
-    // The channel's open: the node negotiates with its peer and names the output to pay. From here the peer
-    // waits at most FUNDING_WINDOW for its funding transaction; if the round does not get that far, the open
-    // is cancelled (`Opening`'s drop).
-    let mut pending = Opening(None);
-    if let (Some(request), Some(node)) = (opening.as_mut(), &channel_node) {
-        request.capacity_sat = amount;
-        let open = node
-            .open_pending(request, network)
-            .map_err(|e| failed(format!("the channel could not be opened: {e}")))?;
-        cj_script = open.funding_script().to_owned();
-        pending.0 = Some(open);
-    }
-    let cj_kept = cj_script.clone();
+
+    // The channels first. Reaching the directories (through bridges, trying one after another) takes time of
+    // its own, which neither the node's lease, the coins' hold nor the round's deadline should spend; and a
+    // channel that cannot be reached, or a bridge that cannot be used, costs neither the coins nor the
+    // commitment.
+    let channel = channel_network(network);
+    let rt = runtime()?;
+    let _in_runtime = rt.enter();
+    let mut client = rt.block_on(async {
+        let route = route(
+            channel,
+            &meeting.bridges,
+            &meeting.bridge_tokens,
+            &meeting.directories,
+            &outbound,
+        )
+        .await?;
+        let (client, _) = channels(
+            channel,
+            &meeting,
+            &outbound,
+            Role::Taker,
+            Serve::None,
+            route,
+        )
+        .await?;
+        Ok::<_, Failure>(client)
+    })?;
+
+    // Then the Lightning channel's open: the node agrees it with its peer and names the output to pay. It
+    // comes right before the round's window, since the peer now waits FUNDING_WINDOW at most; and before the
+    // coins' hold and the commitment's record, so that an open the peer refuses costs neither.
+    let mut pending = Opening::default();
+    let mut taker = match (made, &to_open) {
+        (Some(taker), _) => taker,
+        (None, Some((node, request))) => {
+            let open = node
+                .open_pending(request, network)
+                .map_err(|e| failed(format!("the channel could not be opened: {e}")))?;
+            let script = open.funding_script().to_owned();
+            pending.open = Some(open);
+            make_taker(script)?
+        }
+        (None, None) => return Err(failed("the round has nowhere to pay: nothing was sent")),
+    };
 
     // The node keeps these coins for the round; if the round fails, dropping the lease gives them back.
     let outpoints: Vec<OutPoint> = inputs.iter().map(|(outpoint, _)| *outpoint).collect();
@@ -1410,43 +1607,68 @@ fn coinjoin_round(rest: &[String]) -> Result<(Option<OutPoint>, Vec<UsedMaker>),
     if let Some(lnd) = &lnd {
         lightning::check_before_round(lnd, &inputs)?;
     }
-    // Held in `<wallet>.claims` for the round, so that a maker or a pool on this wallet puts none of them into
-    // another transaction, until past the round's deadline (`round_window`).
-    let (round_deadline, held_until) = round_window(wait, unix_now(), Instant::now());
-    if !claims.hold_until(&outpoints, held_until).map_err(failed)? {
+    // One window for the whole round, from here (`round_window`). The steps before the round (the coins' hold,
+    // their checks, the commitment's record) come out of it and must be done by `ready_by`, or the round does
+    // not start: so it keeps its time, and the hold and the node's lease outlast it.
+    let start = Instant::now();
+    let (round_deadline, held_until) = round_window(wait, unix_now(), start);
+    let ready_by = start + BEFORE_ROUND;
+    if lease
+        .as_ref()
+        .is_some_and(|lease| lease.expires() < round_deadline + HOLD_PAST_DEADLINE)
+    {
+        return Err(failed(
+            "the node took so long to check the round that its lease on the coins would end before the round \
+             does: nothing was sent",
+        ));
+    }
+    // Held in `<wallet>.claims` until past the round's deadline, so that a maker or a pool on this wallet puts
+    // none of them into another transaction: the coins going in and, for a round from the node, the wallet's
+    // coin committed to, which must stay unspent until the makers have checked the commitment. The hold is
+    // taken once, and stands from here to the end of the round.
+    let mut claimed = outpoints.clone();
+    claimed.extend(committed.iter().map(|(outpoint, _)| *outpoint));
+    if !claims.hold_until(&claimed, held_until).map_err(failed)? {
         return Err(failed(
             "another command on this wallet has just taken one of these coins: nothing was sent",
         ));
     }
-    // From here the commitment counts as used, whatever becomes of the round.
-    log.record(&podle.commitment()).map_err(failed)?;
-    let signer: &dyn InputSigner = match &lnd {
-        Some(lnd) => lnd,
-        None => &pit_wallet,
-    };
-    let mut taker = Taker::new(
-        cfg.clone(),
-        mixdepth,
-        inputs,
-        podle,
-        cj_script,
-        change.clone(),
-    )
-    .and_then(|taker| taker.allow_fewer_makers(min_makers))
-    .map_err(taker_failed)?;
-    if args.flag("strict-routes") {
-        taker = taker.require_first_hand();
+    // Another command holding the claims file may have kept this one waiting for it (and a hold already over
+    // is not kept on disk).
+    if unix_now() >= held_until || Instant::now() >= ready_by {
+        let _ = claims.release(&claimed);
+        return Err(failed(
+            "waiting for the wallet's claims file took up the round's time: nothing was sent",
+        ));
     }
-    if sweep {
-        taker = taker.sweep();
+    // The coins were chosen before the channels connected, and a coin can be spent meanwhile: by another command
+    // on this wallet whose hold has ended, or on the LND path by the node itself (its sweeper, say). Its lease
+    // keeps the node from picking them from now on, but does not show they were unspent when it was taken. So
+    // each coin the round spends, and the coin committed to, must still be unspent, as chosen; the node's
+    // mempool counts.
+    for (outpoint, txout) in inputs.iter().chain(committed.iter()) {
+        let still = chain.utxo(outpoint).map_err(failed);
+        let unspent = matches!(&still, Ok(Some(utxo))
+            if utxo.value == txout.value && utxo.script_pubkey == txout.script_pubkey);
+        if !unspent {
+            let _ = claims.release(&claimed);
+            return Err(match still {
+                Err(e) => e,
+                _ => failed(format!(
+                    "coin {outpoint} was spent since it was chosen: nothing was sent"
+                )),
+            });
+        }
     }
-    let avoid_log = if args.flag("avoid-used") {
-        Some(AvoidLog::open(wallet_path).map_err(failed)?)
-    } else {
-        None
-    };
+    // The makers to leave out, read now that the channels are up: another command may have added some meanwhile.
     let avoid = match &avoid_log {
-        Some(log) => log.current().map_err(failed)?,
+        Some(log) => match log.current() {
+            Ok(avoid) => avoid,
+            Err(why) => {
+                let _ = claims.release(&claimed);
+                return Err(failed(format!("{why}: nothing was sent")));
+            }
+        },
         None => Avoid::default(),
     };
     if !avoid.nicks.is_empty() || !avoid.bonds.is_empty() {
@@ -1456,17 +1678,29 @@ fn coinjoin_round(rest: &[String]) -> Result<(Option<OutPoint>, Vec<UsedMaker>),
             avoid.bonds.len()
         );
     }
-    let channel = channel_network(network);
+    // From here the commitment counts as used, whatever becomes of the round. Another command on this wallet
+    // may have used it since it was picked (while the channels connected, say): then it is not sent. Nor is it
+    // when the steps above, or another command holding the log, took past `ready_by`.
+    let recorded = log.record(&commitment, ready_by);
+    if !matches!(recorded, Ok(true)) {
+        let _ = claims.release(&claimed);
+        return Err(match recorded {
+            Err(why) => failed(why),
+            _ => failed(
+                "another command on this wallet has just used this commitment: nothing was sent, run it \
+                 again to pick another",
+            ),
+        });
+    }
+    let signer: &dyn InputSigner = match &lnd {
+        Some(lnd) => lnd,
+        None => &pit_wallet,
+    };
     // With a channel, the peer's funding_signed comes between the makers' signatures and ours.
     let mut funding_signed = |tx: &Transaction, prevouts: &[TxOut]| -> Result<(), String> {
-        match pending.0.as_deref_mut() {
-            Some(open) => open.verify(tx, prevouts).map_err(|e| e.to_string()),
-            None => Ok(()),
-        }
+        pending.verify(tx, prevouts)
     };
-    let round = runtime()?.block_on(async {
-        let (mut client, _) =
-            channels(channel, &meeting, &outbound, Role::Taker, Serve::None).await?;
+    let round = rt.block_on(async {
         let gather = Duration::from_secs(wait.into());
         let round = run_taker_with(
             &mut taker,
@@ -1491,47 +1725,71 @@ fn coinjoin_round(rest: &[String]) -> Result<(Option<OutPoint>, Vec<UsedMaker>),
     let (tx, used) = match round {
         Ok(round) => round,
         Err(e) => {
-            let _ = claims.release(&outpoints);
-            if let Some(unsigned) = taker.unsigned_tx() {
-                pending.abandon(unsigned);
-            }
+            let _ = claims.release(&claimed);
             return Err(e);
         }
     };
-    if let Err(why) = chain.test_accept(&tx).map_err(failed)? {
-        let _ = claims.release(&outpoints);
-        pending.abandon(&tx);
-        return Err(failed(format!(
+    // Nothing is broadcast yet: a refusal, or a failed call, lets the coins go too.
+    let refused = match chain.test_accept(&tx) {
+        Ok(Ok(())) => None,
+        Ok(Err(why)) => Some(failed(format!(
             "the node refuses the transaction ({why}): nothing was broadcast"
-        )));
+        ))),
+        Err(e) => Some(failed(format!("{e}: nothing was broadcast"))),
+    };
+    if let Some(e) = refused {
+        let _ = claims.release(&claimed);
+        return Err(e);
     }
     // The round's makers are kept out of later rounds before the transaction can go anywhere: once it may
-    // be out, a mix must not choose them again. Not recorded, it is not broadcast.
+    // be out, a mix must not choose them again. Not recorded, it is not broadcast. This comes before the look at
+    // the clock below, since another command may keep this one waiting for the file.
     if let Some(log) = &avoid_log
         && let Err(e) = log.record(&used, unix_now().saturating_add(AVOID_FOR_SECS))
     {
-        let _ = claims.release(&outpoints);
+        let _ = claims.release(&claimed);
         return Err(failed(format!(
             "the round's makers could not be recorded ({e}): nothing was broadcast"
         )));
     }
+    // The round, or the node's answers, may have run late: a broadcast after the coins' hold or the node's
+    // lease ended could meet another spend of them. Nothing is broadcast yet, so they can still go back.
+    if unix_now() >= held_until
+        || lease
+            .as_ref()
+            .is_some_and(|lease| Instant::now() >= lease.expires())
+    {
+        let _ = claims.release(&claimed);
+        return Err(failed(
+            "the coins' hold or the node's lease ran out before the broadcast: nothing was broadcast",
+        ));
+    }
     // A failed call does not prove the transaction did not get out, so the coins are never simply given
     // back from here: the node could pick one and conflict with it. The hold in `<wallet>.claims` runs out
-    // by itself, and the node's lease is kept (a day, or until the coins are spent).
+    // by itself, and the node's lease is kept (a day, or past the mempool's expiry). If the node does not
+    // take the longer lease, the one it has runs on, and it may offer the coins again sooner. A channel the
+    // round funds stays on its node for the same reason.
+    pending.sending();
     let broadcast = chain.broadcast(&tx);
     if let Some(lease) = lease {
-        if broadcast.is_ok() {
-            lease.hold_until_spent();
+        let held = if broadcast.is_ok() {
+            lease.hold_past_mempool_expiry()
         } else {
-            lease.hold_for_a_day();
+            lease.hold_for_a_day()
+        };
+        if let Err(e) = held {
+            eprintln!(
+                "vortex-ng: the node did not extend its lease on the round's coins ({e}): it may offer them \
+                 for another spend within twenty minutes, before the round confirms."
+            );
         }
     }
     let txid = broadcast.map_err(failed)?;
     let amount = taker.amount();
-    let ours = args.get("destination").is_none().then(|| {
+    let ours = cj_kept.and_then(|kept| {
         tx.output
             .iter()
-            .position(|out| out.script_pubkey == cj_kept)
+            .position(|out| out.script_pubkey == kept)
             .map(|vout| OutPoint {
                 txid,
                 vout: vout as u32,
@@ -1544,18 +1802,10 @@ fn coinjoin_round(rest: &[String]) -> Result<(Option<OutPoint>, Vec<UsedMaker>),
         .map(|out| out.value.to_sat())
         .sum();
     println!("Broadcast {txid}");
-    if let Some(open) = pending.0.take() {
-        // Funded: the channel's node waits for the confirmations; nothing is to be cancelled any more.
-        if let Some(vout) = tx
-            .output
-            .iter()
-            .position(|out| out.script_pubkey.as_script() == open.funding_script())
-        {
-            println!(
-                "Channel funded: {txid}:{vout}, {} sat. The node opens it once the transaction confirms.",
-                open.capacity_sat()
-            );
-        }
+    if let Some((funding, capacity)) = pending.funded() {
+        println!(
+            "Channel funded: {funding}, {capacity} sat. The node opens it once the transaction confirms."
+        );
     }
     if taker.makers_in_round() < makers {
         println!(
@@ -1567,15 +1817,17 @@ fn coinjoin_round(rest: &[String]) -> Result<(Option<OutPoint>, Vec<UsedMaker>),
         "{amount} sat to {to}; {} sat in maker and mining fees; {kept} sat change.",
         total.saturating_sub(amount).saturating_sub(kept)
     );
-    Ok((ours.flatten(), used))
+    Ok((ours, used))
 }
 
 /// The options of `mix` that each of its rounds takes as they are.
-const MIX_PASSED: [&str; 11] = [
+const MIX_PASSED: [&str; 13] = [
     "wallet",
     "password-file",
     "relays",
     "directories",
+    "bridge",
+    "bridge-tokens",
     "irc",
     "pit",
     "makers",
@@ -1586,11 +1838,13 @@ const MIX_PASSED: [&str; 11] = [
 ];
 /// The flags of `mix` that each of its rounds takes as they are.
 const MIX_FLAGS: [&str; 3] = ["allow-bondless-fees", "strict-routes", "direct"];
-/// How often a mix looks at the node while it waits for a round's coin to confirm.
+/// How often a mix looks at the node while it waits for a round's coin to confirm, or for the node itself.
 const MIX_POLL: Duration = Duration::from_secs(10);
-/// The longest a mix waits for a round's coin to reach the confirmations the next round needs: a day of blocks,
-/// for a transaction with a low fee.
-const MIX_CONFIRM_LIMIT: Duration = Duration::from_secs(24 * 3600);
+/// The longest a mix waits for a round's coin to reach the confirmations the next round needs (a day of blocks,
+/// for a transaction with a low fee), or for a node that does not answer.
+const MIX_WAIT_LIMIT: Duration = Duration::from_secs(24 * 3600);
+/// How often a mix that waits says so.
+const MIX_TELL: Duration = Duration::from_secs(30 * 60);
 
 /// `--gap <min>-<max>`: whole minutes, at most a day, the first no larger than the second.
 fn mix_gap(text: &str) -> Result<(u64, u64), Failure> {
@@ -1612,44 +1866,109 @@ fn mix_gap(text: &str) -> Result<(u64, u64), Failure> {
     Ok((low, high))
 }
 
-/// Waits until every coin of `coins` is [`PODLE_MIN_CONFIRMATIONS`] deep: the depth makers want of the coin a
-/// round commits to. A coin that is not mined, or a chain with no new blocks, stops the mix after
-/// [`MIX_CONFIRM_LIMIT`].
-fn wait_deep(chain: &CoreRpc, coins: &[OutPoint]) -> Result<(), Failure> {
-    let mut waited = Duration::ZERO;
-    let mut told = false;
-    loop {
-        let mut shallow = None;
-        for coin in coins {
-            let depth = match chain.utxo(coin).map_err(failed)? {
-                Some(utxo) if utxo.confirmations >= PODLE_MIN_CONFIRMATIONS => continue,
-                Some(utxo) => format!("{} confirmation(s)", utxo.confirmations),
-                None => "not on the node".to_string(),
+/// A mix's node, which may be away for a while: a mix runs for hours, and a node is restarted meanwhile. `connect`
+/// logs in to it anew, since a restarted node has a new cookie; `poll` is how often it is asked again.
+struct MixNode<C> {
+    chain: CoreRpc,
+    connect: C,
+    poll: Duration,
+    limit: Duration,
+}
+
+impl<C: Fn() -> Result<CoreRpc, Failure>> MixNode<C> {
+    /// Wait until the node answers, logged in to again. One that is away for longer than the limit, or a login
+    /// that cannot be tried at all, stops the mix.
+    fn back(&mut self) -> Result<(), Failure> {
+        let started = Instant::now();
+        let mut told: Option<Instant> = None;
+        loop {
+            let why = match (self.connect)() {
+                Ok(chain) => {
+                    self.chain = chain;
+                    if told.is_some() {
+                        println!("The node answers again.");
+                    }
+                    return Ok(());
+                }
+                Err(Failure::Failed(why)) => why,
+                Err(usage) => return Err(usage),
             };
-            shallow = Some((coin, depth));
-            break;
+            if started.elapsed() >= self.limit {
+                return Err(failed(format!(
+                    "the node did not answer for {} hours: the mix stops here ({why})",
+                    self.limit.as_secs() / 3600
+                )));
+            }
+            if told.is_none_or(|at| at.elapsed() >= MIX_TELL) {
+                println!("The node does not answer ({why}): waiting for it.");
+                told = Some(Instant::now());
+            }
+            std::thread::sleep(self.poll);
         }
-        let Some((coin, depth)) = shallow else {
-            return Ok(());
-        };
-        if !told {
-            println!(
-                "Waiting for {coin} to reach {PODLE_MIN_CONFIRMATIONS} confirmations ({depth})."
-            );
-            told = true;
-        }
-        if waited >= MIX_CONFIRM_LIMIT {
-            return Err(failed(format!(
-                "{coin} is {depth} after {} hours: the mix stops here",
-                MIX_CONFIRM_LIMIT.as_secs() / 3600
-            )));
-        }
-        if !waited.is_zero() && waited.as_secs().is_multiple_of(1800) {
-            println!("Still waiting for {coin}: {depth}.");
-        }
-        std::thread::sleep(MIX_POLL);
-        waited += MIX_POLL;
     }
+
+    /// Waits until every coin of `coins` is [`PODLE_MIN_CONFIRMATIONS`] deep: the depth makers want of the coin a
+    /// round commits to. With `skip_spent`, a coin the node no longer has (spent since) is waited for no more;
+    /// without it, that is waited out like a coin not mined. A coin that is not mined, or a chain with no new
+    /// blocks, stops the mix after the limit; a node that does not answer is waited for ([`MixNode::back`]), and
+    /// the time it was away does not count towards the coin's limit.
+    fn wait_deep(&mut self, coins: &[OutPoint], skip_spent: bool) -> Result<(), Failure> {
+        let mut started = Instant::now();
+        let mut told: Option<Instant> = None;
+        loop {
+            let mut shallow = None;
+            for coin in coins {
+                let depth = match self.chain.utxo(coin) {
+                    Ok(Some(utxo)) if utxo.confirmations >= PODLE_MIN_CONFIRMATIONS => continue,
+                    Ok(Some(utxo)) => format!("{} confirmation(s)", utxo.confirmations),
+                    Ok(None) if skip_spent => continue,
+                    Ok(None) => "not on the node".to_string(),
+                    Err(e) => {
+                        let asked = Instant::now();
+                        self.back()?;
+                        started += asked.elapsed();
+                        format!("not known ({e})")
+                    }
+                };
+                shallow = Some((coin, depth));
+                break;
+            }
+            let Some((coin, depth)) = shallow else {
+                return Ok(());
+            };
+            if started.elapsed() >= self.limit {
+                return Err(failed(format!(
+                    "{coin}: {depth} after {} hours: the mix stops here",
+                    self.limit.as_secs() / 3600
+                )));
+            }
+            if told.is_none_or(|at| at.elapsed() >= MIX_TELL) {
+                println!(
+                    "Waiting for {coin} to reach {PODLE_MIN_CONFIRMATIONS} confirmations (now: {depth})."
+                );
+                told = Some(Instant::now());
+            }
+            std::thread::sleep(self.poll);
+        }
+    }
+}
+
+/// The coins a mix round's sweep takes from `mixdepth` now, chosen as `coinjoin --sweep` chooses them: confirmed,
+/// of the pit, held by no other command, and no young mining reward.
+fn round_coins(
+    args: &Args,
+    file: &vortex_ng_wallet::file::WalletFile,
+    pit: Pit,
+    chain: &CoreRpc,
+    mixdepth: u32,
+) -> Result<Vec<OutPoint>, Failure> {
+    let (mut pit_wallet, claims) = open_pit_wallet(args, file, pit)?;
+    let height = pit_wallet.sync(chain, file.birthday()).map_err(failed)?;
+    let held = claims.held_by_others().map_err(failed)?;
+    Ok(spendable_coins(args, &pit_wallet, mixdepth, height, &held)?
+        .into_iter()
+        .map(|coin| coin.utxo.outpoint)
+        .collect())
 }
 
 /// `vortex-ng mix`: sweeps from mixdepth to mixdepth, each round leaving out the makers of the rounds before.
@@ -1676,8 +1995,24 @@ pub(crate) fn mix(rest: &[String]) -> Result<(), Failure> {
     if args.get("rpc-url").is_none() {
         return Err(usage("`--rpc-url` is required: a taker needs a node"));
     }
+    if args.get("rpc-user").is_some() && args.get("rpc-password-file").is_none() {
+        return Err(usage(
+            "`mix` runs unattended between rounds: with `--rpc-user`, give the node's password in \
+             `--rpc-password-file`",
+        ));
+    }
+    // Where the makers are met is read now, not after the first round's wait.
+    let meeting = meeting(&args)?;
     let file = wallet::open(&args)?;
-    let chain = node(&args, file.network())?;
+    let network = file.network();
+    meeting.allowed_on(network, Way::of(&args, Some(network))?.is_proxied())?;
+    let connect = || node(&args, network);
+    let mut node = MixNode {
+        chain: connect()?,
+        connect,
+        poll: MIX_POLL,
+        limit: MIX_WAIT_LIMIT,
+    };
     let (pit, _) = wallet::pit(&args)?;
     let avoid_log = AvoidLog::open(Path::new(args.required("wallet").map_err(Failure::Usage)?))
         .map_err(failed)?;
@@ -1704,29 +2039,35 @@ pub(crate) fn mix(rest: &[String]) -> Result<(), Failure> {
             passed.push(format!("--{name}"));
         }
     }
-    // Round one waits as the later rounds do: until every coin of the starting mixdepth is deep enough for makers
-    // to take a commitment to it. The sweep then takes them all, and one of them can carry the commitment.
-    let starting: Vec<OutPoint> = {
-        let (mut pit_wallet, _) = open_pit_wallet(&args, &file, pit)?;
-        pit_wallet.sync(&chain, file.birthday()).map_err(failed)?;
-        pit_wallet
-            .utxos(from)
-            .map_err(failed)?
-            .into_iter()
-            .map(|utxo| utxo.outpoint)
-            .collect()
-    };
-    if starting.is_empty() {
-        return Err(failed(format!(
-            "mixdepth {from} holds no coin of this pit to sweep"
-        )));
-    }
-    wait_deep(&chain, &starting)?;
     // Every maker and bond of this mix stays out of its later rounds, however long it runs: the ledger keeps one
     // for a week from its last record, so the makers of earlier rounds are recorded again before each round.
     let mut used_in_mix: Vec<UsedMaker> = Vec::new();
+    let mut previous: Option<OutPoint> = None;
     for k in 0..rounds {
         let mixdepth = (from + k) % MIXDEPTHS;
+        if let Some(coin) = previous {
+            // The coin the last round paid to this mixdepth: until it confirms, the wallet does not count it.
+            node.wait_deep(&[coin], false)?;
+            let span = gap_high - gap_low + 1;
+            let gap = gap_low + vortex_ng_core::tx::random_u64() % span;
+            if gap > 0 {
+                println!("Waiting {gap} minute(s) before the next round.");
+                std::thread::sleep(Duration::from_secs(gap * 60));
+            }
+        }
+        // Every coin this round sweeps is five deep, the depth makers want of a commitment: the coins the sweep
+        // would take now (none another command holds) are waited for, any spent meanwhile dropped, and the round
+        // takes no coin shallower than that (`--min-confirmations`), a payment that arrived meanwhile included.
+        // The node may have gone away during the gap.
+        node.back()?;
+        let coins = round_coins(&args, &file, pit, &node.chain, mixdepth)?;
+        if coins.is_empty() {
+            return Err(failed(format!(
+                "round {} of {rounds}: mixdepth {mixdepth} holds no coin of this pit to sweep",
+                k + 1
+            )));
+        }
+        node.wait_deep(&coins, true)?;
         println!("Round {} of {rounds}: sweeping mixdepth {mixdepth}.", k + 1);
         if !used_in_mix.is_empty() {
             avoid_log
@@ -1742,7 +2083,11 @@ pub(crate) fn mix(rest: &[String]) -> Result<(), Failure> {
             ["--sweep", "--avoid-used", "--yes", "--mixdepth"]
                 .map(String::from)
                 .into_iter()
-                .chain([mixdepth.to_string()]),
+                .chain([mixdepth.to_string()])
+                .chain([
+                    "--min-confirmations".to_string(),
+                    PODLE_MIN_CONFIRMATIONS.to_string(),
+                ]),
         );
         let (ours, used) = coinjoin_round(&round).map_err(|e| match e {
             Failure::Failed(why) => failed(format!(
@@ -1760,14 +2105,7 @@ pub(crate) fn mix(rest: &[String]) -> Result<(), Failure> {
                 "the round paid no coin of this wallet to sweep next",
             ));
         };
-        // The next round commits to this coin: makers want it five blocks deep.
-        wait_deep(&chain, &[coin])?;
-        let span = gap_high - gap_low + 1;
-        let gap = gap_low + vortex_ng_core::tx::random_u64() % span;
-        if gap > 0 {
-            println!("Waiting {gap} minute(s) before the next round.");
-            std::thread::sleep(Duration::from_secs(gap * 60));
-        }
+        previous = Some(coin);
     }
     println!(
         "Mix done: the coins are in mixdepth {}.",
@@ -1778,9 +2116,357 @@ pub(crate) fn mix(rest: &[String]) -> Result<(), Failure> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use vortex_ng_core::bitcoin::Txid;
+    use vortex_ng_core::bitcoin::hashes::Hash;
+    use vortex_ng_core::bitcoin::{Script, TxOut};
+    use vortex_ng_ln::funding::FundingError;
     use vortex_ng_nostr::nip11::RelayDocument;
 
     use super::*;
+
+    #[test]
+    fn a_directory_given_twice_keeps_its_identity() {
+        let one = |given: &str| match directories(given) {
+            Ok(list) => list,
+            Err(Failure::Usage(why) | Failure::Failed(why)) => panic!("{given}: {why}"),
+        };
+        let pinned = Some("dir.test:5222".to_string());
+        // Wherever the identity is given, it is kept, and the location is taken once.
+        for given in [
+            "127.0.0.1:7000,127.0.0.1:7000#dir.test:5222",
+            "127.0.0.1:7000#dir.test:5222,127.0.0.1:7000",
+            "127.0.0.1:7000#dir.test:5222,127.0.0.1:7000#dir.test:5222",
+        ] {
+            let list = one(given);
+            assert_eq!(list.len(), 1, "{given}");
+            assert_eq!(list[0].id, pinned, "{given}");
+        }
+        assert_eq!(one("127.0.0.1:7000,127.0.0.1:7001").len(), 2);
+        // Two identities for one location, or none at all, are refused.
+        for wrong in ["127.0.0.1:7000#a,127.0.0.1:7000#b", "", "127.0.0.1:7000#"] {
+            assert!(
+                matches!(directories(wrong), Err(Failure::Usage(_))),
+                "{wrong}"
+            );
+        }
+    }
+
+    /// A pending channel that notes how it was let go.
+    struct FakePending {
+        script: ScriptBuf,
+        funding: Option<OutPoint>,
+        peer_signs: bool,
+        ended: Arc<std::sync::Mutex<Vec<&'static str>>>,
+    }
+
+    impl PendingChannel for FakePending {
+        fn funding_script(&self) -> &Script {
+            &self.script
+        }
+        fn capacity_sat(&self) -> u64 {
+            1_000_000
+        }
+        fn verify(&mut self, tx: &Transaction, _: &[TxOut]) -> Result<(), FundingError> {
+            if !self.peer_signs {
+                return Err(FundingError("the peer went away".into()));
+            }
+            self.funding = Some(OutPoint {
+                txid: tx.compute_txid(),
+                vout: 0,
+            });
+            Ok(())
+        }
+        fn funding(&self) -> Option<OutPoint> {
+            self.funding
+        }
+        fn cancel(self: Box<Self>) -> Result<Option<OutPoint>, FundingError> {
+            self.ended.lock().unwrap().push("cancelled");
+            Ok(None)
+        }
+        fn abandon(self: Box<Self>) -> Result<(), FundingError> {
+            self.ended.lock().unwrap().push("abandoned");
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_rounds_channel_is_let_go_unless_its_transaction_may_be_out() {
+        let tx = Transaction {
+            version: vortex_ng_core::bitcoin::transaction::Version::TWO,
+            lock_time: vortex_ng_core::bitcoin::absolute::LockTime::ZERO,
+            input: Vec::new(),
+            output: Vec::new(),
+        };
+        // How the round's channel ends, given what the round did with it before the command returned.
+        let after = |peer_signs: bool, round: &dyn Fn(&mut Opening)| {
+            let ended = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut pending = Opening {
+                open: Some(Box::new(FakePending {
+                    script: ScriptBuf::new(),
+                    funding: None,
+                    peer_signs,
+                    ended: Arc::clone(&ended),
+                })),
+                sending: false,
+            };
+            round(&mut pending);
+            drop(pending);
+            ended.lock().unwrap().clone()
+        };
+        // The round failed before every maker had signed, or the peer did not sign: cancelled.
+        assert_eq!(after(true, &|_| {}), ["cancelled"]);
+        assert_eq!(
+            after(false, &|pending| assert!(pending.verify(&tx, &[]).is_err())),
+            ["cancelled"]
+        );
+        // The peer signed and the command stopped short of the broadcast, whatever stopped it: abandoned.
+        assert_eq!(
+            after(true, &|pending| pending.verify(&tx, &[]).unwrap()),
+            ["abandoned"]
+        );
+        // The broadcast was tried and its call failed: the transaction may be out, so the channel stays.
+        assert!(
+            after(true, &|pending| {
+                pending.verify(&tx, &[]).unwrap();
+                pending.sending();
+            })
+            .is_empty()
+        );
+        // The transaction is out: the channel stays, and is named.
+        assert!(
+            after(true, &|pending| {
+                pending.verify(&tx, &[]).unwrap();
+                pending.sending();
+                let funding = OutPoint {
+                    txid: tx.compute_txid(),
+                    vout: 0,
+                };
+                assert_eq!(pending.funded(), Some((funding, 1_000_000)));
+            })
+            .is_empty()
+        );
+        // A round without a channel has none to verify for, and nothing to say.
+        let mut none = Opening::default();
+        assert!(none.verify(&tx, &[]).is_err());
+        assert_eq!(none.funded(), None);
+    }
+
+    #[test]
+    fn a_round_that_opens_a_channel_fits_in_the_peers_wait() {
+        let (now, now_unix) = (Instant::now(), 1_800_000_000);
+        let (deadline, _) = round_window(MAX_CHANNEL_WAIT, now_unix, now);
+        // A minute is left for the peer's signature after the makers' last one.
+        assert!(deadline + Duration::from_secs(60) <= now + FUNDING_WINDOW);
+    }
+
+    #[test]
+    fn a_mix_passes_on_every_option_its_rounds_take() {
+        // What a mix does not take: it sets these for each round itself, or they do not go with a sweep.
+        let not_taken = [
+            "amount",
+            "min-makers",
+            "mixdepth",
+            "destination",
+            "min-confirmations",
+            "open-channel",
+            "channel-type",
+        ];
+        for name in COINJOIN_VALUED {
+            assert_ne!(
+                MIX_PASSED.contains(&name),
+                not_taken.contains(&name),
+                "--{name}"
+            );
+        }
+        let not_taken = [
+            "yes",
+            "from-closes",
+            "from-lnd",
+            "merge-closes",
+            "sweep",
+            "avoid-used",
+            "public",
+        ];
+        for name in COINJOIN_FLAGS {
+            assert_ne!(
+                MIX_FLAGS.contains(&name),
+                not_taken.contains(&name),
+                "--{name}"
+            );
+        }
+    }
+
+    /// A node on regtest that answers what a waiting mix asks, one request per connection. After the first
+    /// `gettxout` (one confirmation) it restarts: `away` connections are dropped, and it then takes only the
+    /// new cookie it wrote to its cookie file, and says the coin is five deep.
+    struct RestartingNode {
+        url: String,
+        cookie_file: PathBuf,
+        /// Requests refused for the old cookie once the node was back.
+        refused: Arc<AtomicUsize>,
+        dir: PathBuf,
+    }
+
+    impl RestartingNode {
+        fn start(away: usize) -> RestartingNode {
+            let dir = std::env::temp_dir().join(format!(
+                "vortex-ng-mix-node-{}-{:016x}",
+                std::process::id(),
+                vortex_ng_core::tx::random_u64()
+            ));
+            std::fs::create_dir(&dir).unwrap();
+            let cookie_file = dir.join(".cookie");
+            std::fs::write(&cookie_file, "__cookie__:first").unwrap();
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let refused = Arc::new(AtomicUsize::new(0));
+            let (file, count) = (cookie_file.clone(), Arc::clone(&refused));
+            std::thread::spawn(move || {
+                let mut cookie = "__cookie__:first";
+                let mut to_drop = 0;
+                for stream in listener.incoming() {
+                    let Ok(stream) = stream else { return };
+                    if to_drop > 0 {
+                        to_drop -= 1;
+                        continue;
+                    }
+                    let restarted = cookie != "__cookie__:first";
+                    match answer(stream, cookie, restarted) {
+                        Some(true) if !restarted => {
+                            cookie = "__cookie__:second";
+                            std::fs::write(&file, cookie).unwrap();
+                            to_drop = away;
+                        }
+                        Some(_) => {}
+                        None => {
+                            count.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                }
+            });
+            RestartingNode {
+                url,
+                cookie_file,
+                refused,
+                dir,
+            }
+        }
+
+        fn mix_node(&self, limit: Duration) -> MixNode<impl Fn() -> Result<CoreRpc, Failure>> {
+            let given = [
+                "--rpc-url",
+                &self.url,
+                "--rpc-cookie-file",
+                self.cookie_file.to_str().unwrap(),
+            ]
+            .map(String::from);
+            let connect = move || {
+                let args = Args::parse(&given, &RPC_OPTIONS, &[]).unwrap();
+                node(&args, Network::Regtest)
+            };
+            let Ok(chain) = connect() else {
+                panic!("the first login")
+            };
+            MixNode {
+                chain,
+                connect,
+                poll: Duration::from_millis(20),
+                limit,
+            }
+        }
+    }
+
+    impl Drop for RestartingNode {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// Answer one request: whether it asked for a coin, or `None` when its login was refused.
+    fn answer(stream: std::net::TcpStream, cookie: &str, deep: bool) -> Option<bool> {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use vortex_ng_core::bitcoin::base64::Engine;
+        use vortex_ng_core::bitcoin::base64::engine::general_purpose::STANDARD;
+        let login = format!("authorization: basic {}", STANDARD.encode(cookie));
+        let (mut length, mut let_in) = (0, false);
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        loop {
+            let mut line = String::new();
+            // A client that went away without a request has asked for nothing.
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                return Some(false);
+            }
+            let line = line.trim_end();
+            if line.is_empty() {
+                break;
+            }
+            if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length: ") {
+                length = n.parse().unwrap();
+            }
+            let_in |= line.eq_ignore_ascii_case(&login);
+        }
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).unwrap();
+        let mut stream = stream;
+        if !let_in {
+            let _ = stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n");
+            return None;
+        }
+        let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let coin = request["method"] == "gettxout";
+        let result = if coin {
+            serde_json::json!({"confirmations": if deep { 5 } else { 1 }, "value": 0.001, "coinbase": false,
+                "scriptPubKey": {"hex": "0014751e76e8199196d454941c45d1b3a323f1433bd6"}})
+        } else {
+            serde_json::json!({"chain": "regtest", "blocks": 200})
+        };
+        let text =
+            serde_json::json!({"result": result, "error": null, "id": request["id"]}).to_string();
+        let _ = stream.write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{text}",
+                text.len()
+            )
+            .as_bytes(),
+        );
+        Some(coin)
+    }
+
+    #[test]
+    fn a_waiting_mix_rides_out_its_nodes_restart() {
+        let coin = OutPoint {
+            txid: Txid::from_byte_array([7; 32]),
+            vout: 0,
+        };
+        // Each failed call opens two connections (the client tries a second one): a few polls find nobody.
+        let node = RestartingNode::start(8);
+        let mut waiting = node.mix_node(Duration::from_secs(20));
+        if let Err(Failure::Failed(why) | Failure::Usage(why)) = waiting.wait_deep(&[coin], false) {
+            panic!("the mix stopped: {why}");
+        }
+        // The node took only its new cookie, so the mix logged in again.
+        assert!(matches!(waiting.chain.tip_height(), Ok(200)));
+        let refused = node.refused.load(Ordering::SeqCst);
+        assert!(refused <= 1, "{refused} tries with the old cookie");
+    }
+
+    #[test]
+    fn a_mix_does_not_wait_for_ever_for_its_node() {
+        let coin = OutPoint {
+            txid: Txid::from_byte_array([7; 32]),
+            vout: 0,
+        };
+        let node = RestartingNode::start(usize::MAX);
+        let mut waiting = node.mix_node(Duration::from_millis(300));
+        let Err(Failure::Failed(why)) = waiting.wait_deep(&[coin], false) else {
+            panic!("the node never came back")
+        };
+        assert!(why.contains("the mix stops here"), "{why}");
+    }
 
     #[test]
     fn a_coinjoins_coins_stay_held_past_its_deadline() {

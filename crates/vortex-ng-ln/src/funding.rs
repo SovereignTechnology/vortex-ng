@@ -11,8 +11,10 @@
 //! the streaming REST call, `FundingStateStep.psbt_verify{skip_finalize}` with an unsigned PSBT,
 //! `FundingStateStep.shim_cancel` before it, `AbandonChannel{i_know_what_i_am_doing}` after it. Taproot
 //! channels are private only; an announced channel is an anchors channel. The macaroon needs, by `uri:`,
-//! `/lnrpc.Lightning/OpenChannel`, `/lnrpc.Lightning/FundingStateStep`, `/lnrpc.Lightning/AbandonChannel`
-//! and `/lnrpc.Lightning/ConnectPeer`, and `/lnrpc.Lightning/WalletBalance` for an announced channel.
+//! `/lnrpc.Lightning/GetInfo` (the network check), `/lnrpc.Lightning/OpenChannel`,
+//! `/lnrpc.Lightning/FundingStateStep`, `/lnrpc.Lightning/AbandonChannel` and `/lnrpc.Lightning/ConnectPeer`,
+//! and `/lnrpc.Lightning/WalletBalance` for an announced channel. LND cannot narrow `OpenChannel` to the shim:
+//! that macaroon can also open channels with the node's own coins, and `AbandonChannel` can drop its channels.
 //!
 //! Two LND behaviours shape the rest (lnd `lnwallet/wallet.go`, `PsbtFundingVerify`):
 //! - For an announced anchors channel, the node's own wallet must keep 10,000 sat per announced anchors
@@ -34,10 +36,13 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use vortex_ng_core::bitcoin::base64::Engine;
 use vortex_ng_core::bitcoin::base64::engine::general_purpose::STANDARD;
+use vortex_ng_core::bitcoin::hashes::Hash;
 use vortex_ng_core::bitcoin::hex::DisplayHex;
 use vortex_ng_core::bitcoin::psbt::Psbt;
 use vortex_ng_core::bitcoin::secp256k1::PublicKey;
-use vortex_ng_core::bitcoin::{Address, Network, OutPoint, Script, ScriptBuf, Transaction, TxOut};
+use vortex_ng_core::bitcoin::{
+    Address, Network, OutPoint, Script, ScriptBuf, Transaction, TxOut, Txid,
+};
 use vortex_ng_core::tx::random_bytes;
 
 use crate::lnd::{Lnd, LndError};
@@ -131,17 +136,18 @@ pub trait PendingChannel: Send {
     /// The capacity the node expects that output to hold.
     fn capacity_sat(&self) -> u64;
     /// Hand the node the unsigned transaction and the outputs its inputs spend; returns once the peer has
-    /// signed the first commitment (`funding_signed`). Only then may the taker sign.
+    /// signed the first commitment (`funding_signed`) for the output this transaction pays. Only then may the
+    /// taker sign.
     fn verify(&mut self, unsigned: &Transaction, prevouts: &[TxOut]) -> Result<(), FundingError>;
-    /// Whether [`PendingChannel::verify`] succeeded.
-    fn verified(&self) -> bool;
+    /// The channel's funding output, once [`PendingChannel::verify`] has succeeded.
+    fn funding(&self) -> Option<OutPoint>;
     /// When `verify` has not succeeded, so the taker never signed: let the open go. After a `verify` that
     /// failed, the node may have gone on with the open regardless; a channel it then holds pending is
     /// abandoned, and its funding outpoint returned.
     fn cancel(self: Box<Self>) -> Result<Option<OutPoint>, FundingError>;
     /// After `verify`, when the transaction surely never went out: drop the pending channel. The peer keeps
     /// its side until its own timeout.
-    fn abandon(self: Box<Self>, funding: OutPoint) -> Result<(), FundingError>;
+    fn abandon(self: Box<Self>) -> Result<(), FundingError>;
 }
 
 /// Decodes a chunked HTTP body of newline-separated JSON messages, as LND's REST gateway streams them:
@@ -244,11 +250,33 @@ fn update(message: Value) -> Result<Value, StreamEnd> {
     })
 }
 
+/// The outpoint of the pending channel a `chan_pending` update names; `None` for another update. Its txid is in
+/// the transaction's own byte order, not the reversed one txids are written in.
+fn pending_at(update: &Value) -> Option<Result<OutPoint, FundingError>> {
+    let pending = update.get("chan_pending")?;
+    let txid = pending
+        .get("txid")
+        .and_then(Value::as_str)
+        .and_then(|text| STANDARD.decode(text).ok())
+        .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+        .map(Txid::from_byte_array);
+    let vout = match pending.get("output_index") {
+        None => Some(0),
+        index => crate::lnd::int(index).and_then(|index| u32::try_from(index).ok()),
+    };
+    Some(match (txid, vout) {
+        (Some(txid), Some(vout)) => Ok(OutPoint { txid, vout }),
+        _ => Err(funding_fail(
+            "the node does not say which output its pending channel is at",
+        )),
+    })
+}
+
 /// What became of an open after a `psbt_verify` that failed or went unanswered.
 #[derive(Debug, PartialEq, Eq)]
 enum Settled {
-    /// The peer signed: the node holds the channel pending.
-    Pending,
+    /// The peer signed: the node holds the channel pending, at this output when it says so.
+    Pending(Option<OutPoint>),
     /// The node said the open failed: nothing is left pending.
     Refused,
     /// The node said neither before `until`, or the stream broke.
@@ -260,8 +288,10 @@ fn settle(updates: &Receiver<Result<Value, StreamEnd>>, until: Instant) -> Settl
     loop {
         let left = until.saturating_duration_since(Instant::now());
         match updates.recv_timeout(left) {
-            Ok(Ok(update)) if update.get("chan_pending").is_some() => return Settled::Pending,
-            Ok(Ok(_)) => continue,
+            Ok(Ok(update)) => match pending_at(&update) {
+                Some(at) => return Settled::Pending(at.ok()),
+                None => continue,
+            },
             Ok(Err(StreamEnd::Refused(_))) => return Settled::Refused,
             Ok(Err(StreamEnd::Lost(_))) | Err(_) => return Settled::Unknown,
         }
@@ -394,6 +424,8 @@ pub struct LndPending {
     /// The funding outpoint, once `psbt_verify` has been sent: from then on the node may go on with the open
     /// whatever the call answered.
     handed: Option<OutPoint>,
+    /// Where the node says it holds the channel pending, when that is not `handed`: the open to let go.
+    elsewhere: Option<OutPoint>,
 }
 
 impl std::fmt::Debug for LndPending {
@@ -513,18 +545,33 @@ impl PendingChannel for LndPending {
                 "skip_finalize": true,
             }})),
         )?;
-        // The peer's signature on the first commitment is in when the node calls the channel pending.
+        // The peer's signature on the first commitment is in when the node calls the channel pending. That
+        // signature is only worth something for the output the round pays, so the node must name the same one.
         loop {
             let update = self.next_update(self.deadline)?;
-            if update.get("chan_pending").is_some() {
-                self.verified = true;
-                return Ok(());
+            match pending_at(&update) {
+                None => {}
+                Some(Ok(at)) if Some(at) == self.handed => {
+                    self.verified = true;
+                    return Ok(());
+                }
+                Some(Ok(at)) => {
+                    self.elsewhere = Some(at);
+                    return Err(funding_fail(format!(
+                        "the node holds the channel pending at {at}, not at the output this round pays"
+                    )));
+                }
+                Some(Err(e)) => {
+                    // It is pending somewhere: where the transaction handed over pays, as far as is known.
+                    self.elsewhere = self.handed;
+                    return Err(e);
+                }
             }
         }
     }
 
-    fn verified(&self) -> bool {
-        self.verified
+    fn funding(&self) -> Option<OutPoint> {
+        self.handed.filter(|_| self.verified)
     }
 
     fn cancel(self: Box<Self>) -> Result<Option<OutPoint>, FundingError> {
@@ -540,6 +587,11 @@ impl PendingChannel for LndPending {
                 Some(&json!({"shim_cancel": {"pending_chan_id": self.id()}})),
             )
         };
+        // The node already said that the channel is pending, though not where it had to be.
+        if let Some(at) = self.elsewhere {
+            self.abandon_at(at)?;
+            return Ok(Some(at));
+        }
         let Some(funding) = self.handed else {
             shim_cancel()?;
             return Ok(None);
@@ -547,7 +599,8 @@ impl PendingChannel for LndPending {
         // The verify was sent: the node may have gone on with the open whatever it answered. The taker has
         // not signed, so the transaction cannot go out, and a pending channel is safe to abandon.
         match settle(&self.updates, Instant::now() + SETTLE_WINDOW) {
-            Settled::Pending => {
+            Settled::Pending(at) => {
+                let funding = at.unwrap_or(funding);
                 self.abandon_at(funding)?;
                 Ok(Some(funding))
             }
@@ -566,10 +619,10 @@ impl PendingChannel for LndPending {
         }
     }
 
-    fn abandon(self: Box<Self>, funding: OutPoint) -> Result<(), FundingError> {
-        if !self.verified {
-            return Err(funding_fail("not verified: cancel the open instead"));
-        }
+    fn abandon(self: Box<Self>) -> Result<(), FundingError> {
+        let funding = self
+            .funding()
+            .ok_or_else(|| funding_fail("not verified: cancel the open instead"))?;
         self.abandon_at(funding)
     }
 }
@@ -637,46 +690,67 @@ impl ChannelFunder for Lnd {
             deadline: Instant::now() + FUNDING_WINDOW,
             verified: false,
             handed: None,
+            elsewhere: None,
         };
-        let first = pending.next_update(Instant::now() + OPEN_ANSWER)?;
-        let fund = first
-            .get("psbt_fund")
-            .ok_or_else(|| funding_fail("the node did not answer with a funding output"))?;
-        let amount = fund
-            .get("funding_amount")
-            .and_then(|v| {
-                v.as_str()
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .or_else(|| v.as_u64())
-            })
-            .ok_or_else(|| funding_fail("the node named no funding amount"))?;
-        let address = fund
-            .get("funding_address")
-            .and_then(Value::as_str)
-            .ok_or_else(|| funding_fail("the node named no funding address"))?;
-        let script = Address::from_str(address)
-            .map_err(|_| funding_fail("the funding address is not an address"))?
-            .require_network(network)
-            .map_err(|_| funding_fail("the funding address is for another network"))?
-            .script_pubkey();
-        if amount != request.capacity_sat || !request.kind.funds(&script) {
-            let pending: Box<dyn PendingChannel> = Box::new(pending);
-            let _ = pending.cancel();
-            return Err(funding_fail(
-                "the node asked for another amount or another kind of output than requested",
-            ));
+        match pending
+            .next_update(Instant::now() + OPEN_ANSWER)
+            .and_then(|first| funding_output(&first, request, network))
+        {
+            Ok(script) => {
+                pending.script = script;
+                // The peer has just accepted: its wait runs from here, not from when the node was asked.
+                pending.deadline = Instant::now() + FUNDING_WINDOW;
+                Ok(Box::new(pending))
+            }
+            // The node may still be waiting for its peer, or for us: it must not keep the open.
+            Err(e) => {
+                let pending: Box<dyn PendingChannel> = Box::new(pending);
+                let _ = pending.cancel();
+                Err(e)
+            }
         }
-        pending.script = script;
-        Ok(Box::new(pending))
     }
+}
+
+/// The script of the funding output the node's first update asks for, which must be the one requested.
+fn funding_output(
+    first: &Value,
+    request: &OpenRequest,
+    network: Network,
+) -> Result<ScriptBuf, FundingError> {
+    let fund = first
+        .get("psbt_fund")
+        .ok_or_else(|| funding_fail("the node did not answer with a funding output"))?;
+    let amount = fund
+        .get("funding_amount")
+        .and_then(|v| {
+            v.as_str()
+                .and_then(|s| s.parse::<u64>().ok())
+                .or_else(|| v.as_u64())
+        })
+        .ok_or_else(|| funding_fail("the node named no funding amount"))?;
+    let address = fund
+        .get("funding_address")
+        .and_then(Value::as_str)
+        .ok_or_else(|| funding_fail("the node named no funding address"))?;
+    let script = Address::from_str(address)
+        .map_err(|_| funding_fail("the funding address is not an address"))?
+        .require_network(network)
+        .map_err(|_| funding_fail("the funding address is for another network"))?
+        .script_pubkey();
+    if amount != request.capacity_sat || !request.kind.funds(&script) {
+        return Err(funding_fail(
+            "the node asked for another amount or another kind of output than requested",
+        ));
+    }
+    Ok(script)
 }
 
 #[cfg(test)]
 mod tests {
-    use vortex_ng_core::bitcoin::hashes::Hash;
     use vortex_ng_core::bitcoin::transaction::Version;
     use vortex_ng_core::bitcoin::{
-        Amount, Sequence, TxIn, Txid, WPubkeyHash, WScriptHash, Witness, absolute,
+        Amount, Sequence, TxIn, WPubkeyHash, WScriptHash, Witness, absolute,
     };
 
     use super::*;
@@ -747,7 +821,18 @@ mod tests {
         to.send(Ok(json!({"psbt_fund": {}}))).unwrap();
         to.send(Ok(json!({"chan_pending": {"txid": "AA=="}})))
             .unwrap();
-        assert_eq!(settle(&updates, soon()), Settled::Pending);
+        assert_eq!(settle(&updates, soon()), Settled::Pending(None));
+        let (to, updates) = channel();
+        let txid = STANDARD.encode([7; 32]);
+        to.send(Ok(
+            json!({"chan_pending": {"txid": txid, "output_index": 2}}),
+        ))
+        .unwrap();
+        let at = OutPoint {
+            txid: Txid::from_byte_array([7; 32]),
+            vout: 2,
+        };
+        assert_eq!(settle(&updates, soon()), Settled::Pending(Some(at)));
         // The node said the open failed: nothing is pending.
         let (to, updates) = channel();
         to.send(Err(StreamEnd::Refused("funding failed".into())))
@@ -765,6 +850,61 @@ mod tests {
         drop(to);
         let (_, updates) = channel::<Result<Value, StreamEnd>>();
         assert_eq!(settle(&updates, soon()), Settled::Unknown);
+    }
+
+    #[test]
+    fn a_pending_channel_is_where_the_node_says() {
+        let bytes: [u8; 32] = std::array::from_fn(|i| i as u8);
+        let text = STANDARD.encode(bytes);
+        let at = |vout| OutPoint {
+            txid: Txid::from_byte_array(bytes),
+            vout,
+        };
+        let update = json!({"chan_pending": {"txid": text, "output_index": 3}});
+        assert_eq!(pending_at(&update).unwrap().unwrap(), at(3));
+        // A field at its default may be left out.
+        let update = json!({"chan_pending": {"txid": text}});
+        assert_eq!(pending_at(&update).unwrap().unwrap(), at(0));
+        // Another update names none; a pending channel without a place is an error, never taken as ours.
+        assert!(pending_at(&json!({"chan_open": {}})).is_none());
+        for bad in [
+            json!({}),
+            json!({"txid": "AA=="}),
+            json!({"txid": text, "output_index": -1}),
+        ] {
+            assert!(pending_at(&json!({"chan_pending": bad})).unwrap().is_err());
+        }
+    }
+
+    #[test]
+    fn the_funding_output_must_be_the_one_requested() {
+        let script = ScriptBuf::new_p2wsh(&WScriptHash::all_zeros());
+        let address = Address::from_script(&script, Network::Regtest)
+            .unwrap()
+            .to_string();
+        let mut request = OpenRequest {
+            peer: PublicKey::from_str(
+                "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+            )
+            .unwrap(),
+            peer_address: None,
+            capacity_sat: 1_000_000,
+            announce: false,
+            kind: ChannelKind::Anchors,
+        };
+        let asks = |amount: &str| json!({"psbt_fund": {"funding_address": address, "funding_amount": amount}});
+        let output = |update: &Value, request: &OpenRequest, network| {
+            funding_output(update, request, network)
+        };
+        assert_eq!(
+            output(&asks("1000000"), &request, Network::Regtest).unwrap(),
+            script
+        );
+        assert!(output(&asks("999999"), &request, Network::Regtest).is_err());
+        assert!(output(&asks("1000000"), &request, Network::Bitcoin).is_err());
+        assert!(output(&json!({"chan_pending": {}}), &request, Network::Regtest).is_err());
+        request.kind = ChannelKind::Taproot;
+        assert!(output(&asks("1000000"), &request, Network::Regtest).is_err());
     }
 
     #[test]

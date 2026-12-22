@@ -19,10 +19,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use nostr_sdk::prelude::MockRelay;
 use vortex_ng_chain::{Auth, CoreRpc};
 use vortex_ng_core::bitcoin::{Address, Network};
 use vortex_ng_core::tx::random_u64;
+use vortex_ng_nostr::testing::mock_relay;
 
 const MAKERS: usize = 3;
 
@@ -118,7 +118,7 @@ async fn a_mix_sweeps_through_the_mixdepths_with_a_new_maker_each_round() {
     )
     .unwrap();
     assert_eq!(rpc.network().unwrap(), Network::Regtest, "regtest only");
-    let relay = MockRelay::run().await.unwrap();
+    let relay = mock_relay().await;
     let relay_url = relay.url().await.to_string();
 
     let dir = std::env::temp_dir().join(format!(

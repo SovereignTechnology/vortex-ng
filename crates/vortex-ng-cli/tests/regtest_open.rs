@@ -6,6 +6,11 @@
 //! - A round that cannot find its makers after the open: the open is cancelled, nothing stays pending on A.
 //! - A public anchors channel, in a `wsh0` round: refused before the round while A's own wallet cannot keep
 //!   LND's anchor reserve; once it can, it opens, and B announces it.
+//! - An open whose peer signed for a transaction that never goes out: LND names the output it was given, and
+//!   abandoning the channel leaves nothing pending on A.
+//!
+//! A's own wallet is empty until the public channel: every coin the first round spends is a vortex-ng wallet's,
+//! so its funding transaction is one LND did not build and has no inputs in.
 //!
 //! A's macaroon has only the calls the usage text names for `--open-channel`. Skipped unless tools/lnd-itest/open.py
 //! set the environment; it runs this with Bitcoin Core and LND from pinned tarballs.
@@ -19,10 +24,17 @@ use std::process::{Child, Command, Output, Stdio};
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
-use nostr_sdk::prelude::MockRelay;
 use vortex_ng_chain::{Auth, CoreRpc};
-use vortex_ng_core::bitcoin::{Address, Network, Txid};
+use vortex_ng_core::bitcoin::hashes::Hash;
+use vortex_ng_core::bitcoin::secp256k1::PublicKey;
+use vortex_ng_core::bitcoin::{
+    Address, Amount, Network, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid,
+    Witness, absolute, transaction,
+};
 use vortex_ng_core::tx::random_u64;
+use vortex_ng_ln::funding::{ChannelFunder, ChannelKind, OpenRequest};
+use vortex_ng_ln::lnd::Lnd;
+use vortex_ng_nostr::testing::mock_relay;
 
 const CAPACITY: u64 = 1_000_000;
 
@@ -195,7 +207,7 @@ async fn a_round_funds_a_channel_with_the_takers_own_output() {
     )
     .unwrap();
     assert_eq!(rpc.network().unwrap(), Network::Regtest, "regtest only");
-    let relay = MockRelay::run().await.unwrap();
+    let relay = mock_relay().await;
     let relay_url = relay.url().await.to_string();
 
     let dir = std::env::temp_dir().join(format!(
@@ -443,6 +455,63 @@ async fn a_round_funds_a_channel_with_the_takers_own_output() {
     })
     .await;
     println!("public anchors channel {point} open and announced");
+
+    // Last, since B keeps its side of an abandoned channel pending and takes one pending channel per peer: the
+    // peer signs for a transaction (nobody signs it here), then the channel is let go.
+    let lnd = Lnd::open(rest, Path::new(cert), Path::new(macaroon)).unwrap();
+    let (key, host) = peer.split_once('@').unwrap();
+    let request = OpenRequest {
+        peer: PublicKey::from_str(key).unwrap(),
+        peer_address: Some(host.to_string()),
+        capacity_sat: CAPACITY,
+        announce: false,
+        kind: ChannelKind::Taproot,
+    };
+    let mut open = lnd.open_pending(&request, Network::Regtest).unwrap();
+    assert_eq!(open.funding(), None);
+    let pays = |sats: u64, script: ScriptBuf| TxOut {
+        value: Amount::from_sat(sats),
+        script_pubkey: script,
+    };
+    // Two outputs before the channel's: LND must name the third.
+    let unsigned = Transaction {
+        version: transaction::Version::TWO,
+        lock_time: absolute::LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint {
+                txid: Txid::from_byte_array([7; 32]),
+                vout: 1,
+            },
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::ENABLE_LOCKTIME_NO_RBF,
+            witness: Witness::new(),
+        }],
+        output: vec![
+            pays(CAPACITY, sink.script_pubkey()),
+            pays(50_000, sink.script_pubkey()),
+            pays(CAPACITY, open.funding_script().to_owned()),
+        ],
+    };
+    let spent = pays(3 * CAPACITY, sink.script_pubkey());
+    open.verify(&unsigned, &[spent]).unwrap();
+    let funding = OutPoint {
+        txid: unsigned.compute_txid(),
+        vout: 2,
+    };
+    assert_eq!(open.funding(), Some(funding));
+    let point = funding.to_string();
+    let pending = lncli("VORTEX_NG_LNCLI_A", &["pendingchannels"]);
+    assert!(
+        pending.contains(&point),
+        "not pending where it was funded: {pending}"
+    );
+    open.abandon().unwrap();
+    let pending = lncli("VORTEX_NG_LNCLI_A", &["pendingchannels"]);
+    assert!(
+        pending.contains("\"pending_open_channels\": []"),
+        "an abandoned open stayed pending: {pending}"
+    );
+    println!("the open whose transaction never went out was abandoned");
 
     drop(processes);
     std::fs::remove_dir_all(&dir).unwrap();

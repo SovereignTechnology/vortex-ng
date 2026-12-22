@@ -16,6 +16,7 @@ fn config(directories: &[&TestDirectory], network: &str) -> OnionConfig {
         timeout: Duration::from_secs(5),
         peers: PeerPolicy::Relay,
         serve: Serve::None,
+        tunnel: None,
     }
 }
 
@@ -222,6 +223,114 @@ async fn an_unlinked_line_comes_from_a_stranger() {
     assert!(matches!(commands.as_slice(), [Command::Hp2(_)]));
 }
 
+/// A tunnel to loopback directories whose task, once both ends are done, waits for `release` before it ends and
+/// closes the channel's stream, as a bridge session's task does while it still carries a line to the relays.
+#[derive(Debug)]
+struct Stalling {
+    release: tokio::sync::watch::Receiver<bool>,
+}
+
+impl Tunnel for Stalling {
+    fn open<'a>(
+        &'a self,
+        directory: &'a Directory,
+        _identity: &'a NickIdentity,
+        _network: &'a str,
+        _route: usize,
+    ) -> TunnelFuture<'a> {
+        Box::pin(async move {
+            let conn = tokio::net::TcpStream::connect((directory.host.as_str(), directory.port))
+                .await
+                .map_err(|e| e.to_string())?;
+            let (ours, theirs) = tokio::io::duplex(4096);
+            let mut release = self.release.clone();
+            tokio::spawn(async move {
+                // Each way copied on its own: the channel's end stays open after the directory's closes, until
+                // the task ends.
+                let (mut from_channel, mut to_channel) = tokio::io::split(theirs);
+                let (mut from_directory, mut to_directory) = conn.into_split();
+                let up = async {
+                    let _ = tokio::io::copy(&mut from_channel, &mut to_directory).await;
+                    let _ = to_directory.shutdown().await;
+                };
+                let down = tokio::io::copy(&mut from_directory, &mut to_channel);
+                let _ = tokio::join!(up, down);
+                let _ = release.wait_for(|go| *go).await;
+            });
+            let stream: BoxedStream = Box::new(ours);
+            Ok(stream)
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_tunneled_publication_keeps_its_place_until_the_tunnel_is_done() {
+    let directory = TestDirectory::start("regtest", None).await;
+    let (release, stalled) = tokio::sync::watch::channel(false);
+    let mut cfg = config(&[&directory], "regtest");
+    cfg.tunnel = Some(Arc::new(Stalling { release: stalled }));
+    let maker = OnionChannel::connect(NickIdentity::generate(), cfg, &Outbound::Direct)
+        .await
+        .unwrap();
+    settled(&[&directory], 1).await;
+    let line = format!("!hp2 {}", "cd".repeat(32));
+    for _ in 0..MAX_UNLINKED {
+        maker.publish_unlinked(&line).await.unwrap();
+    }
+    // Every line reached the directory, and its throwaway nick left; the tunnel's tasks have not ended.
+    let published = || {
+        directory
+            .received()
+            .iter()
+            .filter(|(_, kind, l)| *kind == PUBMSG && l.ends_with(&line))
+            .count()
+    };
+    assert!(eventually(|| published() == MAX_UNLINKED && directory.nicks().len() == 1).await);
+    // Every place is taken: as many lines again wait for one, and the next is refused. None goes meanwhile.
+    for _ in 0..MAX_UNLINKED {
+        maker.publish_unlinked(&line).await.unwrap();
+    }
+    assert!(maker.publish_unlinked(&line).await.is_err());
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(published(), MAX_UNLINKED);
+    // Once the tunnel's tasks end, the places are free again: the lines that waited go, and so does a new one.
+    release.send(true).unwrap();
+    assert!(eventually(|| published() == 2 * MAX_UNLINKED).await);
+    maker.publish_unlinked(&line).await.unwrap();
+    assert!(eventually(|| published() == 2 * MAX_UNLINKED + 1).await);
+}
+
+#[tokio::test]
+async fn a_line_still_waiting_when_the_channel_stops_never_goes() {
+    let directory = TestDirectory::start("regtest", None).await;
+    let (release, stalled) = tokio::sync::watch::channel(false);
+    let mut cfg = config(&[&directory], "regtest");
+    cfg.tunnel = Some(Arc::new(Stalling { release: stalled }));
+    let maker = OnionChannel::connect(NickIdentity::generate(), cfg, &Outbound::Direct)
+        .await
+        .unwrap();
+    settled(&[&directory], 1).await;
+    let line = format!("!hp2 {}", "cd".repeat(32));
+    let published = || {
+        directory
+            .received()
+            .iter()
+            .filter(|(_, kind, l)| *kind == PUBMSG && l.ends_with(&line))
+            .count()
+    };
+    for _ in 0..MAX_UNLINKED {
+        maker.publish_unlinked(&line).await.unwrap();
+    }
+    assert!(eventually(|| published() == MAX_UNLINKED).await);
+    // One more waits for a place; the channel stops; then the places come free. The lines under way finished,
+    // and the one waiting does not start.
+    maker.publish_unlinked(&line).await.unwrap();
+    maker.shutdown().await;
+    release.send(true).unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(published(), MAX_UNLINKED);
+}
+
 #[tokio::test]
 async fn lines_are_bounded() {
     let long = format!("{}\n", "x".repeat(wire::MAX_RECEIVE_LINE + 10));
@@ -244,6 +353,31 @@ async fn lines_are_bounded() {
         Some(7000)
     );
     assert_eq!(Directory::parse("bad host:1"), None);
+}
+
+#[test]
+fn a_directory_may_be_given_its_identity() {
+    let given = Directory::parse_with_id("127.0.0.1:7000#dir.test:5222").unwrap();
+    assert_eq!(
+        (given.host.as_str(), given.port, given.id.as_deref()),
+        ("127.0.0.1", 7000, Some("dir.test:5222"))
+    );
+    assert_eq!(
+        Directory::parse_with_id("127.0.0.1:7000"),
+        Directory::parse("127.0.0.1:7000")
+    );
+    // An onion's identity is its name; one given for it, an empty one or one with a space is refused.
+    let onion = format!("{}.onion:5222", "a".repeat(56));
+    assert!(Directory::parse(&onion).unwrap().id.is_some());
+    assert_eq!(Directory::parse_with_id(&format!("{onion}#other")), None);
+    assert_eq!(Directory::parse_with_id("127.0.0.1:7000#"), None);
+    assert_eq!(Directory::parse_with_id("127.0.0.1:7000#a b"), None);
+    assert_eq!(
+        Directory::parse_with_id(&format!("127.0.0.1:7000#{}", "i".repeat(256))),
+        None
+    );
+    // `Directory::parse`, which reads announced locations, takes no identity.
+    assert_eq!(Directory::parse("127.0.0.1:7000#dir.test:5222"), None);
 }
 
 /// Wait until `check` holds (connections and forwarding finish in the background).

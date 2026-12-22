@@ -26,9 +26,11 @@ tokio = { workspace = true }
 futures = { workspace = true }
 
 [dev-dependencies]
+vortex-ng-nostr = { workspace = true, features = ["test-util"] }
 vortex-ng-channel = { workspace = true, features = ["test-util"] }
 vortex-ng-onion = { workspace = true, features = ["test-util"] }
 vortex-ng-irc = { workspace = true, features = ["test-util"] }
+vortex-ng-bridge = { workspace = true }
 nostr-sdk = { workspace = true, features = ["local-relay"] }
 tokio-tungstenite = { workspace = true }
 serde_json = { workspace = true }

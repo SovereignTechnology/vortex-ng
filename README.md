@@ -47,6 +47,7 @@ unaudited: mainnet wallets are refused. Do not use it with real funds.**
 | `vortex-ng-nostr` | The Nostr message channel |
 | `vortex-ng-onion` | JoinMarket's onion directory channel |
 | `vortex-ng-irc` | JoinMarket's IRC channel |
+| `vortex-ng-bridge` | The onion channel carried over Nostr to a bridge: the client's tunnel and the bridge service (draft, regtest only) |
 | `vortex-ng-wallet` | JoinMarket-compatible wallet (mixdepths per pit, fidelity bonds) |
 | `vortex-ng-chain` | Chain backend over Core-compatible JSON-RPC (Bitcoin Core or rbitcoin) |
 | `vortex-ng-ln` | Lightning channel funding (LND, Core Lightning, LDK) |
@@ -61,8 +62,9 @@ rings (JMP-0014), credential market (JMP-0012/13) · M6 external funding for Ecl
 
 ## Command line
 
-`vortex-ng` has the wallet commands, `orderbook`, `maker`, `coinjoin`, `balance`, `coins` and `lnd-coins`, and
-`pools`, `pool join` and `pool create` for joinstr pools.
+`vortex-ng` has the wallet commands, `orderbook`, `maker`, `coinjoin`, `balance`, `coins` and `lnd-coins`,
+`pools`, `pool join` and `pool create` for joinstr pools, and `bridge`, which carries JoinMarket's onion
+directory channel over Nostr for peers that cannot reach Tor.
 
 ```
 vortex-ng wallet new          --wallet <file> --network <network> [--words 12|24] [--birthday <height>]
@@ -78,7 +80,7 @@ vortex-ng maker     --wallet <file> where node (--fee-rel <fraction> | --fee-abs
 vortex-ng coinjoin  --wallet <file> where node (--amount <sats> | --sweep) [--makers <n>]
                     [--min-makers <n>] [--mixdepth 0-4] [--destination <address>] [--pit sw0|tr0|wsh0]
                     [--fee-rate <sat/vB>] [--max-maker-fee <sats>] [--wait <seconds>]
-                    [--allow-bondless-fees] [--strict-routes] [--avoid-used]
+                    [--allow-bondless-fees] [--strict-routes] [--avoid-used] [--min-confirmations <n>]
                     [--from-closes | --from-lnd lnd [--merge-closes]] [--yes]
 vortex-ng mix       --wallet <file> --password-file <file> where node --rounds <n>
                     [--from-mixdepth 0-4] [--gap <min>-<max>] [--makers <n>] [--pit sw0|tr0|wsh0]
@@ -87,6 +89,11 @@ vortex-ng mix       --wallet <file> --password-file <file> where node --rounds <
 vortex-ng balance   --wallet <file> node [--pit sw0|tr0|wsh0]
 vortex-ng coins     --wallet <file> node [--pit sw0|tr0|wsh0] [--mixdepth 0-4] [--closes-only] [--outpoints]
 vortex-ng lnd-coins --network <network> lnd [--closes-only] [--outpoints]
+vortex-ng bridge    --network <network> --relays <url[,url...]> --directories <host:port[,...]>
+                    --key-file <file> [--pow <bits> | --tokens-file <file>] [--sessions <n>]
+                    [--per-directory <n>] [--lines-per-min <n>] [--bytes-per-min <n>]
+                    [--proxy <address> | --direct]
+vortex-ng bridge tokens --key-file <file> --tokens-file <file> --out <file> [--count <n>] [--sessions <n>]
 ```
 
 `where` is at least one of these, and none is on by default:
@@ -98,18 +105,40 @@ vortex-ng lnd-coins --network <network> lnd [--closes-only] [--outpoints]
   content, 4 subscriptions, 32 tags, and no AUTH, payment, restricted writes or proof of work. Use at least three
   relays run by different operators.
   The pool commands (joinstr, another protocol) use their relays as given. A relay named twice is used once.
-- `--directories <host:port[,...]>`: JoinMarket's onion directory nodes.
+- `--directories <host:port[,...]>`: JoinMarket's onion directory nodes. A directory node that is not a v3 onion
+  may be written `host:port#id`, with the identity its nick authentication names (JMP-0005); an onion's follows
+  from its name. A command then names that identity in its nick proof when the directory node asks for one (the
+  proof binds the nick to that label; it does not make the node prove it holds the identity, and a node that
+  asks for no proof gets none, as with onions), `vortex-ng bridge` announces it, and through `--bridge` only the
+  bridges that announce it are used for that node. A location given twice is taken once, with the identity given
+  in either place; two different identities for one location are refused. Without `#id`, the first
+  `--bridge` that announces the node decides its identity; a later one that announces another is not used for
+  it, with a word on stderr.
+- `--bridge <nprofile[,...]>`: one to four bridges (`docs/jmp/jmp-draft-onion-bridge.md`) that carry the onion
+  directory channel over Nostr, for a machine that cannot reach Tor. Every directory node is then reached
+  through a bridge that announces it, a different one for each connection in turn, and the next one when a
+  connection through one fails. Without `--directories`, all the directory nodes the bridges announce, up to
+  sixteen (with more, the command stops: name the ones to use). That takes the bridges' word for which
+  directory nodes there are, so name them to decide that yourself. Only the relays an `nprofile` names are
+  used for that bridge's sessions, whatever else it announces. A nick behind a bridge connects to nobody else,
+  so `maker --serve-onion` is refused with it. A bridge that asks for a token is used only with
+  `--bridge-tokens <file>`: a file only you can read, one line per bridge with its key and token, as its
+  operator hands them out. Each token goes to its own bridge only, and pays for every session through it, so
+  that bridge can link all your nicks there (a maker's throwaway `!hp2` nick with its own), and its operator
+  may know whom the token went to. Bridges that ask for work have no token to link nicks by, though any bridge
+  still sees when each session comes and goes.
 - `--irc <host:port[,...]>`: JoinMarket's IRC pit, as joinmarket-clientserver uses it. IRC uses TLS with
   certificate checks unless the host is an onion (Tor encrypts it) or loopback. `irc://host:port` asks for plain
   text and works on regtest only.
 
-`--directories` and `--irc` work on regtest only in this pre-release and are refused on any other network
-(ADR 0007). Outside regtest they also need Tor, so they refuse `--direct`. On several channels at once a
+`--directories`, `--bridge` and `--irc` work on regtest only in this pre-release and are refused on any other
+network (ADR 0007). Outside regtest `--directories` and `--irc` also need Tor, so they refuse `--direct`;
+`--bridge` is for machines without it. On several channels at once a
 maker uses one nick on all of them and a taker a different nick on each, and a round stays on the channel its
 `!fill` came on. An IRC server whose signature domain (its `NETWORK` name) could be mistaken for another
 channel's is refused.
 
-`maker --serve-onion <name>.onion:<port>` (with `--directories`) serves a v3 onion service that your Tor daemon
+`maker --serve-onion <name>.onion:<port>` (with `--directories`, not `--bridge`) serves a v3 onion service that your Tor daemon
 already forwards to `127.0.0.1:<port>` (in torrc, `HiddenServiceDir` and `HiddenServicePort <port>
 127.0.0.1:<port>`). The maker listens there and names it to the directory nodes, so a taker can connect to it
 directly and keep the rest of the round off the directories. Publishing an onion through Tor's control port is
@@ -123,10 +152,58 @@ What each channel shows, and to whom (ADR 0007 has the reasons):
 | onion directory nodes, relaying (a maker that serves no onion: a vortex-ng maker without `--serve-onion`) | every private line's sender, recipient, size and timing; the encrypted steps stay encrypted from an operator that only reads them, but `!fill` (order id, amount, commitment) and `!pubkey` are plain text | offers, `!orderbook`, `!hp2`; a nick's presence |
 | onion directory nodes, when a taker connects to a maker's onion directly | that the two nicks are in contact (the maker's offer to the taker), none of the rest of their round, with two exceptions: a taker that sends its `!fill` through the directories before it connects, as some do, shows them that `!fill` and the maker's `!pubkey`; a maker that answers through the directories anyway, as some do, shows them its answers, `!pubkey` in plain text | the same |
 | an IRC server | everything a relaying directory node sees, in its own logs | the same as on the directories |
+| a bridge (`--bridge`) | for each nick it carries, what a relaying directory node sees, plus the relays that nick's tunnel uses and the timing of its messages there; not the nick's address, which only those relays see | what they see on the directories |
 
 The table describes an operator that reads. A relaying operator that also adds or changes lines can do more,
 because a line's signature covers neither its command nor its recipient; how far that goes, and what vortex-ng
 can do about it, is tracked in issue #52.
+
+`vortex-ng bridge` runs a bridge: it announces itself on its relays (one to five), reaches only the
+directory nodes `--directories` names, with one connection per nick it carries, each on a Tor circuit of its
+own (directly on regtest), and passes lines through within the limits it announces. Public lines have one
+more limit, not announced: 600 copies a minute to all its clients together, each session a line goes to
+counting once. Past it a copy is dropped and never sent later, so a public line (an offer, or a taker's
+commitment) can reach some of the bridge's clients and miss others, on any directory. The bridge's key is
+made in `--key-file` the first time, readable by its owner only, and kept there. At start it prints the
+`--bridge` value clients give, an `nprofile` of its key and relays. Opening a session costs `--pow` bits of
+work (default 24); vortex-ng's clients do up to 28 and leave out a bridge that asks for more. A bridge started
+again does not answer the `open`s its relays held for it when it subscribed, since it cannot tell which it
+answered before it stopped: a client whose `open` went out while the bridge was down gets no answer, and that
+try fails (vortex-ng's clients go on to their next bridge, if they have one, and a later attempt sends a fresh
+`open`). For its first ten minutes it counts on each relay saying when it has sent all it held (EOSE, as relays
+do): it takes no `open` from one that does not until then (an open session's frames still come through), and none
+at all if its relays held more than 100,000 `open`s its terms admit (each counted once, however many wraps carry
+it; a token pays for those it sets aside from its 16 attempts). An `open` sent while it starts can go unanswered
+even through a relay that has caught up, when a slower relay hands it over first; that try fails the same way. Past
+100,000 it remembers none of those it drops, so a later copy of one can still open a session after the ten minutes,
+while its date is within five minutes of the bridge's clock.
+
+With `--tokens-file <file>` instead, a session costs one session of a token the operator issued.
+`vortex-ng bridge tokens` mints them: `--count` tokens (default 1), each good for `--sessions` sessions (default
+1), written to `--out`, a new file only its owner can read, one line per token (the bridge's key and the token)
+to hand to one client. The tokens file keeps only each token's SHA-256 and how many sessions it was issued for;
+a running bridge reads it again when it changes, so new tokens work at once and taking a line out revokes that
+token; a file it cannot read as one (a bad line, writable by others, owned by another user, or with a second
+name) accepts no token until it is fixed, and the bridge says so. Both files must sit in a directory, and below
+directories, that only you or root can change (sticky ones like `/tmp` aside). A last line without its newline is one `bridge tokens` is still
+writing: the bridge skips it and goes on, so cutting a line short does not stop the others. The sessions spent go
+in `<tokens-file>.spent`, made with a new tokens file and written to disk before the bridge says a session is
+open, with the id of each `open` spent on, so a restart neither gives a session back nor spends one twice. Keep
+the two together: neither the bridge nor `bridge tokens` goes on with a tokens file that issues tokens and has
+lost its log, and restoring an older log gives back the sessions spent since. Stop the bridge before moving,
+replacing or restoring the log: one put in its place while it runs makes it accept no token until restarted. A
+log that others could write, even for a while, may have been opened by them then, and a descriptor opened then
+writes whatever is put in that file later: with the bridge stopped, restore a copy made before into a new file only
+you can read and write, in the same directory, and rename it over the log (never copy over the log in place); or
+start a new tokens file.
+Only a session that opens costs one: a token's session is held while the bridge reaches the directory, given back
+if it cannot, and given back again (a `refund` line in the log) if every relay refused the bridge's `opened`. It
+stays spent if the bridge does not learn whether `opened` got out (the relays did not answer in time), or stops
+between writing the spend and sending `opened`, or stops while a refund it owes is not written yet (a log that
+did not take it then is written to at the next look that finds it fit): a crash costs at most the sessions opening
+at that moment and the refunds still owed, and the restarted bridge does not answer those `open`s again. A refusal
+costs nothing, though a token gets no answer past sixteen `open`s in a ten-minute window that starts with its
+first, and a token the bridge did not issue or that is spent gets no answer.
 
 A maker's single nick, and the nick key its private lines carry, link its presence on all its channels, as in
 JoinMarket. A taker's nicks differ per channel, so they cannot be linked from one round to the next; within
@@ -190,6 +267,34 @@ one round the makers can link them, since every one of them sees the round's com
     ```
 
     The first four calls are enough for `lnd-coins`.
+- **Into a Lightning channel, opened by the round** (issue #65, ADR 0004). `coinjoin --amount <capacity>
+  --open-channel <node key>[@host:port] lnd` makes the taker's own equal output the funding output of a channel
+  from your LND node to that peer, paid with this wallet's coins. The makers see an ordinary output of the pit.
+  - A private taproot channel (the default) needs `--pit tr0`. `--public` opens an announced anchors channel and
+    needs `--pit wsh0`; announcing it publishes that output as a channel. LND keeps 10,000 sat of the node's own
+    wallet per announced anchors channel (at most 100,000), and a `--public` open is refused before the round
+    when the wallet holds less.
+  - The taker signs only once the peer has signed the channel's first commitment for this very output. If the
+    command stops before the broadcast, whatever the reason, it lets the channel go: cancelled before the peer
+    signed, abandoned after. The peer keeps its side until its own timeout, and may refuse another open from the
+    same node until then.
+  - **If the broadcast call fails, the channel stays pending, and the command says so.** The transaction may be
+    out all the same. Do not abandon such a channel while its transaction could still confirm: its coins would
+    be lost. It is safe once another transaction that spends one of its inputs has confirmed.
+  - If the process is killed during the round, nobody lets the channel go. If `lncli pendingchannels` lists it,
+    the same rule holds: abandon it only when its transaction cannot confirm any more.
+  - The peer waits eight minutes for the whole round, so `--wait` is at most 120.
+  - **This macaroon is as good as the node's money.** LND has no permission for "open with a funding shim only":
+    whoever holds it can open channels with the node's own coins and abandon its channels, which can lose their
+    coins. Keep it mode 600, and bake it for exactly these calls (`WalletBalance` only for `--public`):
+
+    ```
+    lncli bakemacaroon --save_to vortex-open.macaroon \
+      uri:/lnrpc.Lightning/GetInfo uri:/lnrpc.Lightning/OpenChannel \
+      uri:/lnrpc.Lightning/FundingStateStep uri:/lnrpc.Lightning/AbandonChannel \
+      uri:/lnrpc.Lightning/ConnectPeer uri:/lnrpc.Lightning/WalletBalance
+    chmod 600 vortex-open.macaroon
+    ```
 - No command hands out an address twice: each is written to `<wallet>.claims` (the highest index per pit,
   mixdepth and chain) before it leaves the process, and every command starts past them, so a failed or
   unconfirmed round's addresses do not come back in the next one, whichever command or process asks.
@@ -199,7 +304,9 @@ one round the makers can link them, since every one of them sees the round's com
   round, or whoever carries the lines, can get an honest maker left out, so `n` is also how far they could thin
   out a round.
 - Every PoDLE commitment sent is first written to `<wallet>.podle` (the public value makers broadcast, one
-  per line): a commitment is spent even by a round that fails, and each coin has three.
+  per line): a commitment is spent even by a round that fails, and each coin has three. Commands on one wallet
+  take turns at the file, but a vortex-ng older than this one writes it without waiting its turn: stop every
+  older command on a wallet before running this one on it, or the two could send one commitment twice.
 - `maker` keeps the commitments it has seen used in `<wallet>.commitments`, so a restarted maker still
   refuses them: the ones it verified before showing its coins (on disk first; if that write fails, the round
   is refused) and the ones others announced (`!hp2`). The file holds the public values only, and is rewritten
@@ -216,14 +323,17 @@ one round the makers can link them, since every one of them sees the round's com
   without aut-ct has no defence against one party taking many places.
 - `coinjoin --sweep` spends every spendable confirmed coin of the pit (`--pit`, `sw0` unless given) in the
   mixdepth, with no change output, as JoinMarket's sweep does; coins of the other pits stay where they are, and
-  so does a coinbase output under 100 confirmations (consensus lets it be spent only then). The amount
-  is what is left once the chosen makers' fees and the mining fee are paid, worked out when the makers are
-  known. `mix --rounds <n>` does `<n>` sweeps in a row, mixdepth to mixdepth, each (the first included) waiting
-  for the five confirmations makers ask of a commitment, and the later ones a random gap (`--gap`, minutes) too.
-  Each round leaves out the makers, and the fidelity bonds, of the rounds before it, however long the mix runs:
-  they are kept in `<wallet>.avoid` for a week past the mix's last round, which `coinjoin --avoid-used` reads and
-  adds to too. Makers see ordinary rounds (issue #63; phase 1 of
-  bipnip's CoinJoin channel cycle).
+  so does a coinbase output under 100 confirmations (consensus lets it be spent only then). The amount is what
+  is left once the chosen makers' fees and the mining fee are paid, worked out when the makers are known. `mix
+  --rounds <n>` does `<n>` sweeps in a row, mixdepth to mixdepth, each (the first included) waiting for the
+  five confirmations makers ask of a commitment, and the later ones a random gap (`--gap`, minutes) too. A
+  round spends no coin shallower than that (`coinjoin --min-confirmations 5`), so a payment that reaches the
+  mixdepth during the mix stays behind until it is five deep. Each round leaves out the makers, and the
+  fidelity bonds, of the rounds before it, however long the mix runs: they are kept in `<wallet>.avoid` for a
+  week past the mix's last round, which `coinjoin --avoid-used` reads and adds to too. A maker is known by its
+  nick and its bond, so somebody who runs several makers can be met again. A node that goes away between rounds
+  (a restart, say) is waited for, up to a day. Makers see ordinary rounds (issue #63; phase 1 of bipnip's
+  CoinJoin channel cycle).
 - The commands that spend coins share `<wallet>.claims` beside the wallet file: every coin a maker's round, a
   `coinjoin` or a pool holds, until when, and the highest address index handed out on each chain, read and
   written under a file lock. A coin one of them holds is never put into another's transaction and no address

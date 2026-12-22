@@ -24,7 +24,7 @@ serde_json = { workspace = true }
 # In-process Tor (arti): one isolated circuit set per nick behind a local SOCKS shim.
 tor = ["vortex-ng-channel/tor"]
 # Test helpers for other crates' tests (`vortex_ng_nostr::testing`). Never needed to run vortex-ng.
-test-util = ["vortex-ng-channel/test-util"]
+test-util = ["vortex-ng-channel/test-util", "nostr-sdk/local-relay"]
 
 [dev-dependencies]
 nostr-sdk = { workspace = true, features = ["local-relay"] }

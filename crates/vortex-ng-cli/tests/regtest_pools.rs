@@ -19,10 +19,10 @@ use std::process::{Child, Command, Output, Stdio};
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
-use nostr_sdk::prelude::MockRelay;
 use vortex_ng_chain::{Auth, CoreRpc};
 use vortex_ng_core::bitcoin::{Address, Network, OutPoint, Txid};
 use vortex_ng_core::tx::random_u64;
+use vortex_ng_nostr::testing::mock_relay;
 
 /// Regtest halves the subsidy every 150 blocks.
 const HALVING: u32 = 150;
@@ -210,7 +210,7 @@ async fn a_maker_and_a_pool_share_one_wallet_without_sharing_a_coin() {
     rpc.generate_to_address(100, &sink).unwrap();
     let denomination = (value - SLACK).to_string();
 
-    let relay = MockRelay::run().await.unwrap();
+    let relay = mock_relay().await;
     let relay_url = relay.url().await.to_string();
     let node = [
         "--rpc-url",
