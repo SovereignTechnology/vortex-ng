@@ -67,10 +67,15 @@ otherwise cancel the open and start again with a new one.
 
 - Before step 3, the taker cancels the pending open on its node and MUST NOT use that funding scriptPubKey
   again.
-- After step 3 and before broadcast (for example, a broadcast failure or a maker's input spent elsewhere), the
-  taker MUST NOT broadcast a different transaction paying the same funding output; it abandons the pending
-  channel on its node. The peer may keep the pending channel until its own timeout (2016 blocks in deployed
-  implementations), and a peer that accepts one pending channel per node will refuse a new open until then.
+- After step 3, while the transaction has surely not been broadcast (for example, a maker's input was spent
+  elsewhere, or the taker's own node would refuse it), the taker MUST NOT broadcast a different transaction
+  paying the same funding output; it abandons the pending channel on its node. The peer may keep the pending
+  channel until its own timeout (2016 blocks in deployed implementations), and a peer that accepts one pending
+  channel per node will refuse a new open until then.
+- Once the taker has tried to broadcast, it MUST NOT abandon the channel while the transaction could still
+  confirm, even if the broadcast reported a failure: the transaction may be out all the same, and the funds of an
+  abandoned channel whose funding confirms are lost. It may abandon the channel once a transaction that
+  conflicts with the funding transaction has confirmed.
 - A taker MUST NOT replace the transaction (RBF): a new txid invalidates the channel. To raise the fee it uses
   CPFP from its change output.
 
@@ -84,7 +89,7 @@ channel. Deployed simple taproot channels are unannounced.
 
 | implementation | step 1 | step 3 | cancel | taproot |
 |---|---|---|---|---|
-| LND 0.21 | `OpenChannel` with `funding_shim.psbt_shim{pending_chan_id, no_publish=true}` | `FundingStateStep.psbt_verify{funded_psbt, skip_finalize=true}` | `FundingStateStep.shim_cancel`; after step 3 `AbandonChannel{pending_funding_shim_only=true}` | `commitment_type=TAPROOT` (7), private only |
+| LND 0.21 | `OpenChannel` with `funding_shim.psbt_shim{pending_chan_id, no_publish=true}` | `FundingStateStep.psbt_verify{funded_psbt, skip_finalize=true}` | `FundingStateStep.shim_cancel`; after step 3 `AbandonChannel{i_know_what_i_am_doing=true}` (`pending_funding_shim_only` refuses a channel opened with a PSBT shim) | `commitment_type=TAPROOT` (7), private only |
 | Core Lightning 26.06 | `fundchannel_start` | `fundchannel_complete{id, psbt}` (unsigned PSBT accepted) | `fundchannel_cancel` | no |
 | LDK 0.2 | `create_channel`, `Event::FundingGenerationReady` | `unsafe_manual_funding_transaction_generated` with the exact funding outpoint (LDK checks nothing and will not broadcast; the taker MUST verify the outpoint's script and amount itself) | force-close the unfunded channel | no |
 | Eclair 0.14, ldk-node 0.7 | no external funding API | — | — | Eclair as peer only |

@@ -23,13 +23,14 @@
 //!   every maker has signed.
 //! - `psbt_verify` lets the open go on before it checks that reserve, so a refused (or unanswered) verify
 //!   may still end in a pending channel, and a `shim_cancel` sent meanwhile does not stop it. From the
-//!   moment the verify is sent, letting the open go watches the node's stream: a pending channel is
-//!   abandoned, which is safe because the taker never signed and the transaction cannot go out.
+//!   moment the verify is sent, letting the open go watches the node's stream and then asks the node to
+//!   abandon the channel, whatever the stream said (a node that shuts down also ends it with an error). That
+//!   is safe because the taker never signed and the transaction cannot go out.
 
 use std::io::{ErrorKind, Read};
 use std::net::{Shutdown, TcpStream};
 use std::str::FromStr;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -57,6 +58,10 @@ const MAX_PENDING_BYTES: usize = 1024 * 1024;
 /// After a `psbt_verify` that failed or went unanswered, how long the node has to say whether the open went
 /// on regardless: the peer's `funding_signed` is one round trip away.
 const SETTLE_WINDOW: Duration = Duration::from_secs(60);
+/// How often it is asked again meanwhile to abandon a channel it does not hold (yet).
+const SETTLE_POLL: Duration = Duration::from_secs(2);
+/// What LND answers when it is told to abandon a channel it does not hold (`channeldb.ErrClosedChannelNotFound`).
+const NO_SUCH_CHANNEL: &str = "unable to find closed channel summary";
 /// What LND keeps in its own wallet for each announced anchors channel, and the most it keeps (lnd
 /// `lnwallet.AnchorChanReservedValue`, `MaxAnchorChanReservedValue`).
 const ANCHOR_RESERVE_PER_CHANNEL_SAT: u64 = 10_000;
@@ -135,6 +140,9 @@ pub trait PendingChannel: Send {
     fn funding_script(&self) -> &Script;
     /// The capacity the node expects that output to hold.
     fn capacity_sat(&self) -> u64;
+    /// An error when the node has given the open up meanwhile (its peer went away, say), or the peer will have by
+    /// now. Before [`PendingChannel::verify`] only.
+    fn still_open(&mut self) -> Result<(), FundingError>;
     /// Hand the node the unsigned transaction and the outputs its inputs spend; returns once the peer has
     /// signed the first commitment (`funding_signed`) for the output this transaction pays. Only then may the
     /// taker sign.
@@ -298,6 +306,34 @@ fn settle(updates: &Receiver<Result<Value, StreamEnd>>, until: Instant) -> Settl
     }
 }
 
+/// Have the node drop the channel it may hold pending at `at`, whose transaction was never signed: the outpoint when
+/// it did, `None` when it holds none. With `settled` the node has said how the open ended, so holding none is its last
+/// word; otherwise the channel may still turn up, and it is asked again every `poll` until `by`. A call that fails is
+/// tried again until then too.
+fn drop_if_pending(
+    at: OutPoint,
+    settled: bool,
+    by: Instant,
+    poll: Duration,
+    mut abandon: impl FnMut(OutPoint) -> Result<bool, FundingError>,
+) -> Result<Option<OutPoint>, FundingError> {
+    loop {
+        let unsure = match abandon(at) {
+            Ok(true) => return Ok(Some(at)),
+            Ok(false) if settled => return Ok(None),
+            Ok(false) => "it holds none so far".to_string(),
+            Err(e) => e.0,
+        };
+        if Instant::now() >= by {
+            return Err(funding_fail(format!(
+                "the node did not say whether the open went on ({unsure}): if it lists a pending channel at {at}, \
+                 abandon it; its transaction was never signed"
+            )));
+        }
+        std::thread::sleep(poll);
+    }
+}
+
 /// What the node's wallet must hold once one more announced anchors channel is open, and what it holds,
 /// when it holds less; from a `/v1/balance/blockchain` answer. Unconfirmed coins count, as in LND's check,
 /// and only the default account's (the one LND signs for at any time), when the answer breaks it out.
@@ -426,6 +462,8 @@ pub struct LndPending {
     handed: Option<OutPoint>,
     /// Where the node says it holds the channel pending, when that is not `handed`: the open to let go.
     elsewhere: Option<OutPoint>,
+    /// How the open's stream ended, once it has: nothing more comes on it.
+    ended: Option<StreamEnd>,
 }
 
 impl std::fmt::Debug for LndPending {
@@ -452,25 +490,34 @@ impl LndPending {
         STANDARD.encode(self.pending_id)
     }
 
-    /// Drop the node's pending channel at `funding`, whose transaction never went out.
-    fn abandon_at(&self, funding: OutPoint) -> Result<(), FundingError> {
-        self.lnd.call(
+    /// Drop the node's pending channel at `funding`, whose transaction never went out: `false` when the node holds
+    /// none there.
+    fn abandon_at(&self, funding: OutPoint) -> Result<bool, FundingError> {
+        let dropped = self.lnd.call(
             "DELETE",
             &format!(
                 "/v1/channels/abandon/{}/{}?i_know_what_i_am_doing=true",
                 funding.txid, funding.vout
             ),
             None,
-        )?;
-        Ok(())
+        );
+        match dropped {
+            Ok(_) => Ok(true),
+            Err(e) if e.0.contains(NO_SUCH_CHANNEL) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// The next update, or an error once `until` has passed.
-    fn next_update(&self, until: Instant) -> Result<Value, FundingError> {
+    fn next_update(&mut self, until: Instant) -> Result<Value, FundingError> {
         let left = until.saturating_duration_since(Instant::now());
         match self.updates.recv_timeout(left) {
             Ok(Ok(update)) => Ok(update),
-            Ok(Err(end)) => Err(funding_fail(format!("the node: {end}"))),
+            Ok(Err(end)) => {
+                let why = funding_fail(format!("the node: {end}"));
+                self.ended = Some(end);
+                Err(why)
+            }
             Err(RecvTimeoutError::Timeout) => Err(funding_fail("the node did not answer in time")),
             Err(RecvTimeoutError::Disconnected) => Err(funding_fail("the node's stream is gone")),
         }
@@ -504,6 +551,29 @@ impl PendingChannel for LndPending {
 
     fn capacity_sat(&self) -> u64 {
         self.capacity_sat
+    }
+
+    fn still_open(&mut self) -> Result<(), FundingError> {
+        if Instant::now() >= self.deadline {
+            return Err(funding_fail(
+                "too late: the peer will have given up the open",
+            ));
+        }
+        loop {
+            match self.updates.try_recv() {
+                Err(TryRecvError::Empty) => return Ok(()),
+                Err(TryRecvError::Disconnected) => {
+                    return Err(funding_fail("the node's stream is gone"));
+                }
+                Ok(Err(end)) => {
+                    let why = funding_fail(format!("the node gave the open up: {end}"));
+                    self.ended = Some(end);
+                    return Err(why);
+                }
+                // The node has no transaction yet: whatever else it says, the channel is not pending.
+                Ok(Ok(_)) => {}
+            }
+        }
     }
 
     fn verify(&mut self, unsigned: &Transaction, prevouts: &[TxOut]) -> Result<(), FundingError> {
@@ -589,41 +659,42 @@ impl PendingChannel for LndPending {
         };
         // The node already said that the channel is pending, though not where it had to be.
         if let Some(at) = self.elsewhere {
-            self.abandon_at(at)?;
-            return Ok(Some(at));
+            return Ok(self.abandon_at(at)?.then_some(at));
         }
         let Some(funding) = self.handed else {
-            shim_cancel()?;
+            // An open the node has given up itself leaves nothing to cancel.
+            if !matches!(self.ended, Some(StreamEnd::Refused(_))) {
+                shim_cancel()?;
+            }
             return Ok(None);
         };
         // The verify was sent: the node may have gone on with the open whatever it answered. The taker has
         // not signed, so the transaction cannot go out, and a pending channel is safe to abandon.
-        match settle(&self.updates, Instant::now() + SETTLE_WINDOW) {
-            Settled::Pending(at) => {
-                let funding = at.unwrap_or(funding);
-                self.abandon_at(funding)?;
-                Ok(Some(funding))
-            }
-            Settled::Refused => Ok(None),
-            Settled::Unknown => {
-                let cancelled = shim_cancel();
-                Err(funding_fail(format!(
-                    "the node did not say whether the open went on ({}): if it lists a pending channel at \
-                     {funding}, abandon it; its transaction was never signed",
-                    match cancelled {
-                        Ok(_) => "its intent is cancelled".to_string(),
-                        Err(e) => e.to_string(),
-                    }
-                )))
-            }
+        let by = Instant::now() + SETTLE_WINDOW;
+        let settled = match &self.ended {
+            Some(StreamEnd::Refused(_)) => Settled::Refused,
+            Some(StreamEnd::Lost(_)) => Settled::Unknown,
+            None => settle(&self.updates, by),
+        };
+        if settled == Settled::Unknown {
+            // If the peer has not signed yet, this ends the open. If it has, the channel turns up below.
+            let _ = shim_cancel();
         }
+        let at = match settled {
+            Settled::Pending(Some(at)) => at,
+            _ => funding,
+        };
+        drop_if_pending(at, settled != Settled::Unknown, by, SETTLE_POLL, |at| {
+            self.abandon_at(at)
+        })
     }
 
     fn abandon(self: Box<Self>) -> Result<(), FundingError> {
         let funding = self
             .funding()
             .ok_or_else(|| funding_fail("not verified: cancel the open instead"))?;
-        self.abandon_at(funding)
+        // A channel the node no longer holds is let go already.
+        self.abandon_at(funding).map(|_| ())
     }
 }
 
@@ -673,7 +744,8 @@ impl ChannelFunder for Lnd {
             "local_funding_amount": request.capacity_sat.to_string(),
             "private": !request.announce,
             "commitment_type": if taproot { "TAPROOT" } else { "ANCHORS" },
-            "scid_alias": taproot,
+            // Without an alias, a private channel's invoices name its short channel id: its funding output.
+            "scid_alias": !request.announce,
             "funding_shim": {"psbt_shim": {"pending_chan_id": STANDARD.encode(pending_id), "no_publish": true}},
         });
         let (stream, socket) = self.send("POST", "/v1/channels/stream", Some(&body), None)?;
@@ -691,6 +763,7 @@ impl ChannelFunder for Lnd {
             verified: false,
             handed: None,
             elsewhere: None,
+            ended: None,
         };
         match pending
             .next_update(Instant::now() + OPEN_ANSWER)
@@ -850,6 +923,49 @@ mod tests {
         drop(to);
         let (_, updates) = channel::<Result<Value, StreamEnd>>();
         assert_eq!(settle(&updates, soon()), Settled::Unknown);
+    }
+
+    #[test]
+    fn an_open_that_may_have_gone_on_is_dropped_wherever_it_turns_up() {
+        let at = OutPoint {
+            txid: Txid::from_byte_array([7; 32]),
+            vout: 2,
+        };
+        // The node's answers in turn, the last one for good; how often it was asked comes back too.
+        let run = |settled: bool, limit: Duration, answers: Vec<Result<bool, FundingError>>| {
+            let mut asked = 0;
+            let got = drop_if_pending(
+                at,
+                settled,
+                Instant::now() + limit,
+                Duration::ZERO,
+                |asks| {
+                    assert_eq!(asks, at);
+                    asked += 1;
+                    answers[(asked - 1).min(answers.len() - 1)].clone()
+                },
+            );
+            (got, asked)
+        };
+        let long = Duration::from_secs(20);
+        // The node refused the open and holds nothing: that is the end of it, with no word to the user.
+        assert_eq!(run(true, long, vec![Ok(false)]), (Ok(None), 1));
+        // It holds the channel although its stream ended with an error (it was shutting down).
+        assert_eq!(run(true, long, vec![Ok(true)]), (Ok(Some(at)), 1));
+        // Away for a moment, then back: asked again.
+        let away = || Err(funding_fail("connection refused"));
+        assert_eq!(run(true, long, vec![away(), Ok(false)]), (Ok(None), 2));
+        // The stream broke before the peer signed: the channel turns up a little later.
+        assert_eq!(
+            run(false, long, vec![Ok(false), Ok(false), Ok(true)]),
+            (Ok(Some(at)), 3)
+        );
+        // Never sure: the user is told where to look.
+        for answer in [Ok(false), away()] {
+            let (got, asked) = run(false, Duration::ZERO, vec![answer]);
+            assert!(got.unwrap_err().0.contains(&at.to_string()));
+            assert_eq!(asked, 1);
+        }
     }
 
     #[test]

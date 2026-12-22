@@ -271,18 +271,26 @@ one round the makers can link them, since every one of them sees the round's com
   --open-channel <node key>[@host:port] lnd` makes the taker's own equal output the funding output of a channel
   from your LND node to that peer, paid with this wallet's coins. The makers see an ordinary output of the pit.
   - A private taproot channel (the default) needs `--pit tr0`. `--public` opens an announced anchors channel and
-    needs `--pit wsh0`; announcing it publishes that output as a channel. LND keeps 10,000 sat of the node's own
-    wallet per announced anchors channel (at most 100,000), and a `--public` open is refused before the round
-    when the wallet holds less.
+    needs `--pit wsh0`; announcing it publishes that output as a channel. A private channel is opened with an
+    alias, so its invoices do not name the output either: both nodes need `protocol.option-scid-alias`. LND
+    keeps 10,000 sat of the node's own wallet per announced anchors channel (at most 100,000), and a `--public`
+    open is refused before the round when the wallet holds less.
   - The taker signs only once the peer has signed the channel's first commitment for this very output. If the
-    command stops before the broadcast, whatever the reason, it lets the channel go: cancelled before the peer
-    signed, abandoned after. The peer keeps its side until its own timeout, and may refuse another open from the
-    same node until then.
+    round fails before the broadcast, the command lets the channel go: cancelled before the peer signed,
+    abandoned after. The peer keeps its side until its own timeout, and may refuse another open from the same
+    node until then.
   - **If the broadcast call fails, the channel stays pending, and the command says so.** The transaction may be
     out all the same. Do not abandon such a channel while its transaction could still confirm: its coins would
-    be lost. It is safe once another transaction that spends one of its inputs has confirmed.
-  - If the process is killed during the round, nobody lets the channel go. If `lncli pendingchannels` lists it,
-    the same rule holds: abandon it only when its transaction cannot confirm any more.
+    be lost. It is safe once another transaction that spends one of its inputs has confirmed. The command also
+    prints the signed transaction, to send by hand. A Bitcoin node that is only restarting is waited for, while
+    the round's coins are held.
+  - If the process is stopped or killed during the round, nobody lets the channel go. The command names the
+    pending channel once the peer has signed. Until it has said `Broadcasting`, that channel is safe to abandon
+    (`lncli abandonchannel --i_know_what_i_am_doing`); after that the rule above holds.
+  - **The Bitcoin node (`--rpc-url`) must be your own, over loopback or a tunnel.** It is asked whether it would
+    take the signed transaction before the channel is past letting go. A node, or somebody in between on plain
+    HTTP, that kept the transaction, called it refused and sent it after the channel was abandoned would lose
+    you the channel's coins.
   - The peer waits eight minutes for the whole round, so `--wait` is at most 120.
   - **This macaroon is as good as the node's money.** LND has no permission for "open with a funding shim only":
     whoever holds it can open channels with the node's own coins and abandon its channels, which can lose their
@@ -302,11 +310,13 @@ one round the makers can link them, since every one of them sees the round's com
   or does not answer within 60 seconds and goes on with at least `n`, up to the moment the transaction goes out;
   after that every maker in it has to sign. Fewer makers is a smaller anonymity set, and another maker in the
   round, or whoever carries the lines, can get an honest maker left out, so `n` is also how far they could thin
-  out a round.
+  out a round. A `--sweep` has no change output, so the fee of a maker left out that way goes to the miners; the
+  command says how much that can be at most.
 - Every PoDLE commitment sent is first written to `<wallet>.podle` (the public value makers broadcast, one
-  per line): a commitment is spent even by a round that fails, and each coin has three. Commands on one wallet
-  take turns at the file, but a vortex-ng older than this one writes it without waiting its turn: stop every
-  older command on a wallet before running this one on it, or the two could send one commitment twice.
+  per line), right before the first maker is asked to join: from then on it is spent, even by a round that
+  fails, and each coin has three. A round that ends sooner (too few suitable makers, say) costs none. Commands on
+  one wallet take turns at the file, but a vortex-ng older than this one writes it without waiting its turn: stop
+  every older command on a wallet before running this one on it, or the two could send one commitment twice.
 - `maker` keeps the commitments it has seen used in `<wallet>.commitments`, so a restarted maker still
   refuses them: the ones it verified before showing its coins (on disk first; if that write fails, the round
   is refused) and the ones others announced (`!hp2`). The file holds the public values only, and is rewritten
@@ -332,8 +342,8 @@ one round the makers can link them, since every one of them sees the round's com
   fidelity bonds, of the rounds before it, however long the mix runs: they are kept in `<wallet>.avoid` for a
   week past the mix's last round, which `coinjoin --avoid-used` reads and adds to too. A maker is known by its
   nick and its bond, so somebody who runs several makers can be met again. A node that goes away between rounds
-  (a restart, say) is waited for, up to a day. Makers see ordinary rounds (issue #63; phase 1 of bipnip's
-  CoinJoin channel cycle).
+  (a restart, say) is waited for, up to a day; a mix whose coin something else spent stops. Makers see ordinary
+  rounds (issue #63; phase 1 of bipnip's CoinJoin channel cycle).
 - The commands that spend coins share `<wallet>.claims` beside the wallet file: every coin a maker's round, a
   `coinjoin` or a pool holds, until when, and the highest address index handed out on each chain, read and
   written under a file lock. A coin one of them holds is never put into another's transaction and no address

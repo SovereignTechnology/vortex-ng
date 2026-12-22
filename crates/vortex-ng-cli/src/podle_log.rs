@@ -117,7 +117,7 @@ impl PodleLog {
         // cut by any rule could lose a used commitment, and the log would then hand it out again.
         file.write_all(entry.as_bytes()).map_err(|e| {
             format!(
-                "{}: {e}: nothing was sent. The log may now end in a broken line, and every command refuses it \
+                "{}: {e}: no maker was filled. The log may now end in a broken line, and every command refuses it \
                  until it is mended by hand. Stop every command on this wallet and keep a copy of the log. A \
                  broken line can hold whole commitments, parts of them, or both, from this command and from an \
                  older vortex-ng, which takes no lock (run none on this wallet beside this one): mend it only if \
@@ -134,14 +134,14 @@ impl PodleLog {
         self.used.insert(line);
         synced.map_err(|e| {
             format!(
-                "{}: {e}: the commitment is in the log, but its directory could not be synced: nothing was sent",
+                "{}: {e}: the commitment is in the log, but its directory could not be synced: no maker was filled",
                 self.path.display()
             )
         })?;
         // On disk, but too late to be used: the caller's time (its coins' hold, say) may be over.
         if Instant::now() >= by {
             return Err(format!(
-                "{}: the commitment was recorded too late to be used: nothing was sent, run it again to pick \
+                "{}: the commitment was recorded too late to be used: no maker was filled, run it again to pick \
                  another",
                 self.path.display()
             ));
@@ -151,7 +151,7 @@ impl PodleLog {
 
     fn late(&self) -> String {
         format!(
-            "{}: the commitment could not be recorded in time: nothing was sent",
+            "{}: the commitment could not be recorded in time: no maker was filled",
             self.path.display()
         )
     }

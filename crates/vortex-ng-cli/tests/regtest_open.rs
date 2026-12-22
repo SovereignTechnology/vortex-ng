@@ -6,8 +6,9 @@
 //! - A round that cannot find its makers after the open: the open is cancelled, nothing stays pending on A.
 //! - A public anchors channel, in a `wsh0` round: refused before the round while A's own wallet cannot keep
 //!   LND's anchor reserve; once it can, it opens, and B announces it.
-//! - An open whose peer signed for a transaction that never goes out: LND names the output it was given, and
-//!   abandoning the channel leaves nothing pending on A.
+//! - An open of a private anchors channel, whose peer signed for a transaction that never goes out: LND names the
+//!   output it was given, and abandoning the channel leaves nothing pending on A.
+//! - An open the peer refuses: an error at once, and nothing pending on A.
 //!
 //! A's own wallet is empty until the public channel: every coin the first round spends is a vortex-ng wallet's,
 //! so its funding transaction is one LND did not build and has no inputs in.
@@ -465,10 +466,12 @@ async fn a_round_funds_a_channel_with_the_takers_own_output() {
         peer_address: Some(host.to_string()),
         capacity_sat: CAPACITY,
         announce: false,
-        kind: ChannelKind::Taproot,
+        // Private, so opened with an alias: both nodes have `protocol.option-scid-alias`, or this would fail.
+        kind: ChannelKind::Anchors,
     };
     let mut open = lnd.open_pending(&request, Network::Regtest).unwrap();
     assert_eq!(open.funding(), None);
+    open.still_open().unwrap();
     let pays = |sats: u64, script: ScriptBuf| TxOut {
         value: Amount::from_sat(sats),
         script_pubkey: script,
@@ -505,6 +508,7 @@ async fn a_round_funds_a_channel_with_the_takers_own_output() {
         pending.contains(&point),
         "not pending where it was funded: {pending}"
     );
+    assert!(pending.contains("\"private\": true"), "{pending}");
     open.abandon().unwrap();
     let pending = lncli("VORTEX_NG_LNCLI_A", &["pendingchannels"]);
     assert!(
@@ -512,6 +516,42 @@ async fn a_round_funds_a_channel_with_the_takers_own_output() {
         "an abandoned open stayed pending: {pending}"
     );
     println!("the open whose transaction never went out was abandoned");
+
+    // What LND says when it is told to abandon a channel it does not hold: letting an open go after a verify that
+    // failed takes these words for "nothing is pending".
+    let unknown = Command::new("sh")
+        .arg("-c")
+        .arg(format!(
+            "{} abandonchannel --i_know_what_i_am_doing {} 0",
+            std::env::var("VORTEX_NG_LNCLI_A").unwrap(),
+            Txid::from_byte_array([9; 32])
+        ))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!unknown.status.success(), "{}", shown(&unknown));
+    assert!(
+        shown(&unknown).contains("unable to find closed channel summary"),
+        "{}",
+        shown(&unknown)
+    );
+
+    // B still counts the abandoned channel as pending, and takes one at a time: it refuses the next open.
+    let asked = Instant::now();
+    let refused = match lnd.open_pending(&request, Network::Regtest) {
+        Ok(_) => panic!("B took a second pending channel"),
+        Err(e) => e.to_string(),
+    };
+    assert!(
+        asked.elapsed() < Duration::from_secs(30),
+        "a refusal is told at once, not waited out"
+    );
+    let pending = lncli("VORTEX_NG_LNCLI_A", &["pendingchannels"]);
+    assert!(
+        pending.contains("\"pending_open_channels\": []"),
+        "a refused open stayed pending: {pending}"
+    );
+    println!("the open B refused left nothing pending: {refused}");
 
     drop(processes);
     std::fs::remove_dir_all(&dir).unwrap();
