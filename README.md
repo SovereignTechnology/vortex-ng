@@ -14,9 +14,12 @@ around JoinMarket's maker/taker market instead of a central coordinator:
   so vortex-ng can share their market; then a bridge for clients without Tor. Tracked in issue #33.
 - **Three pits.** `sw0` (P2WPKH, JMP-0001), `tr0` (taproot, JMP-0010), and `wsh0` (P2WSH 2-of-2, shaped
   exactly like a Lightning funding output; draft in this repo).
-- **Lightning channel opens inside the coinjoin.** A taker's equal-amount output can be the funding output of
-  a taproot channel (in `tr0`) or a regular channel (in `wsh0`); makers see an ordinary output of the pit's
-  type. LND, Core Lightning and LDK can open; any implementation can be the peer.
+- **Lightning channel opens inside the coinjoin (designed, not built yet: M4).** A taker's equal-amount output
+  can be the funding output of a private taproot channel (in `tr0`) or a public regular channel (in `wsh0`);
+  makers see an ordinary output of the pit's type. LND first: in a lab on LND v0.21.8 both kinds opened through
+  its PSBT funding shim, from a transaction with equal outputs that the opening node's own wallet built. Core
+  Lightning and LDK later. Any implementation can be the peer of a regular channel; a taproot channel's peer
+  must support simple taproot channels (LND does).
 - **CoinJoin from a channel close.** A coin a Lightning channel close paid your wallet is recognised from
   the transaction that created it (a mutual close, a force close, or the sweep of one), and
   `coinjoin --from-closes` spends those coins and no others, so they are not merged with coins of another
@@ -50,9 +53,22 @@ unaudited: mainnet wallets are refused. Do not use it with real funds.**
 | `vortex-ng-bridge` | The onion channel carried over Nostr to a bridge: the client's tunnel and the bridge service (draft, regtest only) |
 | `vortex-ng-wallet` | JoinMarket-compatible wallet (mixdepths per pit, fidelity bonds) |
 | `vortex-ng-chain` | Chain backend over Core-compatible JSON-RPC (Bitcoin Core or rbitcoin) |
-| `vortex-ng-ln` | Lightning channel funding (LND, Core Lightning, LDK) |
+| `vortex-ng-ln` | LND: a node's coins and signatures for CoinJoins from its wallet; channel funding is M4 |
 | `vortex-ng-maker`, `vortex-ng-taker` | The two roles |
-| `vortex-ngd`, `vortex-ng-cli` (binary `vortex-ng`) | Daemon and command line |
+| `vortex-ngd`, `vortex-ng-cli` (binary `vortex-ng`) | Daemon (a stub until it becomes bipnip's executor) and command line |
+
+## The CoinJoin channel cycle
+
+![The CoinJoin channel cycle: mixing, channels funded inside CoinJoins, a Mostro trade, closes mixed again](docs/img/coinjoin-cycle.svg)
+
+Phase 1 is built, the rest is planned. The cycle is what vortex-ng is for in
+[bipnip](https://github.com/SovereignTechnology/bipnip): every on-chain step of a Lightning trade's life. Coins are
+mixed in `tr0` rounds, each with makers no earlier round used (phase 1: `mix --pit tr0`, see "Command line"). A
+channel is to be funded as the taker's own equal output of a round, one round per channel (phase 2). The trade is
+to run over those channels on a Mostro instance (phase 3): between LND v0.21.8 nodes in a lab, a payout by hop hint
+crossed a private taproot channel, and one by blinded path failed. Each channel's cooperative close is to pay a
+fresh vortex-ng address, and that coin to be mixed again (phase 4). bipnip's ADR 0012 has the decisions and
+options; the work left here is the channel open in the taker, and `vortex-ngd` as bipnip's executor.
 
 ## Roadmap
 
