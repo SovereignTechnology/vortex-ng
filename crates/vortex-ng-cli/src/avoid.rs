@@ -8,13 +8,16 @@
 //!   takes a new nick when it restarts; its bond stays).
 //!
 //! Every read and write happens under an exclusive lock on the file, as for `<wallet>.claims`; expired lines are
-//! dropped whenever the file is rewritten. A symbolic link is refused, and a line that is not one of the above
-//! is an error: read as empty, the file would let a mix go back to a maker it already used. Nicks and outpoints
-//! only: nothing here could spend.
+//! dropped whenever the file is rewritten. It is rewritten as a new file put in its place, so an interruption
+//! leaves the makers it held, which nothing else remembers. The lock covers the file, not a round: of two rounds
+//! that run at once, each may use a maker the other is using.
+//!
+//! A symbolic link is refused, and a line that is not one of the above is an error: read as empty, the file would
+//! let a mix go back to a maker it already used. Nicks and outpoints only: nothing here could spend.
 
 use std::collections::HashSet;
-use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::fs::OpenOptions;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -137,7 +140,7 @@ impl AvoidLog {
             Ok(meta) if !meta.is_file() => return Err(shown(&"not a file")),
             Ok(_) => {}
         }
-        let mut file: File = crate::files::open_plain(
+        let mut file = crate::files::lock_plain(
             &self.path,
             OpenOptions::new()
                 .read(true)
@@ -146,7 +149,6 @@ impl AvoidLog {
                 .truncate(false),
         )
         .map_err(|e| shown(&e))?;
-        file.lock().map_err(|e| shown(&e))?;
         if file.metadata().map_err(|e| shown(&e))?.len() > MAX_BYTES {
             return Err(shown(&"too large to be an avoid file"));
         }
@@ -159,11 +161,7 @@ impl AvoidLog {
             if !create {
                 return Err(shown(&"a write on a file opened to read"));
             }
-            let fresh = state.text(now);
-            file.seek(SeekFrom::Start(0)).map_err(|e| shown(&e))?;
-            file.set_len(0).map_err(|e| shown(&e))?;
-            file.write_all(fresh.as_bytes()).map_err(|e| shown(&e))?;
-            file.sync_data().map_err(|e| shown(&e))?;
+            crate::files::replace(&self.path, &state.text(now)).map_err(|e| shown(&e))?;
         }
         Ok(result)
     }
