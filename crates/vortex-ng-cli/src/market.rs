@@ -1264,7 +1264,8 @@ impl Opening {
     }
 
     /// The round's transaction `tx` is about to be broadcast: once a copy of it is kept, the channel stays, whatever
-    /// happens. An error means that there is no copy, and that nothing may be broadcast.
+    /// happens. An error means that nothing may be broadcast. The channel stays then too (`self.sending`) unless
+    /// there is surely no copy: whoever finds one may send it.
     fn sending(&mut self, tx: &Transaction) -> Result<(), String> {
         if self.open.is_none() {
             return Ok(());
@@ -1272,10 +1273,12 @@ impl Opening {
         let txid = tx.compute_txid();
         let copy = funding_copy(&self.wallet, &txid);
         if let Err(e) = crate::files::replace(&copy, &format!("{}\n", serialize_hex(tx))) {
-            // It may be there all the same (only its directory was not synced). One that cannot be taken away says
-            // that the channel is to stay, so it does.
-            let _ = std::fs::remove_file(&copy);
-            self.sending = std::fs::symlink_metadata(&copy).is_ok();
+            // It may be there all the same, when only its directory could not be synced. A look that fails does not
+            // say that it is not.
+            self.sending = !matches!(
+                std::fs::symlink_metadata(&copy),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            );
             return Err(format!(
                 "the signed transaction could not be kept in {} ({e})",
                 copy.display()
@@ -2015,8 +2018,11 @@ fn coinjoin_round(
         ));
     }
     // Not kept, it is not broadcast: the channel could open only with this transaction, and whoever finds no copy
-    // of it takes the channel for one to abandon.
-    if let Err(e) = pending.sending(&tx) {
+    // of it takes the channel for one to abandon. With surely no copy anywhere, the coins can still go back.
+    let kept = pending.sending(&tx);
+    if let Err(e) = &kept
+        && !pending.sending
+    {
         let _ = claims.release(&claimed);
         return Err(failed(format!("{e}: nothing was broadcast")));
     }
@@ -2024,13 +2030,18 @@ fn coinjoin_round(
     // back from here: the node could pick one and conflict with it. The hold in `<wallet>.claims` runs out
     // by itself, and the node's lease is kept (a day, or past the mempool's expiry). If the node does not
     // take the longer lease, the one it has runs on, and it may offer the coins again sooner. A channel the
-    // round funds stays on its node for the same reason. All of this holds too when the time ran out after the
-    // transaction was kept: whoever finds it may send it.
-    let broadcast = broadcast_in_time(ran_out, || {
-        ask_through_restart(&mut chain, log_in_again, ran_out, |chain| {
-            chain.broadcast(&tx)
-        })
-    });
+    // round funds stays on its node for the same reason. All of this holds too when there may be a copy of the
+    // transaction and it was not broadcast (the time ran out, or the copy may not last): whoever finds it may send it.
+    let broadcast = match kept {
+        Ok(()) => broadcast_in_time(ran_out, || {
+            ask_through_restart(&mut chain, log_in_again, ran_out, |chain| {
+                chain.broadcast(&tx)
+            })
+        }),
+        Err(e) => Err(failed(format!(
+            "{e}: this command did not broadcast the transaction"
+        ))),
+    };
     if let Some(lease) = lease {
         let held = if broadcast.is_ok() {
             lease.hold_past_mempool_expiry()
@@ -2610,9 +2621,17 @@ mod tests {
         };
         assert_eq!(after(true, &not_kept), ["abandoned"]);
         assert!(!copy.exists());
-        // Unless something stays in the copy's place, which tells the operator to leave the channel.
-        std::fs::create_dir(&copy).unwrap();
+        // Unless a copy is there all the same (its directory was not synced, say), which tells the operator to leave
+        // the channel: it stays, and so does the copy.
+        std::fs::write(&copy, serialize_hex(&tx)).unwrap();
         assert!(after(true, &not_kept).is_empty());
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), serialize_hex(&tx));
+        // A look that fails is no proof that there is none.
+        let no_directory = |pending: &mut Opening| {
+            pending.wallet = copy.join("wallet.json");
+            not_kept(pending);
+        };
+        assert!(after(true, &no_directory).is_empty());
         // A round without a channel has none to verify for, nothing to keep, and nothing to say.
         let mut none = Opening::none(&wallet);
         assert!(none.verify(&tx, &[]).is_err());
