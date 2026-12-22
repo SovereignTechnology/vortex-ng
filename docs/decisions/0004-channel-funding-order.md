@@ -51,9 +51,9 @@ it. A remote LND drops a stalled open after 10 minutes and accepts one pending c
 - LND refuses an announced taproot channel ("taproot channels must be private"). An announced anchors channel
   funded the same way gets a P2WSH funding output and is announced.
 - `shim_cancel` before `psbt_verify` leaves nothing pending. After `psbt_verify`, `AbandonChannel` with
-  `pending_funding_shim_only` is refused ("not externally funded or not pending": that field covers only the
-  shim stage, which `shim_cancel` already handles), and it works with `i_know_what_i_am_doing`. The peer keeps
-  its side pending until its own timeout. The draft's LND row now says so.
+  `pending_funding_shim_only` is refused ("not externally funded or not pending": LND goes by the channel's thaw
+  height there, which only a `chan_point_shim` can set, never a PSBT shim), and it works with
+  `i_know_what_i_am_doing`. The peer keeps its side pending until its own timeout. The draft's LND row now says so.
 - A taproot channel's cooperative close to a delivery address is one input with one 64-byte key-path
   signature: on chain it is any single-key taproot spend.
 
