@@ -49,6 +49,19 @@ def wait_for(what, check, limit=120, every=0.5):
         time.sleep(every)
 
 
+def stop(procs):
+    """Ends the processes, the last one started first, and returns once each is gone: the runner removes the lab's
+    directory after this."""
+    for proc in reversed(procs):
+        proc.terminate()
+    for proc in reversed(procs):
+        try:
+            proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+
 class FeeHandler(http.server.BaseHTTPRequestHandler):
     """A flat fee estimate: regtest has no fee history for LND to read."""
 
@@ -76,8 +89,14 @@ class Core:
              "-rpcallowip=127.0.0.1", "-listen=0", "-dnsseed=0", "-txindex=1", "-disablewallet=1",
              "-fallbackfee=0.0001", "-server=1", "-printtoconsole=0"],
             stdin=subprocess.DEVNULL, stdout=self.log, stderr=self.log)
-        wait_for("Core's cookie", lambda: os.path.exists(self.cookie))
-        wait_for("Core's RPC", lambda: self.call("getblockcount") is not None)
+        try:
+            wait_for("Core's cookie", lambda: os.path.exists(self.cookie))
+            wait_for("Core's RPC", lambda: self.call("getblockcount") is not None)
+        except Exception:
+            # The caller stops only what came up: this one is stopped here.
+            stop([self.proc])
+            self.log.close()
+            raise
 
     def call(self, method, *params):
         with open(self.cookie, "rb") as f:
@@ -113,8 +132,14 @@ class Lnd:
              f"--fee.url=http://127.0.0.1:{FEE_PORT}/fee.json", "--debuglevel=info", "--maxpendingchannels=5",
              *extra],
             stdin=subprocess.DEVNULL, stdout=self.log, stderr=self.log)
-        wait_for(f"{name} active", lambda: self.cli("state").get("state") == "SERVER_ACTIVE", 180, 1)
-        self.pub = wait_for(f"{name} info", lambda: self.cli("getinfo").get("identity_pubkey"))
+        try:
+            wait_for(f"{name} active", lambda: self.cli("state").get("state") == "SERVER_ACTIVE", 180, 1)
+            self.pub = wait_for(f"{name} info", lambda: self.cli("getinfo").get("identity_pubkey"))
+        except Exception:
+            # As with Core: the caller stops only what came up.
+            stop([self.proc])
+            self.log.close()
+            raise
 
     def command(self, *args):
         return ["lncli", f"--lnddir={self.dir}", f"--rpcserver=127.0.0.1:{self.rpc}", "--network=regtest", *args]
@@ -191,15 +216,20 @@ def build(root):
     server = http.server.ThreadingHTTPServer(("127.0.0.1", FEE_PORT), FeeHandler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     procs = []
-    core = Core(root)
-    procs.append(core.proc)
-    # LND waits for its backend to look current, and a chain of the genesis block alone never does.
-    core.call("generatetoaddress", 1, NOBODY)
-    a = Lnd(root, "a", core, 0)
-    procs.append(a.proc)
-    b = Lnd(root, "b", core, 1)
-    procs.append(b.proc)
-    lab = Lab(core, a, b)
+    try:
+        core = Core(root)
+        procs.append(core.proc)
+        # LND waits for its backend to look current, and a chain of the genesis block alone never does.
+        core.call("generatetoaddress", 1, NOBODY)
+        a = Lnd(root, "a", core, 0)
+        procs.append(a.proc)
+        b = Lnd(root, "b", core, 1)
+        procs.append(b.proc)
+        lab = Lab(core, a, b)
+    except Exception:
+        # The caller gets no list to stop when this fails halfway.
+        stop(procs)
+        raise
     return procs, core, a, b, lab
 
 
@@ -302,13 +332,7 @@ def main():
                     print(f"--- last lines of LND {name}:", *f.readlines()[-25:], sep="", file=sys.stderr)
         return 1
     finally:
-        for proc in reversed(procs):
-            proc.terminate()
-        for proc in reversed(procs):
-            try:
-                proc.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                proc.kill()
+        stop(procs)
 
 
 if __name__ == "__main__":

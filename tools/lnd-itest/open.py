@@ -62,13 +62,7 @@ def main():
         print(f"open: {e}", file=sys.stderr)
         return 1
     finally:
-        for proc in reversed(procs):
-            proc.terminate()
-        for proc in reversed(procs):
-            try:
-                proc.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                proc.kill()
+        drive.stop(procs)
 
 
 if __name__ == "__main__":
