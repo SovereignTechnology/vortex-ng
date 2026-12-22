@@ -494,7 +494,7 @@ fn bond_lookups_are_bounded_and_only_for_candidates() {
     // Every nick a candidate: the cap holds.
     let all: HashSet<String> = proofs.keys().cloned().collect();
     let chain = CountingChain::default();
-    let bonds = verify_bonds(
+    let bonds = check_bonds(
         &proofs,
         &all,
         |_| "J5taker".into(),
@@ -502,13 +502,18 @@ fn bond_lookups_are_bounded_and_only_for_candidates() {
         1_800_000_000,
         &cfg,
     );
-    assert!(bonds.is_empty(), "no such UTXOs");
+    assert!(bonds.verified.is_empty(), "no such UTXOs");
+    assert_eq!(
+        bonds.refused.len(),
+        MAX_BOND_LOOKUPS,
+        "and the node said so"
+    );
     assert_eq!(chain.tips.load(SeqCst), 1, "the tip is read once");
     assert_eq!(chain.utxos.load(SeqCst), MAX_BOND_LOOKUPS);
     // A hundred candidates: a lookup for each of them and for nobody else.
     let some: HashSet<String> = all.iter().take(100).cloned().collect();
     let chain = CountingChain::default();
-    verify_bonds(
+    check_bonds(
         &proofs,
         &some,
         |_| "J5taker".into(),
@@ -519,7 +524,7 @@ fn bond_lookups_are_bounded_and_only_for_candidates() {
     assert_eq!(chain.utxos.load(SeqCst), 100);
     // No candidates: no lookups at all.
     let chain = CountingChain::default();
-    verify_bonds(
+    check_bonds(
         &proofs,
         &HashSet::new(),
         |_| "J5taker".into(),
@@ -528,6 +533,80 @@ fn bond_lookups_are_bounded_and_only_for_candidates() {
         &cfg,
     );
     assert_eq!(chain.utxos.load(SeqCst), 0);
+}
+
+/// A node with no coins, away (`None`) for its tip or for a coin.
+struct NoUtxos {
+    tip: Option<u32>,
+    utxo: Option<()>,
+}
+
+impl ChainLookup for NoUtxos {
+    fn utxo(&self, _: &OutPoint) -> Result<Option<Utxo>, String> {
+        self.utxo.map(|()| None).ok_or("the node is away".into())
+    }
+    fn tip_height(&self) -> Result<u32, String> {
+        self.tip.ok_or("the node is away".into())
+    }
+    fn block_time(&self, _: u32) -> Result<u32, String> {
+        Err("the node is away".into())
+    }
+}
+
+#[test]
+fn a_maker_is_remembered_by_a_bond_nobody_could_check_but_not_by_a_false_one() {
+    use vortex_ng_core::bitcoin::secp256k1::{Secp256k1, SecretKey};
+    use vortex_ng_core::bond::BondTemplate;
+    let secp = Secp256k1::new();
+    let key = SecretKey::from_slice(&[7; 32]).unwrap();
+    let outpoint = OutPoint {
+        txid: Txid::from_byte_array([7; 32]),
+        vout: 1,
+    };
+    let proof = BondTemplate::new(&secp, &key, outpoint, 1_893_456_000, 300)
+        .proof(&secp, "J5taker", "J5maker")
+        .to_base64()
+        .unwrap();
+    let proofs = HashMap::from([("J5maker".to_string(), proof)]);
+    let candidates: HashSet<String> = proofs.keys().cloned().collect();
+    let check = |chain: &NoUtxos| {
+        let us = |_: &str| "J5taker".to_string();
+        check_bonds(
+            &proofs,
+            &candidates,
+            us,
+            chain,
+            1_800_000_000,
+            &pit_config(),
+        )
+    };
+    let shown = proofs.get("J5maker");
+    // The node is away, for its tip or for the coin: the bond the maker claims.
+    for away in [
+        NoUtxos {
+            tip: None,
+            utxo: None,
+        },
+        NoUtxos {
+            tip: Some(300),
+            utxo: None,
+        },
+    ] {
+        let checked = check(&away);
+        assert_eq!(
+            checked.to_remember("J5maker", shown, "J5taker"),
+            Some(outpoint)
+        );
+        // No proof, or one made out to another taker, names no bond.
+        assert_eq!(checked.to_remember("J5maker", None, "J5taker"), None);
+        assert_eq!(checked.to_remember("J5maker", shown, "J5other"), None);
+    }
+    // The node has no such coin: the maker may have named somebody else's.
+    let checked = check(&NoUtxos {
+        tip: Some(300),
+        utxo: Some(()),
+    });
+    assert_eq!(checked.to_remember("J5maker", shown, "J5taker"), None);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2128,4 +2207,173 @@ async fn a_strict_taker_sends_its_auth_to_first_hand_keys_only() {
     let silent = scripted_round(true, 0, 0, "a").await;
     assert!(silent.round.is_err());
     assert_eq!(silent.auths, 0);
+}
+
+/// A chain that does not say how high it is, as a node that is away while the makers are chosen.
+struct NoTip(SharedChain);
+
+impl ChainLookup for NoTip {
+    fn utxo(&self, outpoint: &OutPoint) -> Result<Option<Utxo>, String> {
+        self.0.utxo(outpoint)
+    }
+    fn tip_height(&self) -> Result<u32, String> {
+        Err("the node is away".into())
+    }
+    fn block_time(&self, height: u32) -> Result<u32, String> {
+        self.0.block_time(height)
+    }
+}
+
+/// Counts how often a round came to the point of filling its makers.
+#[derive(Default)]
+struct Fills(usize);
+
+impl RoundSteps for Fills {
+    fn before_fill(&mut self) -> Result<(), String> {
+        self.0 += 1;
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_round_leaves_out_the_makers_it_is_told_to_avoid() {
+    // Three bonded makers offer. One is avoided by its nick, another by its bond (as a maker with a new nick
+    // would show the same bond); the round must go to the third, and report it with its bond.
+    let relay = MockRelay::run().await.unwrap();
+    let url = relay.url().await.to_string();
+    let pit = Pit::Tr0;
+    let mut utxos = HashMap::new();
+    let maker_wallets: Vec<PitWallet> = (0..3)
+        .map(|i| {
+            let bond = Some(1_000_000 + u64::from(i));
+            funded(pit, &format!("maker{i}"), 500_000, bond, 10 + i, &mut utxos)
+        })
+        .collect();
+    let maker_bonds: Vec<OutPoint> = maker_wallets
+        .iter()
+        .map(|wallet| wallet.bonds()[0].outpoint)
+        .collect();
+    let mut taker_wallet = funded(pit, "taker", 600_000, None, 20, &mut utxos);
+    let chain = SharedChain(Arc::new(utxos));
+    let until = Instant::now() + Duration::from_secs(60);
+    let mut maker_nicks = Vec::new();
+    let mut handles = Vec::new();
+    for (i, wallet) in maker_wallets.into_iter().enumerate() {
+        let (chain, url) = (chain.clone(), url.clone());
+        let keys = NickKeys::generate();
+        maker_nicks.push(keys.nick().to_string());
+        handles.push(tokio::spawn(async move {
+            let offer =
+                Offer::parse("tr0absoffer", &format!("{i} 10000 10000000 100 500")).unwrap();
+            let mut maker = Maker::new(MakerConfig::new(vec![offer]), wallet).unwrap();
+            let mut client = NickClient::connect(keys, "regtest", &[url], None, CONNECT_TIMEOUT)
+                .await
+                .unwrap();
+            run_maker(&mut maker, &mut client, &chain, "regtest", until).await
+        }));
+    }
+    let utxo = taker_wallet.utxos(0).unwrap().remove(0);
+    let podle = podle_for(&taker_wallet, 0, &utxo, 0).unwrap();
+    let cfg = TakerConfig {
+        pit,
+        network: Network::Regtest,
+        amount: AMOUNT,
+        makers: 1,
+        max_cjfee: 1_000,
+        fee_rate_sat_per_kwu: 2_500,
+        max_maker_utxos: 20,
+        bondless_makers_allowance: vortex_ng_taker::DEFAULT_BONDLESS_ALLOWANCE,
+        bondless_require_zero_fee: true,
+        bond_params: Default::default(),
+    };
+    let cj = taker_wallet
+        .next_receive_address(1)
+        .unwrap()
+        .script_pubkey();
+    let change = taker_wallet.next_change_address(0).unwrap().script_pubkey();
+    let mut taker = Taker::new(
+        cfg.clone(),
+        0,
+        vec![(utxo.outpoint, utxo.txout.clone())],
+        podle,
+        cj,
+        change,
+    )
+    .unwrap();
+    let mut client = NickClient::connect(
+        NickKeys::generate(),
+        "regtest",
+        std::slice::from_ref(&url),
+        None,
+        CONNECT_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    // Two avoided by nick, the third by its bond, while the node cannot say whether that bond is real: it is left
+    // out all the same. Nobody is left to fill, so the round ends before the step that uses its commitment.
+    let mut other = NickClient::connect(
+        NickKeys::generate(),
+        "regtest",
+        std::slice::from_ref(&url),
+        None,
+        CONNECT_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    let none_left = Avoid {
+        nicks: HashSet::from([maker_nicks[0].clone(), maker_nicks[2].clone()]),
+        bonds: HashSet::from([maker_bonds[1]]),
+    };
+    let any_fee = TakerConfig {
+        bondless_require_zero_fee: false,
+        ..cfg.clone()
+    };
+    let mut fills = Fills::default();
+    let refused = run_taker_with(
+        &mut taker,
+        &taker_wallet,
+        &mut other,
+        &NoTip(chain.clone()),
+        &any_fee,
+        Duration::from_secs(3),
+        until,
+        &none_left,
+        &mut fills,
+    )
+    .await;
+    assert!(
+        matches!(&refused, Err(NodeError::Taker(TakerError::Funds(why))) if why.contains("not enough")),
+        "{refused:?}"
+    );
+    assert_eq!(fills.0, 0);
+
+    let avoid = Avoid {
+        nicks: HashSet::from([maker_nicks[0].clone()]),
+        bonds: HashSet::from([maker_bonds[1]]),
+    };
+    let (tx, used) = run_taker_with(
+        &mut taker,
+        &taker_wallet,
+        &mut client,
+        &chain,
+        &cfg,
+        Duration::from_secs(3),
+        until,
+        &avoid,
+        &mut fills,
+    )
+    .await
+    .unwrap();
+    assert_eq!(fills.0, 1);
+    assert_eq!(
+        used,
+        vec![UsedMaker {
+            nick: maker_nicks[2].clone(),
+            bond: Some(maker_bonds[2]),
+        }]
+    );
+    assert_eq!(tx.input.len(), 2, "the taker's coin and the third maker's");
+    for handle in handles {
+        handle.abort();
+    }
 }

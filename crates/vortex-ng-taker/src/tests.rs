@@ -105,9 +105,14 @@ fn to_command(command: &str, body: &str) -> Command {
 }
 
 fn offer(pit: Pit, oid: u64) -> Offer {
+    offer_with(pit, oid, 100)
+}
+
+/// A maker's offer charging 500 sat and giving `txfee` toward the mining fee.
+fn offer_with(pit: Pit, oid: u64, txfee: u64) -> Offer {
     Offer::parse(
         &format!("{}absoffer", pit.prefix()),
-        &format!("{oid} 10000 10000000 100 500"),
+        &format!("{oid} 10000 10000000 {txfee} 500"),
     )
     .unwrap()
 }
@@ -141,10 +146,24 @@ fn coinjoin_after(
     stale_pubkeys: usize,
     first_hand: bool,
 ) -> (Transaction, PitWallet) {
+    let (tx, wallet, _) = coinjoin_full(pit, noisy, stale_pubkeys, first_hand, None);
+    (tx, wallet)
+}
+
+/// As [`coinjoin_after`]; with `sweep: Some(bound)` the taker sweeps its coin ([`Taker::sweep`]) for at
+/// most `bound`, the makers holding 1,000,000 sat each so that they cover it. Also returns the round's amount.
+fn coinjoin_full(
+    pit: Pit,
+    noisy: bool,
+    stale_pubkeys: usize,
+    first_hand: bool,
+    sweep: Option<u64>,
+) -> (Transaction, PitWallet, u64) {
     let mut chain = FakeChain::default();
     let mut makers: BTreeMap<String, Maker> = BTreeMap::new();
+    let maker_value = if sweep.is_some() { 1_000_000 } else { 500_000 };
     for (i, nick) in ["J5makerA", "J5makerB"].iter().enumerate() {
-        let wallet = funded(pit, nick, 500_000, 10 + i as u8, &mut chain);
+        let wallet = funded(pit, nick, maker_value, 10 + i as u8, &mut chain);
         makers.insert(
             nick.to_string(),
             Maker::new(MakerConfig::new(vec![offer(pit, i as u64)]), wallet).unwrap(),
@@ -156,7 +175,7 @@ fn coinjoin_after(
     let cfg = TakerConfig {
         pit,
         network: Network::Regtest,
-        amount: AMOUNT,
+        amount: sweep.unwrap_or(AMOUNT),
         makers: 2,
         max_cjfee: 1_000,
         fee_rate_sat_per_kwu: 2_500,
@@ -190,6 +209,9 @@ fn coinjoin_after(
         change,
     )
     .unwrap();
+    if sweep.is_some() {
+        taker = taker.sweep();
+    }
 
     let mut queue: VecDeque<(String, Outgoing)> = taker
         .start(chosen)
@@ -277,7 +299,8 @@ fn coinjoin_after(
     // Here a channel's funding_signed would be awaited; then the taker signs last.
     let tx = taker.finish(&taker_wallet).unwrap();
     taker_wallet.utxos(0).unwrap();
-    (tx, taker_wallet)
+    let amount = taker.amount();
+    (tx, taker_wallet, amount)
 }
 
 fn check(pit: Pit) {
@@ -842,6 +865,11 @@ fn bonds_are_verified_against_the_chain() {
     // A proof made for another taker, or shown by another maker nick, is refused.
     assert!(verify_bond(&proof, "J5other", "J5maker", &chain, 300, NOW, params).is_err());
     assert!(verify_bond(&proof, "J5taker", "J5thief", &chain, 300, NOW, params).is_err());
+    // The bond a proof names is read without the chain, and only from a proof made out to these two.
+    assert_eq!(claimed_bond(&proof, "J5taker", "J5maker"), Some(outpoint));
+    assert_eq!(claimed_bond(&proof, "J5other", "J5maker"), None);
+    assert_eq!(claimed_bond(&proof, "J5taker", "J5thief"), None);
+    assert_eq!(claimed_bond("not a proof", "J5taker", "J5maker"), None);
     // A UTXO paying anything but the freeze script, or unconfirmed, is refused.
     chain.utxos.get_mut(&outpoint).unwrap().confirmations = 0;
     assert!(verify_bond(&proof, "J5taker", "J5maker", &chain, 300, NOW, params).is_err());
@@ -1250,4 +1278,518 @@ fn a_taker_that_requires_first_hand_keys_answers_no_relayed_one() {
         .handle_from("J5makerA", to_command("pubkey", &new_key()), &chain, true)
         .unwrap();
     assert_eq!(auths(&outs), 1);
+}
+
+#[test]
+fn a_sweep_spends_the_whole_coin_with_no_change() {
+    // The taker's one coin of 600,000 sat; each maker charges 500 sat and gives 100 toward the mining fee
+    // (`offer`). The amount is the coin less the maker fees and the mining fee estimated for 3 inputs per
+    // maker, our 1, and 5 outputs at 2,500 sat/kwu.
+    for (pit, expected) in [
+        (Pit::Sw0, 592_785),
+        (Pit::Tr0, 592_920),
+        (Pit::Wsh0, 590_190),
+    ] {
+        let (tx, _, amount) = coinjoin_full(pit, false, 0, false, Some(600_000));
+        assert_eq!(amount, expected, "{pit:?}");
+        assert_eq!(
+            tx.output.len(),
+            5,
+            "{pit:?}: three coinjoin outputs, two maker changes, none of ours"
+        );
+        let equal = tx
+            .output
+            .iter()
+            .filter(|o| o.value.to_sat() == amount)
+            .count();
+        assert_eq!(equal, 3, "{pit:?}");
+        // Each maker's change: 1,000,000 - amount - txfee 100 + cjfee 500.
+        let maker_change = 1_000_000 - amount + 400;
+        assert_eq!(
+            tx.output
+                .iter()
+                .filter(|o| o.value.to_sat() == maker_change)
+                .count(),
+            2,
+            "{pit:?}"
+        );
+        // What the taker did not pay out is the mining fee: the whole estimate, as nothing came back.
+        let total_in = 600_000 + 2 * 1_000_000u64;
+        let total_out: u64 = tx.output.iter().map(|o| o.value.to_sat()).sum();
+        assert_eq!(
+            total_in - total_out,
+            600_000 + 200 - 1_000 - amount,
+            "{pit:?}"
+        );
+        assert!(tx.input.iter().all(|i| !i.witness.is_empty()), "{pit:?}");
+    }
+}
+
+fn sweep_offers(cjfee: &str, minsize: u64) -> Vec<(String, Offer)> {
+    ["J5makerA", "J5makerB"]
+        .iter()
+        .enumerate()
+        .map(|(i, nick)| {
+            let kind = if cjfee.contains('.') {
+                "reloffer"
+            } else {
+                "absoffer"
+            };
+            let offer = Offer::parse(
+                &format!("{}{kind}", Pit::Tr0.prefix()),
+                &format!("{i} {minsize} 10000000 100 {cjfee}"),
+            )
+            .unwrap();
+            (nick.to_string(), offer)
+        })
+        .collect()
+}
+
+#[test]
+fn a_sweep_with_relative_fees_takes_the_largest_amount_that_fits() {
+    let mut cfg = choice_cfg(10_000_000);
+    cfg.pit = Pit::Tr0;
+    let chosen = sweep_offers("0.0015", 10_000);
+    let our_total = 1_234_567;
+    let amount = sweep_amount(&cfg, 2, our_total, &chosen).unwrap();
+    // Weight: 42 + (2 + 2 * 3) * 230 + 5 * 172 = 2,742 wu; at 2,500 sat/kwu, 6,855 sat.
+    let budget = our_total + 200 - 6_855;
+    let fees = |a: u64| -> u64 { chosen.iter().map(|(_, o)| o.fee_for(a).unwrap()).sum() };
+    assert!(amount + fees(amount) <= budget, "{amount} fits");
+    assert!(
+        amount + 1 + fees(amount + 1) > budget,
+        "{amount} is the largest that fits"
+    );
+}
+
+#[test]
+fn a_sweep_with_high_relative_fees_leaves_nothing_unpriced() {
+    // One coin and one tr0 maker: 42 + (1 + 3) * 230 + 3 * 172 = 1,478 wu, 3,695 sat. Fees of a percent and more
+    // are within the default limit for a small sweep (2,000 sat), and each step of a search that moves by the
+    // last fee overshoots there.
+    for (rate, makers) in [("0.1", 1), ("0.1", 2), ("0.03", 2), ("0.01", 2), ("0.3", 2)] {
+        for our_total in [30_000u64, 1_000_000, 987_654_321] {
+            let mut cfg = choice_cfg(our_total);
+            cfg.pit = Pit::Tr0;
+            let chosen: Vec<(String, Offer)> = sweep_offers(rate, 1_000)
+                .into_iter()
+                .take(makers)
+                .map(|(nick, offer)| {
+                    let wide = Offer {
+                        maxsize: u64::MAX,
+                        ..offer
+                    };
+                    (nick, wide)
+                })
+                .collect();
+            let amount = sweep_amount(&cfg, 1, our_total, &chosen).unwrap();
+            let budget = our_total + 100 * makers as u64 - sweep_mining_estimate(&cfg, 1, makers);
+            let fees = |a: u64| -> u64 { chosen.iter().map(|(_, o)| o.fee_for(a).unwrap()).sum() };
+            let left = budget - amount - fees(amount);
+            assert!(
+                left <= makers as u64,
+                "{rate} x{makers} of {our_total}: {left} sat unpriced"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_sweep_asks_no_offer_for_a_fee_below_its_least_size() {
+    // The largest amount, about 992,900 sat, is just inside the offers; half of it, say, is not.
+    let mut cfg = choice_cfg(1_000_000);
+    cfg.pit = Pit::Tr0;
+    let amount = sweep_amount(&cfg, 1, 1_000_000, &sweep_offers("0.0005", 990_000)).unwrap();
+    assert!((990_000..1_000_000).contains(&amount), "{amount}");
+    // What is left once the fees are paid does not reach the least size: the maker is named.
+    let refused = sweep_amount(&cfg, 1, 1_000_000, &sweep_offers("0.0005", 999_000));
+    assert!(
+        matches!(&refused, Err(TakerError::Maker(_, why)) if why.contains("outside its offer")),
+        "{refused:?}"
+    );
+}
+
+#[test]
+fn a_sweep_never_goes_above_the_bound_its_offers_were_chosen_for() {
+    let mut cfg = choice_cfg(400_000);
+    cfg.pit = Pit::Tr0;
+    let amount = sweep_amount(&cfg, 1, 600_000, &sweep_offers("500", 10_000)).unwrap();
+    assert_eq!(amount, 400_000);
+}
+
+#[test]
+fn a_sweep_that_cannot_pay_its_way_is_refused() {
+    let mut cfg = choice_cfg(10_000_000);
+    cfg.pit = Pit::Tr0;
+    // Less than the mining fee estimate.
+    assert!(matches!(
+        sweep_amount(&cfg, 1, 5_000, &sweep_offers("500", 1_000)),
+        Err(TakerError::Funds(_))
+    ));
+    // Enough for the mining fee, not for a non-dust amount after the makers' fees.
+    assert!(matches!(
+        sweep_amount(
+            &cfg,
+            1,
+            6_280 - 200 + 1_000 + TAKER_DUST_SAT,
+            &sweep_offers("500", 1_000)
+        ),
+        Err(TakerError::Funds(_))
+    ));
+    // An amount below what an offer takes.
+    assert!(matches!(
+        sweep_amount(&cfg, 1, 600_000, &sweep_offers("500", 2_000_000)),
+        Err(TakerError::Maker(_, _))
+    ));
+}
+
+/// A wallet for `pit` (seed passphrase `who`) with one confirmed coin per value in `values`, all in mixdepth 0
+/// and registered in `chain`.
+fn funded_coins(pit: Pit, who: &str, values: &[u64], salt: u8, chain: &mut FakeChain) -> PitWallet {
+    let mut wallet = PitWallet::new(
+        &Seed::from_mnemonic(WORDS, who, Network::Regtest).unwrap(),
+        pit,
+    )
+    .unwrap();
+    let scripts: Vec<ScriptBuf> = values
+        .iter()
+        .map(|_| wallet.next_receive_address(0).unwrap().script_pubkey())
+        .collect();
+    let funding = Transaction {
+        version: Version::TWO,
+        lock_time: absolute::LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint {
+                txid: Txid::from_byte_array([salt; 32]),
+                vout: 0,
+            },
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::MAX,
+            witness: Witness::new(),
+        }],
+        output: values
+            .iter()
+            .zip(&scripts)
+            .map(|(value, script)| TxOut {
+                value: Amount::from_sat(*value),
+                script_pubkey: script.clone(),
+            })
+            .collect(),
+    };
+    let genesis = genesis_block(Network::Regtest);
+    let block = Block {
+        header: Header {
+            version: BlockVersion::TWO,
+            prev_blockhash: genesis.block_hash(),
+            merkle_root: TxMerkleNode::all_zeros(),
+            time: genesis.header.time + 600,
+            bits: CompactTarget::from_consensus(0x207f_ffff),
+            nonce: u32::from(salt),
+        },
+        txdata: vec![funding.clone()],
+    };
+    wallet.apply_block(&block, 1).unwrap();
+    for (vout, out) in funding.output.iter().enumerate() {
+        chain.utxos.insert(
+            OutPoint {
+                txid: funding.compute_txid(),
+                vout: vout as u32,
+            },
+            Utxo {
+                value: out.value,
+                script_pubkey: out.script_pubkey.clone(),
+                confirmations: 10,
+                coinbase: false,
+            },
+        );
+    }
+    wallet
+}
+
+/// A sweep round in `pit` between the taker (one coin of 600,000 sat) and two makers of 1,000,000 sat (fee 500,
+/// txfee 100), its amount held to at most `bound`. Returns the taker's first error, if any.
+fn sweep_round(pit: Pit, bound: u64) -> Result<Transaction, TakerError> {
+    sweep_round_with(pit, bound, &[vec![1_000_000], vec![1_000_000]], 2)
+}
+
+/// As [`sweep_round`], with one maker per entry of `maker_coins` holding those coins, and the round allowed to go
+/// on with `min_makers`.
+fn sweep_round_with(
+    pit: Pit,
+    bound: u64,
+    maker_coins: &[Vec<u64>],
+    min_makers: usize,
+) -> Result<Transaction, TakerError> {
+    sweep_round_from(pit, &[600_000], bound, maker_coins, min_makers)
+}
+
+/// As [`sweep_round_with`], the taker sweeping one coin per entry of `taker_coins` and committing to the largest.
+fn sweep_round_from(
+    pit: Pit,
+    taker_coins: &[u64],
+    bound: u64,
+    maker_coins: &[Vec<u64>],
+    min_makers: usize,
+) -> Result<Transaction, TakerError> {
+    sweep_round_priced(pit, taker_coins, bound, maker_coins, min_makers, 2_500, 100)
+}
+
+/// As [`sweep_round_from`], at `fee_rate` sat/kwu, each maker giving `txfee` toward the mining fee.
+fn sweep_round_priced(
+    pit: Pit,
+    taker_coins: &[u64],
+    bound: u64,
+    maker_coins: &[Vec<u64>],
+    min_makers: usize,
+    fee_rate: u64,
+    txfee: u64,
+) -> Result<Transaction, TakerError> {
+    let mut chain = FakeChain::default();
+    let mut makers: BTreeMap<String, Maker> = BTreeMap::new();
+    for (i, coins) in maker_coins.iter().enumerate() {
+        let nick = format!("J5maker{i:02}");
+        let wallet = funded_coins(pit, &nick, coins, 10 + i as u8, &mut chain);
+        makers.insert(
+            nick,
+            Maker::new(
+                MakerConfig::new(vec![offer_with(pit, i as u64, txfee)]),
+                wallet,
+            )
+            .unwrap(),
+        );
+    }
+    let mut taker_wallet = funded_coins(pit, "taker", taker_coins, 200, &mut chain);
+    let utxos = taker_wallet.utxos(0).unwrap();
+    let largest = utxos.iter().max_by_key(|utxo| utxo.txout.value).unwrap();
+    let podle = podle_for(&taker_wallet, 0, largest, 0).unwrap();
+    let inputs = utxos
+        .iter()
+        .map(|utxo| (utxo.outpoint, utxo.txout.clone()))
+        .collect();
+    let cfg = TakerConfig {
+        pit,
+        network: Network::Regtest,
+        amount: bound,
+        makers: maker_coins.len(),
+        // As much as a command line allows by default on a large coin: the ceiling must not lean on it.
+        max_cjfee: 200_000,
+        fee_rate_sat_per_kwu: fee_rate,
+        max_maker_utxos: 20,
+        bondless_makers_allowance: DEFAULT_BONDLESS_ALLOWANCE,
+        bondless_require_zero_fee: false,
+        bond_params: BondValueParams::default(),
+    };
+    let offers: Vec<(String, Offer)> = makers
+        .keys()
+        .enumerate()
+        .map(|(i, n)| (n.clone(), offer_with(pit, i as u64, txfee)))
+        .collect();
+    let chosen = select_makers(&offers, &HashMap::new(), &cfg);
+    let cj = taker_wallet
+        .next_receive_address(1)
+        .unwrap()
+        .script_pubkey();
+    let change = taker_wallet.next_change_address(0).unwrap().script_pubkey();
+    let mut taker = Taker::new(cfg, 0, inputs, podle, cj, change)
+        .unwrap()
+        .allow_fewer_makers(min_makers)
+        .unwrap()
+        .sweep();
+    let mut queue: VecDeque<(String, Outgoing)> = taker
+        .start(chosen)?
+        .into_iter()
+        .map(|o| ("J5taker".to_string(), o))
+        .collect();
+    let mut progress = Progress::Waiting;
+    while let Some((from, message)) = queue.pop_front() {
+        let Outgoing::Private { to, command, body } = message else {
+            continue;
+        };
+        let cmd = to_command(&command, &body);
+        if let Some(maker) = makers.get_mut(&to) {
+            for out in maker.handle(&from, cmd, &chain, NOW) {
+                queue.push_back((to.clone(), out));
+            }
+        } else {
+            let (outs, p) = taker.handle_from(&from, cmd, &chain, false)?;
+            progress = p;
+            queue.extend(outs.into_iter().map(|o| ("J5taker".to_string(), o)));
+        }
+    }
+    assert_eq!(progress, Progress::MakersSigned, "{pit:?}");
+    let tx = taker.finish(&taker_wallet)?;
+    let sats_in: u64 = tx
+        .input
+        .iter()
+        .map(|i| chain.utxos[&i.previous_output].value.to_sat())
+        .sum();
+    let sats_out: u64 = tx.output.iter().map(|o| o.value.to_sat()).sum();
+    assert_eq!(taker.mining_fee(), Some(sats_in - sats_out));
+    Ok(tx)
+}
+
+#[test]
+fn a_sweep_held_below_its_coins_is_refused_rather_than_paid_to_the_miners() {
+    // Held to 400,000 sat out of 600,000, nearly 200,000 would be left as mining fee: refused, before any `!fill`.
+    // So is a hundred satoshis too many: with 600,000 + 200 - 6,280 - 1,000 = 592,920 sat to send, a bound of
+    // 592,820 leaves them.
+    for bound in [400_000, 592_820] {
+        let refused = sweep_round(Pit::Tr0, bound);
+        assert!(
+            matches!(&refused, Err(TakerError::Internal(why)) if why.contains("the sweep is held to")),
+            "{bound}: {refused:?}"
+        );
+    }
+    // Held to just what it can send, nothing is left over.
+    assert!(sweep_round(Pit::Tr0, 592_920).is_ok());
+    // With the coin's whole value as the bound, the same round goes through.
+    let tx = sweep_round(Pit::Tr0, 600_000).unwrap();
+    assert_eq!(tx.output.len(), 5);
+}
+
+#[test]
+fn a_sweep_checks_its_commitment_against_the_amount_it_sends() {
+    let makers = [vec![1_000_000], vec![1_000_000]];
+    // Five coins of 100,000 sat and one of 4,000: none is worth 20 % of the 504,000 sat total. The sweep sends
+    // what is left once the makers' 1,000 sat and the mining fee for 6 + 2 * 3 inputs and 5 outputs are paid
+    // (42 + 12 * 230 + 5 * 172 = 3,662 wu, 9,155 sat), plus their 200 sat toward it: 494,045 sat, of which
+    // 100,000 is more than 20 %. The makers check that amount, and take the commitment.
+    let mut coins = vec![100_000u64; 5];
+    coins.push(4_000);
+    let tx = sweep_round_from(Pit::Tr0, &coins, 504_000, &makers, 2).unwrap();
+    assert_eq!(
+        tx.output
+            .iter()
+            .filter(|o| o.value.to_sat() == 494_045)
+            .count(),
+        3
+    );
+    // With 30,000 in place of the 4,000 the sweep would send 520,045 sat, more than five times the largest coin:
+    // refused before any `!fill`.
+    coins[5] = 30_000;
+    let refused = sweep_round_from(Pit::Tr0, &coins, 530_000, &makers, 2);
+    assert!(
+        matches!(&refused, Err(TakerError::Funds(why)) if why.contains("no coin to commit to")),
+        "{refused:?}"
+    );
+}
+
+#[test]
+fn the_least_a_sweep_can_come_to_is_never_above_what_it_sends() {
+    // Two makers at most 1,000 sat each; 6 coins of ours, 504,000 sat. The most the makers and the mining fee
+    // can take: 2 * 1,000 + (42 + 12 * 230 + 3 * 2 * 172 = 3,834 wu, 9,585 sat) = 11,585 sat.
+    let mut cfg = choice_cfg(504_000);
+    cfg.pit = Pit::Tr0;
+    let least = least_sweep_amount(&cfg, 6);
+    assert_eq!(least, 492_415);
+    for cjfee in ["0", "500", "1000", "0.002"] {
+        let amount = sweep_amount(&cfg, 6, 504_000, &sweep_offers(cjfee, 10_000)).unwrap();
+        assert!(least <= amount, "{least} <= {amount} at a fee of {cjfee}");
+    }
+    // A coin of 100,000 sat fits the least the sweep can send, though not its total.
+    assert!(coin(1, 100_000, 10).fit_to_commit(least));
+    assert!(!coin(1, 100_000, 10).fit_to_commit(504_000));
+}
+
+#[test]
+fn a_sweep_takes_only_offers_that_cover_the_least_it_can_send() {
+    let mut chain = FakeChain::default();
+    let mut wallet = funded_coins(Pit::Tr0, "taker", &[504_000], 200, &mut chain);
+    let utxo = wallet.utxos(0).unwrap().remove(0);
+    let mut cfg = choice_cfg(504_000);
+    cfg.pit = Pit::Tr0;
+    let least = least_sweep_amount(&cfg, 1);
+    let cj = wallet.next_receive_address(1).unwrap().script_pubkey();
+    let change = wallet.next_change_address(0).unwrap().script_pubkey();
+    let taker = Taker::new(
+        cfg.clone(),
+        0,
+        vec![(utxo.outpoint, utxo.txout.clone())],
+        podle_for(&wallet, 0, &utxo, 0).unwrap(),
+        cj,
+        change,
+    )
+    .unwrap();
+    let from = |minsize: u64| sweep_offers("500", minsize).remove(0).1;
+    // Each covers the bound the offers are chosen for, so the choice alone would take it.
+    assert!(usable_fee(&from(least + 1), &cfg).is_some());
+    // An ordinary round sends just that amount; a sweep may come out as low as `least`.
+    assert!(taker.covers(&from(least + 1)));
+    let sweep = taker.sweep();
+    assert!(sweep.covers(&from(least)));
+    assert!(!sweep.covers(&from(least + 1)));
+    assert_eq!(sweep.mining_fee(), None, "nothing is built yet");
+}
+
+#[test]
+fn a_sweep_whose_makers_give_more_than_the_mining_fee_goes_through() {
+    // At 250 sat/kwu the fee priced for our one coin and two makers is 628 sat (42 + 7 * 230 + 5 * 172 = 2,512
+    // wu), and the makers give 500 sat each toward it. The sweep sends 600,000 + 1,000 - 628 - 1,000 = 599,372
+    // sat: with the makers' 1,000 sat of fees that is more than our coin, the rest paid by their contributions.
+    let makers = [vec![1_000_000], vec![1_000_000]];
+    let tx = sweep_round_priced(Pit::Tr0, &[600_000], 600_000, &makers, 2, 250, 500).unwrap();
+    assert_eq!(
+        tx.output
+            .iter()
+            .filter(|o| o.value.to_sat() == 599_372)
+            .count(),
+        3
+    );
+    // The miners get what was priced: 628 sat, though the transaction needs only 398.
+    let total_in = 600_000 + 2 * 1_000_000u64;
+    let total_out: u64 = tx.output.iter().map(|o| o.value.to_sat()).sum();
+    assert_eq!(total_in - total_out, 628);
+}
+
+#[test]
+fn an_offer_giving_more_toward_the_mining_fee_than_it_charges_is_not_taken() {
+    // A maker charging 500 sat and giving 1,000 toward the mining fee is never chosen (`usable_fee`): the round
+    // is refused in `start`, before any `!fill`. With every chosen fee at least its contribution, a sweep held to
+    // its coins' total always comes out below that bound, so no contribution is left over for the miners
+    // (`a_sweep_whose_makers_give_more_than_the_mining_fee_goes_through` is the case of fee and contribution equal).
+    let makers = [vec![1_000_000], vec![1_000_000]];
+    let refused = sweep_round_priced(Pit::Tr0, &[600_000], 600_000, &makers, 2, 250, 1_000);
+    assert!(
+        matches!(&refused, Err(TakerError::Funds(why)) if why.contains("not enough suitable offers")),
+        "{refused:?}"
+    );
+}
+
+#[test]
+fn a_coinbase_coin_is_spendable_only_once_a_hundred_blocks_deep() {
+    assert!(coin(1, 100_000, 1).spendable_now(false));
+    assert!(!coin(1, 100_000, 1).spendable_now(true));
+    assert!(!coin(1, 100_000, COINBASE_MATURITY - 1).spendable_now(true));
+    assert!(coin(1, 100_000, COINBASE_MATURITY).spendable_now(true));
+}
+
+#[test]
+fn a_sweep_with_many_makers_pays_the_fee_it_priced() {
+    // Nineteen sw0 makers with one input each: the fee priced for three inputs apiece is more than twice what
+    // the real transaction needs, and is still what the sweep pays.
+    let makers: Vec<Vec<u64>> = (0..19).map(|_| vec![1_000_000]).collect();
+    let tx = sweep_round_with(Pit::Sw0, 600_000, &makers, 19).unwrap();
+    assert_eq!(tx.input.len(), 20);
+    assert_eq!(tx.output.len(), 1 + 2 * 19, "no change of ours");
+}
+
+#[test]
+fn a_sweep_leaves_out_a_maker_that_brings_more_inputs_than_it_allowed_for() {
+    // The second maker needs four of its coins to cover the amount: more than the three a sweep allows for. It
+    // is left out, and the round goes on with the first.
+    let tx = sweep_round_with(Pit::Tr0, 600_000, &[vec![1_000_000], vec![160_000; 5]], 1).unwrap();
+    assert_eq!(tx.input.len(), 2, "the taker's coin and the first maker's");
+    assert_eq!(
+        tx.output.len(),
+        3,
+        "two coinjoin outputs and the maker's change"
+    );
+    // Without room to lose it, the round ends and names it.
+    match sweep_round_with(Pit::Tr0, 600_000, &[vec![1_000_000], vec![160_000; 5]], 2) {
+        Err(TakerError::Maker(nick, why)) => {
+            assert_eq!(nick, "J5maker01");
+            assert!(why.contains("more inputs than a sweep allows for"), "{why}");
+        }
+        other => panic!("{other:?}"),
+    }
 }

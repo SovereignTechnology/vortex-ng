@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 
 use vortex_ng_chain::ChainLookup;
 pub use vortex_ng_channel::{Channel, ChannelError, Incoming, Next};
-use vortex_ng_core::bitcoin::Transaction;
 use vortex_ng_core::bitcoin::secp256k1::Secp256k1;
+use vortex_ng_core::bitcoin::{OutPoint, Transaction};
 use vortex_ng_core::bond::BondProof;
 use vortex_ng_core::command::{Command, ENCRYPTED, Outgoing, parse_plaintext};
 use vortex_ng_core::line::PrivMsg;
@@ -26,8 +26,8 @@ use vortex_ng_maker::Maker;
 pub use vortex_ng_nostr::channel::{CONNECT_TIMEOUT, OFFER_TTL};
 use vortex_ng_nostr::client::unix_now;
 use vortex_ng_taker::{
-    Progress, Taker, TakerConfig, TakerError, VerifiedBond, candidate_nicks, select_makers,
-    usable_fee, verify_bond,
+    BondError, Progress, Taker, TakerConfig, TakerError, VerifiedBond, candidate_nicks,
+    claimed_bond, select_makers, usable_fee, verify_bond,
 };
 use vortex_ng_wallet::sync::BlockSource;
 
@@ -70,27 +70,55 @@ fn blocking<T>(work: impl FnOnce() -> T) -> T {
 /// Check the `!tbond` proofs of the nicks worth it: those with an offer the taker would consider
 /// (`candidates`), at most [`MAX_BOND_LOOKUPS`] of them, against a tip read once. A proof is made out to
 /// the nick the maker knows us by: `me(maker)`.
-fn verify_bonds(
+fn check_bonds(
     proofs: &HashMap<String, String>,
     candidates: &HashSet<String>,
     me: impl Fn(&str) -> String,
     chain: &impl ChainLookup,
     now: u64,
     cfg: &TakerConfig,
-) -> HashMap<String, VerifiedBond> {
+) -> CheckedBonds {
+    let mut checked = CheckedBonds::default();
     let Ok(height) = chain.tip_height() else {
-        return HashMap::new();
+        return checked;
     };
-    proofs
+    for (nick, proof) in proofs
         .iter()
         .filter(|(nick, _)| candidates.contains(*nick))
         .take(MAX_BOND_LOOKUPS)
-        .filter_map(|(nick, proof)| {
-            verify_bond(proof, &me(nick), nick, chain, height, now, cfg.bond_params)
-                .ok()
-                .map(|bond| (nick.clone(), bond))
-        })
-        .collect()
+    {
+        match verify_bond(proof, &me(nick), nick, chain, height, now, cfg.bond_params) {
+            Ok(bond) => {
+                checked.verified.insert(nick.clone(), bond);
+            }
+            Err(BondError::Refused(_)) => {
+                checked.refused.insert(nick.clone());
+            }
+            Err(BondError::Unknown(_)) => {}
+        }
+    }
+    checked
+}
+
+/// What came of the bonds makers showed. A nick in neither was not looked up, or the node could not say.
+#[derive(Debug, Default)]
+struct CheckedBonds {
+    verified: HashMap<String, VerifiedBond>,
+    /// The nicks whose proof does not hold.
+    refused: HashSet<String>,
+}
+
+impl CheckedBonds {
+    /// The bond to remember maker `nick` by: the one it proved, or the one it claims when nobody could say
+    /// whether it is real, since the maker can come back under another nick with it. A claim that does not hold is
+    /// not remembered: a maker could name somebody else's bond, and have that maker left out of later rounds.
+    fn to_remember(&self, nick: &str, proof: Option<&String>, me: &str) -> Option<OutPoint> {
+        match self.verified.get(nick) {
+            Some(bond) => Some(bond.outpoint),
+            None if self.refused.contains(nick) => None,
+            None => claimed_bond(proof?, me, nick),
+        }
+    }
 }
 
 /// Why a driver stopped.
@@ -102,6 +130,8 @@ pub enum NodeError {
     Taker(TakerError),
     /// The deadline passed.
     Timeout,
+    /// The caller's step before the first `!fill` failed ([`RoundSteps::before_fill`]): no maker was filled.
+    BeforeFill(String),
     /// The maker could not start (its bond, its chain).
     Maker(String),
     /// A joinstr pool round failed.
@@ -114,6 +144,7 @@ impl std::fmt::Display for NodeError {
             NodeError::Channel(e) => write!(f, "{e}"),
             NodeError::Taker(e) => write!(f, "{e}"),
             NodeError::Timeout => f.write_str("deadline passed"),
+            NodeError::BeforeFill(e) => f.write_str(e),
             NodeError::Maker(e) => write!(f, "maker: {e}"),
             NodeError::Pool(e) => write!(f, "pool: {e}"),
         }
@@ -869,6 +900,27 @@ pub async fn fetch_orderbook_with_bonds<C: Channel>(
 /// that the makers still have time to sign.
 const MAKER_ANSWER_TIME: Duration = Duration::from_secs(60);
 
+/// Makers a round leaves out: by nick, and by the fidelity bond a maker showed, since a bond outlives the nick
+/// (a maker takes a new nick when it restarts). A mix of several rounds passes the makers of the earlier
+/// ones, so that each round has new counterparties.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Avoid {
+    /// Nicks to leave out.
+    pub nicks: HashSet<String>,
+    /// Bond outpoints to leave out, whichever nick shows them.
+    pub bonds: HashSet<OutPoint>,
+}
+
+/// A maker that took part in a round: its nick, and the bond it showed, if any (one that proved false is not
+/// reported; one the node could not be asked about is).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UsedMaker {
+    /// The maker's nick in the round.
+    pub nick: String,
+    /// The outpoint of the bond it showed us.
+    pub bond: Option<OutPoint>,
+}
+
 /// Run one CoinJoin as the taker: ask for the orderbook, gather the makers' private answers (offers and
 /// `!tbond` proofs; offer events serve only to discover makers that missed the request) for `gather`,
 /// verify the bonds, pick makers, run the round, and return the fully signed transaction (signed last,
@@ -882,6 +934,50 @@ pub async fn run_taker<C: Channel>(
     gather: Duration,
     until: Instant,
 ) -> Result<Transaction, NodeError> {
+    run_taker_with(
+        taker,
+        signer,
+        client,
+        chain,
+        cfg,
+        gather,
+        until,
+        &Avoid::default(),
+        &mut NoSteps,
+    )
+    .await
+    .map(|(tx, _)| tx)
+}
+
+/// What the caller of a round does between its steps.
+pub trait RoundSteps {
+    /// The makers are chosen, the round's amount is set, and the first `!fill` is about to go out: from here the
+    /// makers know the commitment, so this is where it is recorded as used. An error ends the round with no
+    /// maker filled. A round that ends sooner (too few makers, say) has used no commitment.
+    fn before_fill(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// A round with nothing between its steps.
+pub struct NoSteps;
+
+impl RoundSteps for NoSteps {}
+
+/// [`run_taker`], leaving out the makers in `avoid` before any is chosen, with `steps` run between the round's own;
+/// also returns the makers that took part.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_taker_with<C: Channel>(
+    taker: &mut Taker,
+    signer: &(impl InputSigner + ?Sized),
+    client: &mut C,
+    chain: &impl ChainLookup,
+    cfg: &TakerConfig,
+    gather: Duration,
+    until: Instant,
+    avoid: &Avoid,
+    steps: &mut (dyn RoundSteps + Send),
+) -> Result<(Transaction, Vec<UsedMaker>), NodeError> {
     let network = channel_network(cfg.network);
     // Only asked once a channel's places for answers run out; the tip is read the first time.
     let mut tip: Option<Option<u32>> = None;
@@ -912,8 +1008,37 @@ pub async fn run_taker<C: Channel>(
         Some(route) => client.nick_on(route).to_string(),
         None => client.nick().to_string(),
     };
-    let bonds = blocking(|| verify_bonds(&proofs, &candidates, me, chain, unix_now(), cfg));
-    let chosen = select_makers(&offers, &bonds, cfg);
+    let bonds = blocking(|| check_bonds(&proofs, &candidates, me, chain, unix_now(), cfg));
+    // A maker is left out for the bond it claims, whether or not the chain could be asked about it just now: a
+    // node that does not answer must not bring a used maker back.
+    let shunned: HashSet<&String> = if avoid.bonds.is_empty() {
+        HashSet::new()
+    } else {
+        blocking(|| {
+            proofs
+                .iter()
+                .filter(|(nick, proof)| {
+                    claimed_bond(proof, &me(nick), nick)
+                        .is_some_and(|bond| avoid.bonds.contains(&bond))
+                })
+                .map(|(nick, _)| nick)
+                .collect()
+        })
+    };
+    let offers: Vec<(String, Offer)> = offers
+        .into_iter()
+        .filter(|(nick, offer)| {
+            taker.covers(offer) && !avoid.nicks.contains(nick) && !shunned.contains(nick)
+        })
+        .collect();
+    let chosen = select_makers(&offers, &bonds.verified, cfg);
+    let remembered: HashMap<String, OutPoint> = chosen
+        .iter()
+        .filter_map(|(nick, _)| {
+            let bond = bonds.to_remember(nick, proofs.get(nick), &me(nick))?;
+            Some((nick.clone(), bond))
+        })
+        .collect();
     let in_round: HashSet<String> = chosen.iter().map(|(nick, _)| nick.clone()).collect();
     // Where a channel can reach a chosen maker more directly, it gets ready before the first line goes.
     let ready: Vec<(String, C::Route)> = chosen
@@ -927,6 +1052,7 @@ pub async fn run_taker<C: Channel>(
         .map(|(nick, route)| (nick.clone(), client.channel_of(route)))
         .collect();
     let fills = taker.start(chosen).map_err(NodeError::Taker)?;
+    blocking(|| steps.before_fill()).map_err(NodeError::BeforeFill)?;
     send_fills(client, &peers, chain, fills).await?;
     let now = Instant::now();
     let answer_by = now + MAKER_ANSWER_TIME.min(until.saturating_duration_since(now) / 2);
@@ -962,7 +1088,16 @@ pub async fn run_taker<C: Channel>(
                     // A line that could not go (a full queue, say) does not end the round: the deadline does.
                     let _ = deliver(client, &peers, chain, outgoing).await;
                     if progress == Progress::MakersSigned {
-                        return blocking(|| taker.finish(signer)).map_err(NodeError::Taker);
+                        let tx = blocking(|| taker.finish(signer)).map_err(NodeError::Taker)?;
+                        let used = taker
+                            .maker_nicks()
+                            .into_iter()
+                            .map(|nick| UsedMaker {
+                                bond: remembered.get(&nick).copied(),
+                                nick,
+                            })
+                            .collect();
+                        return Ok((tx, used));
                     }
                 }
             }

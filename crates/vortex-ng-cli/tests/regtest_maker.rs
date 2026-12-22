@@ -509,9 +509,9 @@ async fn maker_processes_serve_rounds_and_the_command_line_takes_one() {
         "{}",
         String::from_utf8_lossy(&strict.stderr)
     );
-    // That attempt spent a commitment: the next one must use another.
+    // That attempt filled no maker, so no maker saw its commitment and none is used up.
     let log = format!("{cli_taker}.podle");
-    assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 1);
+    assert!(!Path::new(&log).exists());
 
     // The wallet knows where its coin came from, and the round spends it and nothing else.
     let mut args = vec![
@@ -543,7 +543,7 @@ async fn maker_processes_serve_rounds_and_the_command_line_takes_one() {
         .find_map(|line| line.strip_prefix("Broadcast "))
         .expect("the broadcast txid");
     let txid = vortex_ng_core::bitcoin::Txid::from_str(txid).unwrap();
-    assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 2);
+    assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 1);
     rpc.generate_to_address(1, &sink).unwrap();
     let confirmed = rpc
         .utxo(&OutPoint { txid, vout: 0 })

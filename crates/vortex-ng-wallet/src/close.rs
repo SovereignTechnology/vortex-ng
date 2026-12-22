@@ -30,6 +30,16 @@ impl PitWallet {
             .and_then(|created_by| classify(&created_by.tx_node.tx)))
     }
 
+    /// Whether the transaction that created `outpoint` (a coin of mixdepth `m`) is a coinbase, whose outputs can be
+    /// spent only once they are 100 blocks deep. A coin whose creating transaction the wallet does not have reads
+    /// as not one.
+    pub fn from_coinbase(&self, m: u32, outpoint: &OutPoint) -> Result<bool, WalletError> {
+        Ok(self
+            .mixdepth(m)?
+            .get_tx(outpoint.txid)
+            .is_some_and(|created_by| created_by.tx_node.tx.is_coinbase()))
+    }
+
     /// Whether the transaction that created `outpoint` looks like a CoinJoin: two of its outputs have the
     /// same value. Its equal outputs and its change alike have a history that must not be shown to anyone
     /// next to another coin.
@@ -140,6 +150,57 @@ mod tests {
             },
             txdata: txs,
         }
+    }
+
+    #[test]
+    fn a_coin_a_coinbase_made_is_told_apart() {
+        // A seed of fresh words: none is written down here.
+        let entropy = vortex_ng_core::tx::random_bytes::<16>();
+        let words = bdk_wallet::keys::bip39::Mnemonic::from_entropy(&entropy)
+            .unwrap()
+            .to_string();
+        let mut wallet = PitWallet::new(
+            &Seed::from_mnemonic(&words, "", Network::Regtest).unwrap(),
+            Pit::Sw0,
+        )
+        .unwrap();
+        let mined_to = wallet.next_receive_address(0).unwrap().script_pubkey();
+        let paid_to = wallet.next_receive_address(0).unwrap().script_pubkey();
+        // A coinbase spends the null outpoint; an ordinary payment spends a coin.
+        let coinbase = Transaction {
+            version: Version::TWO,
+            lock_time: absolute::LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::null(),
+                script_sig: ScriptBuf::from_bytes(vec![0x51, 0x51]),
+                sequence: Sequence::MAX,
+                witness: Witness::new(),
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(5_000_000_000),
+                script_pubkey: mined_to,
+            }],
+        };
+        let payment = paying(
+            vec![(Txid::from_byte_array([2; 32]), Witness::new(), 0xffff_fffd)],
+            &[(paid_to, 250_000)],
+        );
+        let first = |txid| OutPoint { txid, vout: 0 };
+        let (mined, paid) = (
+            first(coinbase.compute_txid()),
+            first(payment.compute_txid()),
+        );
+        wallet
+            .apply_block(&block_of(vec![coinbase, payment]), 1)
+            .unwrap();
+
+        assert_eq!(wallet.from_coinbase(0, &mined), Ok(true));
+        assert_eq!(wallet.from_coinbase(0, &paid), Ok(false));
+        // A transaction the wallet never saw reads as not one.
+        assert_eq!(
+            wallet.from_coinbase(0, &first(Txid::from_byte_array([9; 32]))),
+            Ok(false)
+        );
     }
 
     #[test]

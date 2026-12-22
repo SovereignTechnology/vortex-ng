@@ -61,13 +61,14 @@ unaudited: mainnet wallets are refused. Do not use it with real funds.**
 
 ![The CoinJoin channel cycle: mixing, channels funded inside CoinJoins, a Mostro trade, closes mixed again](docs/img/coinjoin-cycle.svg)
 
-Planned, not built yet. It is what vortex-ng is for in [bipnip](https://github.com/SovereignTechnology/bipnip):
-every on-chain step of a Lightning trade's life. Coins are to be mixed in `tr0` rounds (phase 1), and a channel
-funded as the taker's own equal output of a round, one round per channel (phase 2). The trade is to run over those
-channels on a Mostro instance (phase 3): between LND v0.21.8 nodes in a lab, a payout by hop hint crossed a
-private taproot channel, and one by blinded path failed. Each channel's cooperative close is to pay a fresh
-vortex-ng address, and that coin to be mixed again (phase 4). bipnip's ADR 0012 has the decisions and options; here
-the work is a mix plan (`mix --rounds`), the channel open in the taker, and `vortex-ngd` as bipnip's executor.
+Phase 1 is built, the rest is planned. The cycle is what vortex-ng is for in
+[bipnip](https://github.com/SovereignTechnology/bipnip): every on-chain step of a Lightning trade's life. Coins are
+mixed in `tr0` rounds, each with makers no earlier round used (phase 1: `mix --pit tr0`, see "Command line"). A
+channel is to be funded as the taker's own equal output of a round, one round per channel (phase 2). The trade is
+to run over those channels on a Mostro instance (phase 3): between LND v0.21.8 nodes in a lab, a payout by hop hint
+crossed a private taproot channel, and one by blinded path failed. Each channel's cooperative close is to pay a
+fresh vortex-ng address, and that coin to be mixed again (phase 4). bipnip's ADR 0012 has the decisions and
+options; the work left here is the channel open in the taker, and `vortex-ngd` as bipnip's executor.
 
 ## Roadmap
 
@@ -92,11 +93,15 @@ vortex-ng orderbook --network <network> where [--pit sw0|tr0|wsh0] [--wait <seco
 vortex-ng maker     --wallet <file> where node (--fee-rel <fraction> | --fee-abs <sats>)
                     [--pit sw0|tr0|wsh0] [--txfee <sats>] [--min-size <sats>] [--max-size <sats>]
                     [--upkeep <seconds>]
-vortex-ng coinjoin  --wallet <file> where node --amount <sats> [--makers <n>]
+vortex-ng coinjoin  --wallet <file> where node (--amount <sats> | --sweep) [--makers <n>]
                     [--min-makers <n>] [--mixdepth 0-4] [--destination <address>] [--pit sw0|tr0|wsh0]
                     [--fee-rate <sat/vB>] [--max-maker-fee <sats>] [--wait <seconds>]
-                    [--allow-bondless-fees] [--strict-routes]
+                    [--allow-bondless-fees] [--strict-routes] [--avoid-used] [--min-confirmations <n>]
                     [--from-closes | --from-lnd lnd [--merge-closes]] [--yes]
+vortex-ng mix       --wallet <file> --password-file <file> where node --rounds <n>
+                    [--from-mixdepth 0-4] [--gap <min>-<max>] [--makers <n>] [--pit sw0|tr0|wsh0]
+                    [--fee-rate <sat/vB>] [--max-maker-fee <sats>] [--wait <seconds>]
+                    [--allow-bondless-fees] [--strict-routes] [--yes]
 vortex-ng balance   --wallet <file> node [--pit sw0|tr0|wsh0]
 vortex-ng coins     --wallet <file> node [--pit sw0|tr0|wsh0] [--mixdepth 0-4] [--closes-only] [--outpoints]
 vortex-ng lnd-coins --network <network> lnd [--closes-only] [--outpoints]
@@ -285,11 +290,13 @@ one round the makers can link them, since every one of them sees the round's com
   or does not answer within 60 seconds and goes on with at least `n`, up to the moment the transaction goes out;
   after that every maker in it has to sign. Fewer makers is a smaller anonymity set, and another maker in the
   round, or whoever carries the lines, can get an honest maker left out, so `n` is also how far they could thin
-  out a round.
+  out a round. A `--sweep` has no change output, so the fee of a maker left out that way goes to the miners; the
+  command says how much that can be at most.
 - Every PoDLE commitment sent is first written to `<wallet>.podle` (the public value makers broadcast, one
-  per line): a commitment is spent even by a round that fails, and each coin has three. Commands on one wallet
-  take turns at the file, but a vortex-ng older than this one writes it without waiting its turn: stop every
-  older command on a wallet before running this one on it, or the two could send one commitment twice.
+  per line), right before the first maker is asked to join: from then on it is spent, even by a round that
+  fails, and each coin has three. A round that ends sooner (too few suitable makers, say) costs none. Commands on
+  one wallet take turns at the file, but a vortex-ng older than this one writes it without waiting its turn: stop
+  every older command on a wallet before running this one on it, or the two could send one commitment twice.
 - `maker` keeps the commitments it has seen used in `<wallet>.commitments`, so a restarted maker still
   refuses them: the ones it verified before showing its coins (on disk first; if that write fails, the round
   is refused) and the ones others announced (`!hp2`). The file holds the public values only, and is rewritten
@@ -304,6 +311,22 @@ one round the makers can link them, since every one of them sees the round's com
   must be the right size first (`coinjoin --amount <sats>` leaves one in the next mixdepth). Relays see who
   writes to a pool's key and when; every peer holds the pool's key and can read every pool message; a pool
   without aut-ct has no defence against one party taking many places.
+- `coinjoin --sweep` spends every spendable confirmed coin of the pit (`--pit`, `sw0` unless given) in the
+  mixdepth, with no change output, as JoinMarket's sweep does; coins of the other pits stay where they are, and
+  so does a coinbase output under 100 confirmations (consensus lets it be spent only then). The amount is what
+  is left once the chosen makers' fees and the mining fee are paid, worked out when the makers are known. `mix
+  --rounds <n>` does `<n>` sweeps in a row, mixdepth to mixdepth, each (the first included) waiting for the
+  five confirmations makers ask of a commitment, and the later ones a random gap (`--gap`, minutes) too. A
+  round spends no coin shallower than that (`coinjoin --min-confirmations 5`), so a payment that reaches the
+  mixdepth during the mix stays behind until it is five deep. Each round leaves out the makers, and the
+  fidelity bonds, of the rounds before it, however long the mix runs: they are kept in `<wallet>.avoid` for a
+  week past the mix's last round, which `coinjoin --avoid-used` reads and adds to too. A maker is known by its
+  nick and its bond, so somebody who runs several makers can be met again, as can a maker without a bond once it
+  takes a new nick, and two rounds that run at once on one wallet may use the same maker. A node that goes away
+  between rounds (a restart, say) is waited for, up to a day; one that goes away during a round can end it, and
+  the mix with it. Every round spends the coin the one before it paid, and a mix whose coin something else spent
+  stops. Makers see ordinary rounds (issue #63; phase 1 of
+  bipnip's CoinJoin channel cycle).
 - The commands that spend coins share `<wallet>.claims` beside the wallet file: every coin a maker's round, a
   `coinjoin` or a pool holds, until when, and the highest address index handed out on each chain, read and
   written under a file lock. A coin one of them holds is never put into another's transaction and no address
