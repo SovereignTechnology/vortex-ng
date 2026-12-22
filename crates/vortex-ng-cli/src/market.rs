@@ -2,6 +2,7 @@
 
 use std::cmp::Reverse;
 use std::collections::HashSet;
+use std::io::Write;
 use std::path::Path;
 use std::str::FromStr;
 use std::time::{Duration, Instant};
@@ -12,7 +13,9 @@ use vortex_ng_channel::Channel;
 use vortex_ng_channel::set::{ChannelSet, DynChannel};
 use vortex_ng_core::bitcoin::consensus::encode::serialize_hex;
 use vortex_ng_core::bitcoin::secp256k1::PublicKey;
-use vortex_ng_core::bitcoin::{Address, Network, OutPoint, Script, ScriptBuf, Transaction, TxOut};
+use vortex_ng_core::bitcoin::{
+    Address, Network, OutPoint, Script, ScriptBuf, Transaction, TxOut, Txid,
+};
 use vortex_ng_core::bond::BondValueParams;
 use vortex_ng_core::lnclose::CloseEvidence;
 use vortex_ng_core::nick::NickIdentity;
@@ -1186,9 +1189,10 @@ fn funding_at(tx: &Transaction, script: &Script) -> Option<OutPoint> {
 }
 
 /// The channel a round opens, from the node's open until the round's transaction is out. Until
-/// [`Opening::sending`] nothing can have been broadcast, so however the command ends, dropping this lets the
-/// channel go: cancelled before the peer signed, abandoned after. From then on it is never let go, since the
-/// transaction may be out: a channel abandoned while its funding can still confirm loses its coins.
+/// [`Opening::sending`] the command has neither broadcast the signed transaction nor shown it, so however it ends,
+/// dropping this lets the channel go: cancelled before the peer signed, abandoned after. From then on it is never
+/// let go, since the transaction may be out: a channel abandoned while its funding can still confirm loses its
+/// coins.
 #[derive(Default)]
 struct Opening {
     open: Option<Box<dyn PendingChannel>>,
@@ -1225,20 +1229,26 @@ impl Opening {
         Ok(())
     }
 
-    /// The round's transaction `tx` is about to be broadcast: from here the channel stays, whatever happens.
-    fn sending(&mut self, tx: &Transaction) {
-        if self.open.is_some() {
-            // The channel waits for this very transaction, and only this command has it whole: killed before the
-            // node takes it, the command must have left it somewhere.
-            println!(
-                "Broadcasting {}: from here the channel is not to be abandoned. The signed transaction, to send \
-                 by hand (`bitcoin-cli sendrawtransaction`) if this command is stopped and the node does not \
-                 have it: {}",
-                tx.compute_txid(),
-                serialize_hex(tx)
-            );
-        }
+    /// The round's transaction `tx` is about to be broadcast, and shown on `out` first: from here the channel
+    /// stays, whatever happens. That is settled before a byte is shown, since whoever reads it can send it.
+    fn sending(&mut self, tx: &Transaction, out: &mut dyn Write, spare: &mut dyn Write) {
         self.sending = true;
+        if self.open.is_none() {
+            return;
+        }
+        // The channel waits for this very transaction, and only this command has it whole: killed before the
+        // node takes it, the command must have left it somewhere.
+        let text = format!(
+            "Broadcasting {}: from here the channel is not to be abandoned. The signed transaction, to send \
+             by hand (`bitcoin-cli sendrawtransaction`) if this command is stopped and the node does not \
+             have it: {}",
+            tx.compute_txid(),
+            serialize_hex(tx)
+        );
+        // Not `println!`, which panics once nobody reads the output: everyone has signed, so the round goes on.
+        if writeln!(out, "{text}").and_then(|()| out.flush()).is_err() {
+            let _ = writeln!(spare, "{text}");
+        }
     }
 
     /// The transaction is out: the node waits for it to confirm. The channel's funding output and capacity.
@@ -1255,10 +1265,10 @@ impl Drop for Opening {
         };
         match open.funding() {
             Some(funding) if self.sending => eprintln!(
-                "vortex-ng: the channel at {funding} stays pending on the LND node: the broadcast failed, but \
-                 the transaction may be out, and if it confirms the channel opens. Do not abandon the channel \
-                 while it could: its {} sat would be lost. Once another transaction that spends one of its \
-                 inputs has confirmed, abandoning it is safe.",
+                "vortex-ng: the channel at {funding} stays pending on the LND node: this command did not see its \
+                 transaction go out, but it may be out, or sent later, and if it confirms the channel opens. Do \
+                 not abandon the channel while it could: its {} sat would be lost. Once another transaction that \
+                 spends one of its inputs has confirmed, abandoning it is safe.",
                 open.capacity_sat()
             ),
             Some(funding) => match open.abandon() {
@@ -1282,6 +1292,27 @@ impl Drop for Opening {
             },
         }
     }
+}
+
+/// Broadcast the round's transaction `tx`, shown first when a channel waits for it ([`Opening::sending`], on `out`
+/// or else `spare`). Showing it takes as long as whoever reads the output lets it, so `ran_out` (the coins' hold
+/// or the node's lease has ended) is asked after that: another command may have picked the coins by then. An error
+/// never means that the transaction is not out, or will not be: it may have been shown.
+fn show_and_broadcast(
+    pending: &mut Opening,
+    tx: &Transaction,
+    (out, spare): (&mut dyn Write, &mut dyn Write),
+    ran_out: impl Fn() -> bool,
+    broadcast: impl FnOnce() -> Result<Txid, ChainError>,
+) -> Result<Txid, Failure> {
+    pending.sending(tx, out, spare);
+    if ran_out() {
+        return Err(failed(
+            "the coins' hold or the node's lease ran out just before the broadcast: this command did not \
+             broadcast the transaction",
+        ));
+    }
+    broadcast().map_err(failed)
 }
 
 /// The longest `--wait` of a round that opens a channel. The peer gives an open up [`FUNDING_WINDOW`] after it
@@ -1939,11 +1970,13 @@ fn coinjoin_round(
     }
     // The round, or the node's answers, may have run late: a broadcast after the coins' hold or the node's
     // lease ended could meet another spend of them. Nothing is broadcast yet, so they can still go back.
-    if unix_now() >= held_until
-        || lease
-            .as_ref()
-            .is_some_and(|lease| Instant::now() >= lease.expires())
-    {
+    let ran_out = || {
+        unix_now() >= held_until
+            || lease
+                .as_ref()
+                .is_some_and(|lease| Instant::now() >= lease.expires())
+    };
+    if ran_out() {
         let _ = claims.release(&claimed);
         return Err(failed(
             "the coins' hold or the node's lease ran out before the broadcast: nothing was broadcast",
@@ -1953,11 +1986,19 @@ fn coinjoin_round(
     // back from here: the node could pick one and conflict with it. The hold in `<wallet>.claims` runs out
     // by itself, and the node's lease is kept (a day, or past the mempool's expiry). If the node does not
     // take the longer lease, the one it has runs on, and it may offer the coins again sooner. A channel the
-    // round funds stays on its node for the same reason.
-    pending.sending(&tx);
-    let broadcast = ask_through_restart(&mut chain, log_in_again, ask_until, |chain| {
-        chain.broadcast(&tx)
-    });
+    // round funds stays on its node for the same reason. All of this holds too when the time ran out while the
+    // transaction was shown: whoever read it may send it.
+    let broadcast = show_and_broadcast(
+        &mut pending,
+        &tx,
+        (&mut std::io::stdout(), &mut std::io::stderr()),
+        ran_out,
+        || {
+            ask_through_restart(&mut chain, log_in_again, ask_until, |chain| {
+                chain.broadcast(&tx)
+            })
+        },
+    );
     if let Some(lease) = lease {
         let held = if broadcast.is_ok() {
             lease.hold_past_mempool_expiry()
@@ -1971,14 +2012,13 @@ fn coinjoin_round(
             );
         }
     }
-    let txid = broadcast.map_err(|e| {
+    let txid = broadcast.inspect_err(|_| {
         if opens_channel {
             eprintln!(
                 "vortex-ng: the channel waits for the round's signed transaction (printed above): send it by hand \
                  if the node has not taken it."
             );
         }
-        failed(e)
     })?;
     let amount = taker.amount();
     let ours = cj_kept.and_then(|kept| {
@@ -2362,9 +2402,9 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use vortex_ng_core::bitcoin::BlockHash;
     use vortex_ng_core::bitcoin::blockdata::constants::genesis_block;
     use vortex_ng_core::bitcoin::hashes::Hash;
-    use vortex_ng_core::bitcoin::{BlockHash, Txid};
     use vortex_ng_ln::funding::FundingError;
     use vortex_ng_nostr::nip11::RelayDocument;
 
@@ -2459,6 +2499,18 @@ mod tests {
         }
     }
 
+    /// An output on which each write goes as the closure says.
+    struct Writes<F: FnMut() -> std::io::Result<()>>(F);
+
+    impl<F: FnMut() -> std::io::Result<()>> Write for Writes<F> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            (self.0)().map(|()| bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
     #[test]
     fn a_rounds_channel_is_let_go_unless_its_transaction_may_be_out() {
         let tx = Transaction {
@@ -2496,10 +2548,71 @@ mod tests {
             ["abandoned"]
         );
         // The broadcast was tried and its call failed: the transaction may be out, so the channel stays.
+        let hex = serialize_hex(&tx);
         assert!(
             after(true, &|pending| {
                 pending.verify(&tx, &[]).unwrap();
-                pending.sending(&tx);
+                let (mut out, mut spare) = (Vec::new(), Vec::new());
+                let failed = show_and_broadcast(
+                    pending,
+                    &tx,
+                    (&mut out, &mut spare),
+                    || false,
+                    || Err(ChainError::Parse("no answer")),
+                );
+                assert!(failed.is_err());
+                assert!(String::from_utf8(out).unwrap().contains(&hex));
+                assert!(spare.is_empty());
+            })
+            .is_empty()
+        );
+        // The coins' time ran out while the transaction was shown: not broadcast, but whoever read it may send it.
+        assert!(
+            after(true, &|pending| {
+                pending.verify(&tx, &[]).unwrap();
+                let shown = std::cell::Cell::new(false);
+                let mut out = Writes(|| {
+                    shown.set(true);
+                    Ok(())
+                });
+                let late = show_and_broadcast(
+                    pending,
+                    &tx,
+                    (&mut out, &mut Vec::new()),
+                    || shown.get(),
+                    || panic!("broadcast after the coins' hold"),
+                );
+                assert!(matches!(late, Err(Failure::Failed(why)) if why.contains("ran out")));
+            })
+            .is_empty()
+        );
+        // Nobody reads the output any more: the transaction is shown on the other one, and broadcast.
+        assert!(
+            after(true, &|pending| {
+                pending.verify(&tx, &[]).unwrap();
+                let mut closed = Writes(|| Err(std::io::ErrorKind::BrokenPipe.into()));
+                let mut spare = Vec::new();
+                let sent = show_and_broadcast(
+                    pending,
+                    &tx,
+                    (&mut closed, &mut spare),
+                    || false,
+                    || Ok(tx.compute_txid()),
+                );
+                assert!(sent.is_ok_and(|txid| txid == tx.compute_txid()));
+                assert!(String::from_utf8(spare).unwrap().contains(&hex));
+            })
+            .is_empty()
+        );
+        // Even a command that dies while it shows the transaction leaves the channel: part of it may be read.
+        assert!(
+            after(true, &|pending| {
+                pending.verify(&tx, &[]).unwrap();
+                let mut dies = Writes(|| panic!("the output is gone"));
+                let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    pending.sending(&tx, &mut dies, &mut Vec::new());
+                }));
+                assert!(died.is_err());
             })
             .is_empty()
         );
@@ -2507,7 +2620,7 @@ mod tests {
         assert!(
             after(true, &|pending| {
                 pending.verify(&tx, &[]).unwrap();
-                pending.sending(&tx);
+                pending.sending(&tx, &mut Vec::new(), &mut Vec::new());
                 let funding = OutPoint {
                     txid: tx.compute_txid(),
                     vout: 0,
@@ -2519,6 +2632,9 @@ mod tests {
         // A round without a channel has none to verify for, and nothing to say.
         let mut none = Opening::default();
         assert!(none.verify(&tx, &[]).is_err());
+        let (mut out, mut spare) = (Vec::new(), Vec::new());
+        none.sending(&tx, &mut out, &mut spare);
+        assert!(out.is_empty() && spare.is_empty());
         assert_eq!(none.funded(), None);
     }
 

@@ -191,12 +191,12 @@ only once the peer has signed the channel's first commitment does the taker sign
 the broadcast, the command lets the channel go: cancelled before the peer signed, abandoned after. If you stop
 it yourself (Ctrl-C) it cannot: it names the channel's outpoint before it asks the peer to sign, and until it
 says `Broadcasting` a channel pending there is safe to abandon by hand. From then on the transaction may be out,
-even if the broadcast call fails, so the channel stays pending on the node and the command says so: abandoned
-while its transaction can still confirm, a channel's coins are lost. The signed transaction is printed before it
-is broadcast, to send by hand if the node never took it. The peer waits eight minutes for the whole round, so
-`--wait` is at most 120. The Bitcoin node (`--rpc-url`) sees the signed transaction before the channel is past
-letting go, so it must be your own, over loopback or a tunnel: one that kept the transaction, called it refused
-and sent it later would lose you the channel's coins.
+even if the broadcast call fails or comes too late, so the channel stays pending on the node and the command says
+so: abandoned while its transaction can still confirm, a channel's coins are lost. The signed transaction is
+printed before it is broadcast, to send by hand if the node never took it. The peer waits eight minutes for the
+whole round, so `--wait` is at most 120. The Bitcoin node (`--rpc-url`) sees the signed transaction before the
+channel is past letting go, so it must be your own, over loopback or a tunnel: one that kept the transaction,
+called it refused and sent it later would lose you the channel's coins.
 A private taproot channel (the default) is funded in a `--pit tr0` round, where its output looks like every
 other; `--public` channels are anchors channels (LND announces no taproot channel), in a `--pit wsh0` round,
 and announcing one publishes that output as a channel. LND keeps 10,000 sat in the node's own wallet per

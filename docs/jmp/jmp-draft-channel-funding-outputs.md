@@ -72,11 +72,11 @@ otherwise cancel the open and start again with a new one.
   paying the same funding output; it abandons the pending channel on its node. The peer may keep the pending
   channel until its own timeout (2016 blocks in deployed implementations), and a peer that accepts one pending
   channel per node will refuse a new open until then.
-- Once the taker has tried to broadcast, it MUST NOT abandon the channel while the transaction could still
-  confirm, even if the broadcast reported a failure: the transaction may be out all the same, and the funds of an
-  abandoned channel whose funding confirms are lost. It may abandon the channel once a transaction that
-  conflicts with the funding transaction has confirmed. The channel can open only with this one transaction, so the
-  taker SHOULD keep it, signed, from before its first attempt.
+- Once the taker has tried to broadcast, or has given the signed transaction out to be sent by hand, it MUST NOT
+  abandon the channel while the transaction could still confirm, even if the broadcast reported a failure: the
+  transaction may be out all the same, and the funds of an abandoned channel whose funding confirms are lost. It
+  may abandon the channel once a transaction that conflicts with the funding transaction has confirmed. The channel
+  can open only with this one transaction, so the taker SHOULD keep it, signed, from before its first attempt.
 - A taker MUST NOT replace the transaction (RBF): a new txid invalidates the channel. To raise the fee it uses
   CPFP from its change output.
 

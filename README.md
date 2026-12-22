@@ -294,11 +294,12 @@ one round the makers can link them, since every one of them sees the round's com
     round fails before the broadcast, the command lets the channel go: cancelled before the peer signed,
     abandoned after. The peer keeps its side until its own timeout, and may refuse another open from the same
     node until then.
-  - **If the broadcast call fails, the channel stays pending, and the command says so.** The transaction may be
-    out all the same. Do not abandon such a channel while its transaction could still confirm: its coins would
-    be lost. It is safe once another transaction that spends one of its inputs has confirmed. The command prints
-    the signed transaction before it broadcasts it, to send by hand if the node never took it. A Bitcoin node
-    that is only restarting is waited for, while the round's coins are held.
+  - **If the broadcast call fails, or the coins' hold ends just before it, the channel stays pending, and the
+    command says so.** The transaction may be out all the same, or be sent by hand. Do not abandon such a channel
+    while its transaction could still confirm: its coins would be lost. It is safe once another transaction that
+    spends one of its inputs has confirmed. The command prints the signed transaction before it broadcasts it, to
+    send by hand if the node never took it. A Bitcoin node that is only restarting is waited for, while the
+    round's coins are held.
   - If the process is stopped or killed during the round, nobody lets the channel go. The command names the
     channel's outpoint before it asks the peer to sign. Until it has said `Broadcasting`, a channel your node
     lists as pending there is safe to abandon (`lncli abandonchannel --i_know_what_i_am_doing`); after that the
