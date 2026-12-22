@@ -865,6 +865,11 @@ fn bonds_are_verified_against_the_chain() {
     // A proof made for another taker, or shown by another maker nick, is refused.
     assert!(verify_bond(&proof, "J5other", "J5maker", &chain, 300, NOW, params).is_err());
     assert!(verify_bond(&proof, "J5taker", "J5thief", &chain, 300, NOW, params).is_err());
+    // The bond a proof names is read without the chain, and only from a proof made out to these two.
+    assert_eq!(claimed_bond(&proof, "J5taker", "J5maker"), Some(outpoint));
+    assert_eq!(claimed_bond(&proof, "J5other", "J5maker"), None);
+    assert_eq!(claimed_bond(&proof, "J5taker", "J5thief"), None);
+    assert_eq!(claimed_bond("not a proof", "J5taker", "J5maker"), None);
     // A UTXO paying anything but the freeze script, or unconfirmed, is refused.
     chain.utxos.get_mut(&outpoint).unwrap().confirmations = 0;
     assert!(verify_bond(&proof, "J5taker", "J5maker", &chain, 300, NOW, params).is_err());
@@ -1565,7 +1570,15 @@ fn sweep_round_priced(
         }
     }
     assert_eq!(progress, Progress::MakersSigned, "{pit:?}");
-    taker.finish(&taker_wallet)
+    let tx = taker.finish(&taker_wallet)?;
+    let sats_in: u64 = tx
+        .input
+        .iter()
+        .map(|i| chain.utxos[&i.previous_output].value.to_sat())
+        .sum();
+    let sats_out: u64 = tx.output.iter().map(|o| o.value.to_sat()).sum();
+    assert_eq!(taker.mining_fee(), Some(sats_in - sats_out));
+    Ok(tx)
 }
 
 #[test]
@@ -1623,6 +1636,36 @@ fn the_least_a_sweep_can_come_to_is_never_above_what_it_sends() {
     // A coin of 100,000 sat fits the least the sweep can send, though not its total.
     assert!(coin(1, 100_000, 10).fit_to_commit(least));
     assert!(!coin(1, 100_000, 10).fit_to_commit(504_000));
+}
+
+#[test]
+fn a_sweep_takes_only_offers_that_cover_the_least_it_can_send() {
+    let mut chain = FakeChain::default();
+    let mut wallet = funded_coins(Pit::Tr0, "taker", &[504_000], 200, &mut chain);
+    let utxo = wallet.utxos(0).unwrap().remove(0);
+    let mut cfg = choice_cfg(504_000);
+    cfg.pit = Pit::Tr0;
+    let least = least_sweep_amount(&cfg, 1);
+    let cj = wallet.next_receive_address(1).unwrap().script_pubkey();
+    let change = wallet.next_change_address(0).unwrap().script_pubkey();
+    let taker = Taker::new(
+        cfg.clone(),
+        0,
+        vec![(utxo.outpoint, utxo.txout.clone())],
+        podle_for(&wallet, 0, &utxo, 0).unwrap(),
+        cj,
+        change,
+    )
+    .unwrap();
+    let from = |minsize: u64| sweep_offers("500", minsize).remove(0).1;
+    // Each covers the bound the offers are chosen for, so the choice alone would take it.
+    assert!(usable_fee(&from(least + 1), &cfg).is_some());
+    // An ordinary round sends just that amount; a sweep may come out as low as `least`.
+    assert!(taker.covers(&from(least + 1)));
+    let sweep = taker.sweep();
+    assert!(sweep.covers(&from(least)));
+    assert!(!sweep.covers(&from(least + 1)));
+    assert_eq!(sweep.mining_fee(), None, "nothing is built yet");
 }
 
 #[test]

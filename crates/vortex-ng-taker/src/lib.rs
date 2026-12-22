@@ -145,6 +145,17 @@ pub fn verify_bond(
     })
 }
 
+/// The bond a `!tbond` proof names, once its signatures hold for these two nicks; the chain is not asked. Anyone
+/// can sign for an output that is not theirs, so this says which bond a maker claims, not that it has it: enough
+/// to leave the maker out, never to count the bond for it.
+pub fn claimed_bond(proof: &str, taker_nick: &str, maker_nick: &str) -> Option<OutPoint> {
+    let proof = BondProof::from_base64(proof).ok()?;
+    proof
+        .verify_signatures(&Secp256k1::verification_only(), taker_nick, maker_nick)
+        .ok()?;
+    Some(proof.outpoint)
+}
+
 /// The offers a taker would consider: of the pit, covering the amount within the fee limit, the cheapest per
 /// nick, cheapest first.
 fn ranked_offers<'a>(
@@ -737,6 +748,23 @@ impl Taker {
     pub fn sweep(mut self) -> Taker {
         self.sweep = true;
         self
+    }
+
+    /// Whether `offer` covers every amount the round can come to. Offers are chosen for `cfg.amount`, but a sweep
+    /// sends less, how much less being known only once its makers are: an offer whose least size lies between
+    /// the two would be chosen and then end the round.
+    pub fn covers(&self, offer: &Offer) -> bool {
+        !self.sweep || offer.minsize <= least_sweep_amount(&self.cfg, self.inputs.len())
+    }
+
+    /// What the miners get, once the transaction is built.
+    pub fn mining_fee(&self) -> Option<u64> {
+        let tx = self.tx.as_ref()?;
+        let sum = |outs: &[TxOut]| {
+            outs.iter()
+                .fold(0u64, |sum, out| sum.saturating_add(out.value.to_sat()))
+        };
+        sum(&self.prevouts).checked_sub(sum(&tx.output))
     }
 
     /// The round's amount: `cfg.amount`, or for a sweep, once [`Taker::start`] has run, what it worked out.

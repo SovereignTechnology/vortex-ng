@@ -22,7 +22,8 @@ use vortex_ng_irc::{IrcChannel, IrcConfig, IrcServer};
 use vortex_ng_maker::{Maker, MakerConfig};
 use vortex_ng_node::{
     Avoid, CONNECT_TIMEOUT, MAX_BOND_LOOKUPS, MakerReport, MakerService, NodeError, OfferFee,
-    OfferPolicy, UsedMaker, channel_network, fetch_orderbook_for, run_taker_avoiding, serve_maker,
+    OfferPolicy, RoundSteps, UsedMaker, channel_network, fetch_orderbook_for, run_taker_with,
+    serve_maker,
 };
 use vortex_ng_nostr::client::{NickClient, unix_now};
 use vortex_ng_nostr::keys::NickKeys;
@@ -91,9 +92,13 @@ pub(crate) fn relays(args: &Args) -> Result<Vec<String>, Failure> {
 const HOLD_PAST_DEADLINE: Duration = Duration::from_secs(60);
 
 /// How long a coinjoin's steps between its round's window opening and the round itself may take: the coins'
-/// hold, their checks and the commitment's record. They come out of the round's time, so past this the round
-/// does not start.
+/// hold, their checks and the list of makers to leave out. They come out of the round's time, so past this the
+/// round does not start.
 const BEFORE_ROUND: Duration = Duration::from_secs(60);
+
+/// The least time a round keeps for filling its makers and signing. With less left before its deadline (the node was
+/// slow over the makers' bonds, or another command held the commitment log), no maker is filled.
+const LEFT_TO_FILL: Duration = Duration::from_secs(180);
 
 /// A coinjoin round that gathers offers for `wait` seconds: when it must end (`now`, plus the gathering, plus five
 /// minutes for the round itself) and the Unix second its coins are held until. Both come from one moment, so
@@ -1070,6 +1075,29 @@ const COINJOIN_FLAGS: [&str; 9] = [
     "avoid-used",
 ];
 
+/// The round's commitment, recorded as used right before the first maker hears it.
+struct Commit<'a> {
+    log: &'a mut PodleLog,
+    commitment: [u8; 32],
+    /// Nothing is recorded, and no maker filled, from this moment on.
+    by: Instant,
+}
+
+impl RoundSteps for Commit<'_> {
+    /// Another command on this wallet may have used the commitment since it was picked (while the offers came in,
+    /// say): then it is not sent.
+    fn before_fill(&mut self) -> Result<(), String> {
+        if self.log.record(&self.commitment, self.by)? {
+            return Ok(());
+        }
+        Err(
+            "another command on this wallet has just used this commitment: no maker was filled, run it again \
+             to pick another"
+                .into(),
+        )
+    }
+}
+
 /// `vortex-ng coinjoin`: one CoinJoin as the taker.
 pub(crate) fn coinjoin(rest: &[String]) -> Result<(), Failure> {
     coinjoin_round(rest).map(|_| ())
@@ -1269,7 +1297,7 @@ fn coinjoin_round(rest: &[String]) -> Result<(Option<OutPoint>, Vec<UsedMaker>),
             .script_pubkey(),
     };
     // The round's taker, made before anything is asked or sent: a destination of the wrong kind for the pit is
-    // refused here, before the channels, the coins' hold or the commitment's record.
+    // refused here, before the channels or the coins' hold.
     let commitment = podle.commitment();
     let mut taker = Taker::new(
         cfg.clone(),
@@ -1335,6 +1363,13 @@ fn coinjoin_round(rest: &[String]) -> Result<(Option<OutPoint>, Vec<UsedMaker>),
         println!(
             "If makers fail, the round goes on with as few as {min_makers}: a smaller anonymity set."
         );
+        if sweep {
+            // The amount is fixed when the makers are filled, and there is no change to give a fee back to.
+            println!(
+                "A sweep has no change, so the fee of each maker left out goes to the miners: at most {} sat.",
+                max_maker_fee.saturating_mul((makers - min_makers) as u64)
+            );
+        }
     }
     if !args.flag("yes") && !secret::confirm("Proceed?").map_err(failed)? {
         return Err(failed("not confirmed: nothing was sent"));
@@ -1378,8 +1413,8 @@ fn coinjoin_round(rest: &[String]) -> Result<(Option<OutPoint>, Vec<UsedMaker>),
         lightning::check_before_round(lnd, &inputs)?;
     }
     // One window for the whole round, from here (`round_window`). The steps before the round (the coins' hold,
-    // their checks, the commitment's record) come out of it and must be done by `ready_by`, or the round does
-    // not start: so it keeps its time, and the hold and the node's lease outlast it.
+    // their checks, the makers to leave out) come out of it and must be done by `ready_by`, or the round does not
+    // start: so it keeps its time, and the hold and the node's lease outlast it.
     let start = Instant::now();
     let (round_deadline, held_until) = round_window(wait, unix_now(), start);
     let ready_by = start + BEFORE_ROUND;
@@ -1401,14 +1436,6 @@ fn coinjoin_round(rest: &[String]) -> Result<(Option<OutPoint>, Vec<UsedMaker>),
     if !claims.hold_until(&claimed, held_until).map_err(failed)? {
         return Err(failed(
             "another command on this wallet has just taken one of these coins: nothing was sent",
-        ));
-    }
-    // Another command holding the claims file may have kept this one waiting for it (and a hold already over
-    // is not kept on disk).
-    if unix_now() >= held_until || Instant::now() >= ready_by {
-        let _ = claims.release(&claimed);
-        return Err(failed(
-            "waiting for the wallet's claims file took up the round's time: nothing was sent",
         ));
     }
     // The coins were chosen before the channels connected, and a coin can be spent meanwhile: by another command
@@ -1448,27 +1475,29 @@ fn coinjoin_round(rest: &[String]) -> Result<(Option<OutPoint>, Vec<UsedMaker>),
             avoid.bonds.len()
         );
     }
-    // From here the commitment counts as used, whatever becomes of the round. Another command on this wallet
-    // may have used it since it was picked (while the channels connected, say): then it is not sent. Nor is it
-    // when the steps above, or another command holding the log, took past `ready_by`.
-    let recorded = log.record(&commitment, ready_by);
-    if !matches!(recorded, Ok(true)) {
+    // Another command holding the wallet's files may have kept this one waiting for them, or the node been slow (and
+    // a hold already over is not kept on disk).
+    if unix_now() >= held_until || Instant::now() >= ready_by {
         let _ = claims.release(&claimed);
-        return Err(match recorded {
-            Err(why) => failed(why),
-            _ => failed(
-                "another command on this wallet has just used this commitment: nothing was sent, run it \
-                 again to pick another",
-            ),
-        });
+        return Err(failed(
+            "the checks before the round took up its time (another command on this wallet, or a slow node): \
+             nothing was sent",
+        ));
     }
+    // The commitment counts as used from the moment a maker is filled, whatever becomes of the round. One that ends
+    // sooner (too few makers, a sweep too small for its coin) has cost none of the coin's three.
+    let mut commit = Commit {
+        log: &mut log,
+        commitment,
+        by: round_deadline - LEFT_TO_FILL,
+    };
     let signer: &dyn InputSigner = match &lnd {
         Some(lnd) => lnd,
         None => &pit_wallet,
     };
     let round = rt.block_on(async {
         let gather = Duration::from_secs(wait.into());
-        let round = run_taker_avoiding(
+        let round = run_taker_with(
             &mut taker,
             signer,
             &mut client,
@@ -1477,6 +1506,7 @@ fn coinjoin_round(rest: &[String]) -> Result<(Option<OutPoint>, Vec<UsedMaker>),
             gather,
             round_deadline,
             &avoid,
+            &mut commit,
         )
         .await;
         client.shutdown().await;
@@ -1571,9 +1601,12 @@ fn coinjoin_round(rest: &[String]) -> Result<(Option<OutPoint>, Vec<UsedMaker>),
             taker.makers_in_round()
         );
     }
+    // What the round cost, and how much of it the miners got: their part includes what the makers put towards it.
     println!(
-        "{amount} sat to {to}; {} sat in maker and mining fees; {kept} sat change.",
-        total.saturating_sub(amount).saturating_sub(kept)
+        "{amount} sat to {to}; {} sat in maker and mining fees; {kept} sat change. The transaction pays {} sat \
+         to the miners.",
+        total.saturating_sub(amount).saturating_sub(kept),
+        taker.mining_fee().unwrap_or(0)
     );
     Ok((ours.flatten(), used))
 }
@@ -1666,11 +1699,13 @@ impl<C: Fn() -> Result<CoreRpc, Failure>> MixNode<C> {
     }
 
     /// Waits until every coin of `coins` is [`PODLE_MIN_CONFIRMATIONS`] deep: the depth makers want of the coin a
-    /// round commits to. With `skip_spent`, a coin the node no longer has (spent since) is waited for no more;
-    /// without it, that is waited out like a coin not mined. A coin that is not mined, or a chain with no new
-    /// blocks, stops the mix after the limit; a node that does not answer is waited for ([`MixNode::back`]), and
-    /// the time it was away does not count towards the coin's limit.
+    /// round commits to. With `skip_spent`, a coin the node no longer has (spent since) is waited for no more.
+    /// Without it, a coin that had confirmed and is gone was spent by something else, which stops the mix; one
+    /// that never confirmed is waited for (a node that restarts takes a while to read its mempool back). A coin
+    /// that is not mined, or a chain with no new blocks, stops the mix after the limit; a node that does not answer
+    /// is waited for ([`MixNode::back`]), and the time it was away does not count towards the coin's limit.
     fn wait_deep(&mut self, coins: &[OutPoint], skip_spent: bool) -> Result<(), Failure> {
+        let mut confirmed: HashSet<OutPoint> = HashSet::new();
         let mut started = Instant::now();
         let mut told: Option<Instant> = None;
         loop {
@@ -1678,8 +1713,19 @@ impl<C: Fn() -> Result<CoreRpc, Failure>> MixNode<C> {
             for coin in coins {
                 let depth = match self.chain.utxo(coin) {
                     Ok(Some(utxo)) if utxo.confirmations >= PODLE_MIN_CONFIRMATIONS => continue,
-                    Ok(Some(utxo)) => format!("{} confirmation(s)", utxo.confirmations),
+                    Ok(Some(utxo)) => {
+                        if utxo.confirmations > 0 {
+                            confirmed.insert(*coin);
+                        }
+                        format!("{} confirmation(s)", utxo.confirmations)
+                    }
                     Ok(None) if skip_spent => continue,
+                    Ok(None) if confirmed.contains(coin) => {
+                        return Err(failed(format!(
+                            "{coin}, the coin of the round before, was spent by something else (another command \
+                             on this wallet?): the mix stops here"
+                        )));
+                    }
                     Ok(None) => "not on the node".to_string(),
                     Err(e) => {
                         let asked = Instant::now();
@@ -1947,7 +1993,7 @@ mod tests {
 
     /// A node on regtest that answers what a waiting mix asks, one request per connection. After the first
     /// `gettxout` (one confirmation) it restarts: `away` connections are dropped, and it then takes only the
-    /// new cookie it wrote to its cookie file, and says the coin is five deep.
+    /// new cookie it wrote to its cookie file, and says the coin is five deep, or `gone`.
     struct RestartingNode {
         url: String,
         cookie_file: PathBuf,
@@ -1957,7 +2003,7 @@ mod tests {
     }
 
     impl RestartingNode {
-        fn start(away: usize) -> RestartingNode {
+        fn start(away: usize, gone: bool) -> RestartingNode {
             let dir = std::env::temp_dir().join(format!(
                 "vortex-ng-mix-node-{}-{:016x}",
                 std::process::id(),
@@ -1980,7 +2026,12 @@ mod tests {
                         continue;
                     }
                     let restarted = cookie != "__cookie__:first";
-                    match answer(stream, cookie, restarted) {
+                    let depth = match (restarted, gone) {
+                        (false, _) => Some(1),
+                        (true, false) => Some(5),
+                        (true, true) => None,
+                    };
+                    match answer(stream, cookie, depth) {
                         Some(true) if !restarted => {
                             cookie = "__cookie__:second";
                             std::fs::write(&file, cookie).unwrap();
@@ -2031,8 +2082,9 @@ mod tests {
         }
     }
 
-    /// Answer one request: whether it asked for a coin, or `None` when its login was refused.
-    fn answer(stream: std::net::TcpStream, cookie: &str, deep: bool) -> Option<bool> {
+    /// Answer one request, a coin being `depth` deep, or gone: whether it asked for a coin, or `None` when its
+    /// login was refused.
+    fn answer(stream: std::net::TcpStream, cookie: &str, depth: Option<u32>) -> Option<bool> {
         use std::io::{BufRead, BufReader, Read, Write};
         use vortex_ng_core::bitcoin::base64::Engine;
         use vortex_ng_core::bitcoin::base64::engine::general_purpose::STANDARD;
@@ -2064,8 +2116,10 @@ mod tests {
         let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
         let coin = request["method"] == "gettxout";
         let result = if coin {
-            serde_json::json!({"confirmations": if deep { 5 } else { 1 }, "value": 0.001, "coinbase": false,
-                "scriptPubKey": {"hex": "0014751e76e8199196d454941c45d1b3a323f1433bd6"}})
+            depth.map_or(serde_json::Value::Null, |depth| {
+                serde_json::json!({"confirmations": depth, "value": 0.001, "coinbase": false,
+                    "scriptPubKey": {"hex": "0014751e76e8199196d454941c45d1b3a323f1433bd6"}})
+            })
         } else {
             serde_json::json!({"chain": "regtest", "blocks": 200})
         };
@@ -2088,7 +2142,7 @@ mod tests {
             vout: 0,
         };
         // Each failed call opens two connections (the client tries a second one): a few polls find nobody.
-        let node = RestartingNode::start(8);
+        let node = RestartingNode::start(8, false);
         let mut waiting = node.mix_node(Duration::from_secs(20));
         if let Err(Failure::Failed(why) | Failure::Usage(why)) = waiting.wait_deep(&[coin], false) {
             panic!("the mix stopped: {why}");
@@ -2100,12 +2154,35 @@ mod tests {
     }
 
     #[test]
+    fn a_mix_stops_when_its_coin_was_spent_elsewhere() {
+        let coin = OutPoint {
+            txid: Txid::from_byte_array([7; 32]),
+            vout: 0,
+        };
+        // Seen with a confirmation, then gone: it was spent, and no wait brings it back.
+        let node = RestartingNode::start(0, true);
+        let mut waiting = node.mix_node(Duration::from_secs(20));
+        let Err(Failure::Failed(why)) = waiting.wait_deep(&[coin], false) else {
+            panic!("the coin is gone")
+        };
+        assert!(why.contains("spent by something else"), "{why}");
+        // A round that only wants to know which of its coins are left goes on without it.
+        assert!(matches!(waiting.wait_deep(&[coin], true), Ok(())));
+        // One that never confirmed may only be missing from a mempool being read back: waited for, to the limit.
+        waiting.limit = Duration::from_millis(100);
+        let Err(Failure::Failed(why)) = waiting.wait_deep(&[coin], false) else {
+            panic!("the coin never came")
+        };
+        assert!(why.contains("not on the node"), "{why}");
+    }
+
+    #[test]
     fn a_mix_does_not_wait_for_ever_for_its_node() {
         let coin = OutPoint {
             txid: Txid::from_byte_array([7; 32]),
             vout: 0,
         };
-        let node = RestartingNode::start(usize::MAX);
+        let node = RestartingNode::start(usize::MAX, false);
         let mut waiting = node.mix_node(Duration::from_millis(300));
         let Err(Failure::Failed(why)) = waiting.wait_deep(&[coin], false) else {
             panic!("the node never came back")
@@ -2118,6 +2195,10 @@ mod tests {
         let (now, now_unix) = (Instant::now(), 1_800_000_000);
         for wait in [1, 15, 600] {
             let (deadline, held_until) = round_window(wait, now_unix, now);
+            // A round whose steps and gathering keep to their time still has a minute to look at the bonds before
+            // it is too late to fill its makers.
+            let filled = now + BEFORE_ROUND + Duration::from_secs(wait.into());
+            assert!(deadline - LEFT_TO_FILL >= filled + Duration::from_secs(60));
             assert_eq!(deadline - now, Duration::from_secs(u64::from(wait) + 300));
             // The real time at `now` is at most a second past `now_unix`: even then the hold, which ends when the
             // clock reaches `held_until`, outlasts the deadline by HOLD_PAST_DEADLINE.

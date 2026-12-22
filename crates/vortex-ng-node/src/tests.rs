@@ -2130,6 +2130,32 @@ async fn a_strict_taker_sends_its_auth_to_first_hand_keys_only() {
     assert_eq!(silent.auths, 0);
 }
 
+/// A chain that does not say how high it is, as a node that is away while the makers are chosen.
+struct NoTip(SharedChain);
+
+impl ChainLookup for NoTip {
+    fn utxo(&self, outpoint: &OutPoint) -> Result<Option<Utxo>, String> {
+        self.0.utxo(outpoint)
+    }
+    fn tip_height(&self) -> Result<u32, String> {
+        Err("the node is away".into())
+    }
+    fn block_time(&self, height: u32) -> Result<u32, String> {
+        self.0.block_time(height)
+    }
+}
+
+/// Counts how often a round came to the point of filling its makers.
+#[derive(Default)]
+struct Fills(usize);
+
+impl RoundSteps for Fills {
+    fn before_fill(&mut self) -> Result<(), String> {
+        self.0 += 1;
+        Ok(())
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_round_leaves_out_the_makers_it_is_told_to_avoid() {
     // Three bonded makers offer. One is avoided by its nick, another by its bond (as a maker with a new nick
@@ -2204,11 +2230,49 @@ async fn a_round_leaves_out_the_makers_it_is_told_to_avoid() {
     )
     .await
     .unwrap();
+    // Two avoided by nick, the third by its bond, while the node cannot say whether that bond is real: it is left
+    // out all the same. Nobody is left to fill, so the round ends before the step that uses its commitment.
+    let mut other = NickClient::connect(
+        NickKeys::generate(),
+        "regtest",
+        std::slice::from_ref(&url),
+        None,
+        CONNECT_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    let none_left = Avoid {
+        nicks: HashSet::from([maker_nicks[0].clone(), maker_nicks[2].clone()]),
+        bonds: HashSet::from([maker_bonds[1]]),
+    };
+    let any_fee = TakerConfig {
+        bondless_require_zero_fee: false,
+        ..cfg.clone()
+    };
+    let mut fills = Fills::default();
+    let refused = run_taker_with(
+        &mut taker,
+        &taker_wallet,
+        &mut other,
+        &NoTip(chain.clone()),
+        &any_fee,
+        Duration::from_secs(3),
+        until,
+        &none_left,
+        &mut fills,
+    )
+    .await;
+    assert!(
+        matches!(&refused, Err(NodeError::Taker(TakerError::Funds(why))) if why.contains("not enough")),
+        "{refused:?}"
+    );
+    assert_eq!(fills.0, 0);
+
     let avoid = Avoid {
         nicks: HashSet::from([maker_nicks[0].clone()]),
         bonds: HashSet::from([maker_bonds[1]]),
     };
-    let (tx, used) = run_taker_avoiding(
+    let (tx, used) = run_taker_with(
         &mut taker,
         &taker_wallet,
         &mut client,
@@ -2217,9 +2281,11 @@ async fn a_round_leaves_out_the_makers_it_is_told_to_avoid() {
         Duration::from_secs(3),
         until,
         &avoid,
+        &mut fills,
     )
     .await
     .unwrap();
+    assert_eq!(fills.0, 1);
     assert_eq!(
         used,
         vec![UsedMaker {

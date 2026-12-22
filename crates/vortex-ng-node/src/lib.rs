@@ -26,8 +26,8 @@ use vortex_ng_maker::Maker;
 pub use vortex_ng_nostr::channel::{CONNECT_TIMEOUT, OFFER_TTL};
 use vortex_ng_nostr::client::unix_now;
 use vortex_ng_taker::{
-    Progress, Taker, TakerConfig, TakerError, VerifiedBond, candidate_nicks, select_makers,
-    usable_fee, verify_bond,
+    Progress, Taker, TakerConfig, TakerError, VerifiedBond, candidate_nicks, claimed_bond,
+    select_makers, usable_fee, verify_bond,
 };
 use vortex_ng_wallet::sync::BlockSource;
 
@@ -102,6 +102,8 @@ pub enum NodeError {
     Taker(TakerError),
     /// The deadline passed.
     Timeout,
+    /// The caller's step before the first `!fill` failed ([`RoundSteps::before_fill`]): no maker was filled.
+    BeforeFill(String),
     /// The maker could not start (its bond, its chain).
     Maker(String),
     /// A joinstr pool round failed.
@@ -114,6 +116,7 @@ impl std::fmt::Display for NodeError {
             NodeError::Channel(e) => write!(f, "{e}"),
             NodeError::Taker(e) => write!(f, "{e}"),
             NodeError::Timeout => f.write_str("deadline passed"),
+            NodeError::BeforeFill(e) => f.write_str(e),
             NodeError::Maker(e) => write!(f, "maker: {e}"),
             NodeError::Pool(e) => write!(f, "pool: {e}"),
         }
@@ -902,7 +905,7 @@ pub async fn run_taker<C: Channel>(
     gather: Duration,
     until: Instant,
 ) -> Result<Transaction, NodeError> {
-    run_taker_avoiding(
+    run_taker_with(
         taker,
         signer,
         client,
@@ -911,15 +914,31 @@ pub async fn run_taker<C: Channel>(
         gather,
         until,
         &Avoid::default(),
+        &mut NoSteps,
     )
     .await
     .map(|(tx, _)| tx)
 }
 
-/// [`run_taker`], leaving out the makers in `avoid` before any is chosen; also returns the makers that took
-/// part.
+/// What the caller of a round does between its steps.
+pub trait RoundSteps {
+    /// The makers are chosen, the round's amount is set, and the first `!fill` is about to go out: from here the
+    /// makers know the commitment, so this is where it is recorded as used. An error ends the round with no
+    /// maker filled. A round that ends sooner (too few makers, say) has used no commitment.
+    fn before_fill(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// A round with nothing between its steps.
+pub struct NoSteps;
+
+impl RoundSteps for NoSteps {}
+
+/// [`run_taker`], leaving out the makers in `avoid` before any is chosen, with `steps` run between the round's own;
+/// also returns the makers that took part.
 #[allow(clippy::too_many_arguments)]
-pub async fn run_taker_avoiding<C: Channel>(
+pub async fn run_taker_with<C: Channel>(
     taker: &mut Taker,
     signer: &(impl InputSigner + ?Sized),
     client: &mut C,
@@ -928,6 +947,7 @@ pub async fn run_taker_avoiding<C: Channel>(
     gather: Duration,
     until: Instant,
     avoid: &Avoid,
+    steps: &mut (dyn RoundSteps + Send),
 ) -> Result<(Transaction, Vec<UsedMaker>), NodeError> {
     let network = channel_network(cfg.network);
     // Only asked once a channel's places for answers run out; the tip is read the first time.
@@ -960,13 +980,26 @@ pub async fn run_taker_avoiding<C: Channel>(
         None => client.nick().to_string(),
     };
     let bonds = blocking(|| verify_bonds(&proofs, &candidates, me, chain, unix_now(), cfg));
+    // A maker is left out for the bond it claims, whether or not the chain could be asked about it just now: a
+    // node that does not answer must not bring a used maker back.
+    let shunned: HashSet<&String> = if avoid.bonds.is_empty() {
+        HashSet::new()
+    } else {
+        blocking(|| {
+            proofs
+                .iter()
+                .filter(|(nick, proof)| {
+                    claimed_bond(proof, &me(nick), nick)
+                        .is_some_and(|bond| avoid.bonds.contains(&bond))
+                })
+                .map(|(nick, _)| nick)
+                .collect()
+        })
+    };
     let offers: Vec<(String, Offer)> = offers
         .into_iter()
-        .filter(|(nick, _)| {
-            !avoid.nicks.contains(nick)
-                && bonds
-                    .get(nick)
-                    .is_none_or(|bond| !avoid.bonds.contains(&bond.outpoint))
+        .filter(|(nick, offer)| {
+            taker.covers(offer) && !avoid.nicks.contains(nick) && !shunned.contains(nick)
         })
         .collect();
     let chosen = select_makers(&offers, &bonds, cfg);
@@ -983,6 +1016,7 @@ pub async fn run_taker_avoiding<C: Channel>(
         .map(|(nick, route)| (nick.clone(), client.channel_of(route)))
         .collect();
     let fills = taker.start(chosen).map_err(NodeError::Taker)?;
+    blocking(|| steps.before_fill()).map_err(NodeError::BeforeFill)?;
     send_fills(client, &peers, chain, fills).await?;
     let now = Instant::now();
     let answer_by = now + MAKER_ANSWER_TIME.min(until.saturating_duration_since(now) / 2);
