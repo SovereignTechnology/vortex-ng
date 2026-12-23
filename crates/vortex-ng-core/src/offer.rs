@@ -274,8 +274,8 @@ mod tests {
         }
     }
 
-    /// Zero is zero under any exponent, and anything else too large is refused. Neither may take longer for a
-    /// larger exponent.
+    /// Zero is zero however large its exponent. Any other number that large, and more than [`MAX_SCALE`]
+    /// decimals even of zero, are refused. None may take longer for a larger exponent.
     #[test]
     fn relative_fee_parsing_with_extreme_exponents() {
         for zero in ["0e2147483647", "0.0E2147483647", "0e5", "0E-8", "0"] {
@@ -287,6 +287,7 @@ mod tests {
         assert_eq!(offer.fee_for(1_000_000), Some(0));
         assert_eq!(offer.to_command(), format!("!sw0reloffer {args}"));
         assert!(RelativeFee::parse("1e2147483647").is_none());
+        assert!(RelativeFee::parse("0e-31").is_none());
         assert!(RelativeFee::parse("0e-2147483648").is_none());
     }
 
