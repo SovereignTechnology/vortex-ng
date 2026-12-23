@@ -139,35 +139,36 @@ struct Taker {
 }
 
 fn new_taker() -> (Taker, FakeChain) {
-    let key = SecretKey::from_slice(&[42; 32]).unwrap();
-    let public = PublicKey::from_secret_key(&Secp256k1::new(), &key);
-    let utxo = OutPoint {
-        txid: Txid::from_byte_array([77; 32]),
-        vout: 0,
-    };
-    let spk = ScriptBuf::new_p2wpkh(&CompressedPublicKey(public).wpubkey_hash());
+    // The node has the maker's own coins: a maker offers only coins the node shows unspent.
     let mut chain = FakeChain {
-        utxos: HashMap::from([(
-            utxo,
-            Utxo {
-                value: Amount::from_sat(1_000_000),
-                script_pubkey: spk,
-                confirmations: 10,
-                coinbase: false,
-            },
-        )]),
+        utxos: maker_coins().into_iter().collect(),
         tip: 200,
     };
-    // The node also has the maker's own coins: a maker offers only coins the node shows unspent.
-    chain.utxos.extend(maker_coins());
-    (
-        Taker {
-            key,
-            utxo,
-            nacl: NaclKeypair::generate(),
+    (taker_on(&mut chain, 42), chain)
+}
+
+/// A taker with a key and a coin of its own (both made from `byte`), which `chain` then shows.
+fn taker_on(chain: &mut FakeChain, byte: u8) -> Taker {
+    let key = SecretKey::from_slice(&[byte; 32]).unwrap();
+    let public = PublicKey::from_secret_key(&Secp256k1::new(), &key);
+    let utxo = OutPoint {
+        txid: Txid::from_byte_array([byte; 32]),
+        vout: 0,
+    };
+    chain.utxos.insert(
+        utxo,
+        Utxo {
+            value: Amount::from_sat(1_000_000),
+            script_pubkey: ScriptBuf::new_p2wpkh(&CompressedPublicKey(public).wpubkey_hash()),
+            confirmations: 10,
+            coinbase: false,
         },
-        chain,
-    )
+    );
+    Taker {
+        key,
+        utxo,
+        nacl: NaclKeypair::generate(),
+    }
 }
 
 fn private(out: &Outgoing) -> (&str, &str) {
@@ -517,18 +518,42 @@ fn auth_round_after(
     amount: u64,
     announced: bool,
 ) -> Option<Ioauth> {
-    let secp = Secp256k1::new();
-    let podle = generate(&secp, &taker.key, &taker.utxo.to_string(), 0, None).unwrap();
     if announced {
-        maker.on_hp2(podle.commitment(), NOW);
+        maker.on_hp2(podle_of(taker).commitment(), NOW);
     }
+    open_round(maker, "J5taker", taker, chain, amount, NOW).map(|(_, ioauth)| ioauth)
+}
+
+/// The proof of `taker`'s coin at the first index.
+fn podle_of(taker: &Taker) -> Podle {
+    generate(
+        &Secp256k1::new(),
+        &taker.key,
+        &taker.utxo.to_string(),
+        0,
+        None,
+    )
+    .unwrap()
+}
+
+/// `!fill` and `!auth` from `taker` under `nick` at `now`: the round's encrypted session and the maker's
+/// `!ioauth`, or `None` when it refused.
+fn open_round(
+    maker: &mut Maker,
+    nick: &str,
+    taker: &Taker,
+    chain: &FakeChain,
+    amount: u64,
+    now: u64,
+) -> Option<(Session, Ioauth)> {
+    let podle = podle_of(taker);
     let fill = Command::Fill {
         oid: 0,
         amount,
         nacl_pubkey: taker.nacl.public_hex(),
         commitment: podle.commitment(),
     };
-    let out = maker.handle("J5taker", fill, chain, NOW);
+    let out = maker.handle(nick, fill, chain, now);
     let (cmd, maker_nacl) = private(&out[0]);
     if cmd != "pubkey" {
         return None;
@@ -538,9 +563,95 @@ fn auth_round_after(
         name: "auth".into(),
         ciphertext: session.encrypt(&podle.revelation()).unwrap(),
     };
-    let out = maker.handle("J5taker", auth, chain, NOW);
+    let out = maker.handle(nick, auth, chain, now);
     let (cmd, ciphertext) = private(&out[0]);
-    (cmd == "ioauth").then(|| Ioauth::parse(&session.decrypt(ciphertext).unwrap()).unwrap())
+    if cmd != "ioauth" {
+        return None;
+    }
+    let ioauth = Ioauth::parse(&session.decrypt(ciphertext).unwrap()).unwrap();
+    Some((session, ioauth))
+}
+
+/// The `!tx` of the round `ioauth` belongs to: the maker's coins and the taker's, paying the maker `amount`
+/// and `change`.
+fn tx_for(session: &Session, ioauth: &Ioauth, taker: &Taker, amount: u64, change: u64) -> Command {
+    let pay = |address: &str, sats: u64| TxOut {
+        value: Amount::from_sat(sats),
+        script_pubkey: Address::from_str(address)
+            .unwrap()
+            .require_network(Network::Regtest)
+            .unwrap()
+            .script_pubkey(),
+    };
+    let coins = ioauth.utxos.iter().chain([&taker.utxo]);
+    let tx = Transaction {
+        version: Version::TWO,
+        lock_time: absolute::LockTime::ZERO,
+        input: coins
+            .map(|coin| TxIn {
+                previous_output: *coin,
+                ..spend(0)
+            })
+            .collect(),
+        output: vec![
+            pay(&ioauth.cj_address, amount),
+            pay(&ioauth.change_address, change),
+        ],
+    };
+    Command::Encrypted {
+        name: "tx".into(),
+        ciphertext: session.encrypt(&STANDARD.encode(serialize(&tx))).unwrap(),
+    }
+}
+
+#[test]
+fn a_fee_that_covers_the_whole_round_still_shows_a_coin() {
+    let (taker, chain) = new_taker();
+    let mut maker = funded_maker();
+    // The 300,000 fee is more than the 100,000 the maker pays in, its share of the fee and its smallest
+    // change together: it needs no coin for the money, only for the key that signs the `!ioauth`.
+    maker.config.offers = vec![Offer::parse("sw0absoffer", "0 10000 10000000 100 300000").unwrap()];
+    let (session, ioauth) =
+        open_round(&mut maker, "J5taker", &taker, &chain, 100_000, NOW).expect("an !ioauth");
+    assert_eq!(ioauth.utxos.len(), 1);
+    let change = 500_000 - 100_000 - 100 + 300_000;
+    let tx = tx_for(&session, &ioauth, &taker, 100_000, change);
+    assert_eq!(
+        private(&maker.handle("J5taker", tx, &chain, NOW)[0]).0,
+        "sig"
+    );
+}
+
+#[test]
+fn a_coin_of_an_open_round_is_not_shown_to_another_taker() {
+    let coins: Vec<OutPoint> = maker_coins().into_iter().map(|(coin, _)| coin).collect();
+    let (one, mut chain) = new_taker();
+    let [two, three, four, five] = [2, 3, 4, 5].map(|byte| taker_on(&mut chain, byte));
+    let mut maker = funded_maker();
+    let mut round = |nick: &str, taker: &Taker, now: u64| {
+        let opened = open_round(&mut maker, nick, taker, &chain, 200_000, now);
+        opened.map(|(session, ioauth)| (session, ioauth.utxos.clone(), ioauth))
+    };
+    // Either coin covers the round. The largest goes first; while that round is open, the other one.
+    let (session, shown, ioauth) = round("J5one", &one, NOW).unwrap();
+    assert_eq!(shown, vec![coins[0]]);
+    assert_eq!(round("J5two", &two, NOW).unwrap().1, vec![coins[1]]);
+    // Both are taken: refused, rather than two rounds of which only one can confirm.
+    assert!(round("J5three", &three, NOW).is_none());
+
+    // Signed and not yet seen by the node: still that round's.
+    let change = 500_000 - 200_000 - 100 + 200;
+    let tx = tx_for(&session, &ioauth, &one, 200_000, change);
+    assert_eq!(private(&maker.handle("J5one", tx, &chain, NOW)[0]).0, "sig");
+    assert!(open_round(&mut maker, "J5four", &four, &chain, 200_000, NOW).is_none());
+    // What is offered does not follow the open rounds: it would tell everyone when one begins.
+    assert_eq!(maker.liquidity().unwrap(), 800_000);
+
+    // Both rounds are past their time: the coins are free again.
+    let later = NOW + SESSION_TTL + 1;
+    let (_, ioauth) =
+        open_round(&mut maker, "J5five", &five, &chain, 200_000, later).expect("an !ioauth");
+    assert_eq!(ioauth.utxos, vec![coins[0]]);
 }
 
 #[test]
