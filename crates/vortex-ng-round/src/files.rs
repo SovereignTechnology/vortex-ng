@@ -24,7 +24,7 @@ fn same_file(one: &Metadata, other: &Metadata) -> bool {
 /// follow one (`O_NOFOLLOW`, so it creates nothing at a link's target either), and the open's descriptor and the
 /// name must be the same plain file afterwards. Someone who can rename files into the wallet's directory can still
 /// put another plain file there; that is outside what this guards against.
-pub(crate) fn open_plain(path: &Path, options: &mut OpenOptions) -> io::Result<File> {
+pub fn open_plain(path: &Path, options: &mut OpenOptions) -> io::Result<File> {
     let file = open_nofollow(path, options)?;
     if !same_file(&file.metadata()?, &named_plain(path)?) {
         return Err(refused());
@@ -35,7 +35,7 @@ pub(crate) fn open_plain(path: &Path, options: &mut OpenOptions) -> io::Result<F
 /// [`open_plain`], and lock the file for this process alone. For a file that [`replace`] rewrites: whoever held
 /// the lock may have put a new file at `path` meanwhile, so the lock counts only when it is on the file `path`
 /// names; otherwise the new one is opened and locked in turn.
-pub(crate) fn lock_plain(path: &Path, options: &mut OpenOptions) -> io::Result<File> {
+pub fn lock_plain(path: &Path, options: &mut OpenOptions) -> io::Result<File> {
     for _ in 0..LOCK_TRIES {
         let file = open_nofollow(path, options)?;
         file.lock()?;
@@ -74,7 +74,7 @@ fn open_nofollow(path: &Path, options: &mut OpenOptions) -> io::Result<File> {
 /// Put a file holding `text` in `path`'s place: written and synced beside it as `<path>.new`, then renamed over
 /// it. Interrupted anywhere, `path` holds either what it held or `text`, whole. Two writers at once would share
 /// the `.new`: the caller holds the lock of the file it replaces ([`lock_plain`]).
-pub(crate) fn replace(path: &Path, text: &str) -> io::Result<()> {
+pub fn replace(path: &Path, text: &str) -> io::Result<()> {
     let mut fresh = path.as_os_str().to_owned();
     fresh.push(".new");
     let fresh = PathBuf::from(fresh);

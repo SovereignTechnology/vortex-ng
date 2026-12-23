@@ -329,6 +329,11 @@ impl Channel for MockChannel {
         self.authenticated
     }
 
+    // An authenticated mock stands for Nostr, any other for JoinMarket's own channels.
+    fn beyond_regtest(&self) -> bool {
+        self.authenticated
+    }
+
     // A route named `direct…` stands for a direct connection to the peer: first-hand without being
     // authenticated, as on the onion channel.
     fn first_hand(&self, route: &MockRoute) -> bool {

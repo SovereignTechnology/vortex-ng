@@ -23,11 +23,12 @@ use vortex_ng_core::bitcoin::Network;
 use vortex_ng_node::channel_network;
 use vortex_ng_nostr::socks::Outbound;
 use vortex_ng_onion::{Directory, Tunnel};
+use vortex_ng_round::round::runtime;
 use zeroize::Zeroizing;
 
 use crate::Failure;
 use crate::args::Args;
-use crate::market::{relays, runtime};
+use crate::market::relays;
 use crate::secret;
 use crate::tor::Way;
 use crate::wallet::{failed, network_name, parse};

@@ -37,7 +37,7 @@ const MAX_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_INDEX: u32 = (1 << 31) - 1;
 
 /// One process's view of the claims file of a wallet.
-pub(crate) struct Claims {
+pub struct Claims {
     path: PathBuf,
     /// This process's token: which coin claims are its own.
     holder: String,
@@ -143,7 +143,7 @@ impl State {
 impl Claims {
     /// The claims file of the wallet file `wallet`. Nothing is created until a claim is made, so a command
     /// that only reads (`balance`, `coins`) works from a directory it cannot write to.
-    pub(crate) fn open(wallet: &Path) -> Result<Claims, String> {
+    pub fn open(wallet: &Path) -> Result<Claims, String> {
         let mut path = wallet.as_os_str().to_owned();
         path.push(".claims");
         let claims = Claims {
@@ -208,7 +208,7 @@ impl Claims {
     }
 
     /// Hold `coins` until `until` (unix time) for this process, unless another holds one of them now.
-    pub(crate) fn hold_until(&self, coins: &[OutPoint], until: u64) -> Result<bool, String> {
+    pub fn hold_until(&self, coins: &[OutPoint], until: u64) -> Result<bool, String> {
         let holder = self.holder.clone();
         self.with_lock(true, |state, now| {
             let elsewhere = state.held_elsewhere(&holder, now);
@@ -226,7 +226,7 @@ impl Claims {
     }
 
     /// Let go of this process's hold on `coins`.
-    pub(crate) fn release(&self, coins: &[OutPoint]) -> Result<(), String> {
+    pub fn release(&self, coins: &[OutPoint]) -> Result<(), String> {
         let holder = self.holder.clone();
         self.with_lock(true, |state, _| {
             state
@@ -237,7 +237,7 @@ impl Claims {
     }
 
     /// The coins other processes hold now.
-    pub(crate) fn held_by_others(&self) -> Result<HashSet<OutPoint>, String> {
+    pub fn held_by_others(&self) -> Result<HashSet<OutPoint>, String> {
         let holder = self.holder.clone();
         self.with_lock(false, |state, now| {
             (state.held_elsewhere(&holder, now), false)
@@ -246,7 +246,7 @@ impl Claims {
 
     /// Move `wallet` past every address any command has handed out, before it syncs, so that the scan watches
     /// them too.
-    pub(crate) fn apply(&self, wallet: &mut PitWallet) -> Result<(), String> {
+    pub fn apply(&self, wallet: &mut PitWallet) -> Result<(), String> {
         let pit = wallet.pit().prefix();
         self.with_lock(false, |state, _| {
             let done = state
@@ -264,7 +264,7 @@ impl Claims {
 
     /// The next address of `mixdepth`'s receiving or change chain that no command has handed out, written
     /// down on disk before it is returned.
-    pub(crate) fn fresh_address(
+    pub fn fresh_address(
         &self,
         wallet: &mut PitWallet,
         mixdepth: u32,

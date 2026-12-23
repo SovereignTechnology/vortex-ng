@@ -108,7 +108,7 @@ impl SeenLog {
         };
         let text = if existed {
             let mut text = String::new();
-            crate::files::open_plain(&path, OpenOptions::new().read(true))
+            vortex_ng_round::files::open_plain(&path, OpenOptions::new().read(true))
                 .and_then(|mut file| file.read_to_string(&mut text))
                 .map_err(|e| shown(&e))?;
             text
@@ -118,7 +118,7 @@ impl SeenLog {
         // A last line without its newline was cut short: drop it, on disk too, so the next line starts clean.
         let whole = text.rfind('\n').map_or(0, |at| at + 1);
         if whole < text.len() {
-            crate::files::open_plain(&path, OpenOptions::new().write(true))
+            vortex_ng_round::files::open_plain(&path, OpenOptions::new().write(true))
                 .and_then(|file| {
                     file.set_len(whole as u64)?;
                     file.sync_all()
@@ -131,8 +131,9 @@ impl SeenLog {
                 .ok_or_else(|| shown(&format!("line {} is not a commitment", number + 1)))?;
             remembered.push(entry);
         }
-        let file = crate::files::open_plain(&path, OpenOptions::new().append(true).create(true))
-            .map_err(|e| shown(&e))?;
+        let file =
+            vortex_ng_round::files::open_plain(&path, OpenOptions::new().append(true).create(true))
+                .map_err(|e| shown(&e))?;
         if !existed {
             sync_dir(&path).map_err(|e| shown(&e))?;
         }
@@ -154,7 +155,7 @@ impl SeenLog {
         let file = match self.file.take() {
             Some(file) => file,
             None => {
-                let mut file = crate::files::open_plain(
+                let mut file = vortex_ng_round::files::open_plain(
                     &self.path,
                     OpenOptions::new().read(true).append(true),
                 )?;
@@ -218,7 +219,7 @@ impl CommitmentKeeper for SeenLog {
             text.push_str(&line(*seen, commitment));
         }
         self.file = None;
-        match crate::files::replace(&self.path, &text) {
+        match vortex_ng_round::files::replace(&self.path, &text) {
             Ok(()) => {
                 self.size = text.len() as u64;
                 self.lines = remembered.len();

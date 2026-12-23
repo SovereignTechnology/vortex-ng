@@ -5,16 +5,13 @@ use std::path::Path;
 use vortex_ng_core::bitcoin::Network;
 use vortex_ng_core::bond::{timenumber_locktime, timenumber_of};
 use vortex_ng_core::offer::Pit;
+pub(crate) use vortex_ng_round::{failed, network_name};
 use vortex_ng_wallet::file::{self, WalletFile};
 use vortex_ng_wallet::{MIXDEPTHS, PitWallet};
 use zeroize::Zeroizing;
 
 use crate::args::Args;
 use crate::{Failure, secret};
-
-pub(crate) fn failed(why: impl std::fmt::Display) -> Failure {
-    Failure::Failed(why.to_string())
-}
 
 pub(crate) fn parse(
     rest: &[String],
@@ -33,15 +30,6 @@ pub(crate) fn run(command: &str, rest: &[String]) -> Result<(), Failure> {
         "addresses" => addresses(rest),
         "bond-address" => bond_address(rest),
         other => Err(Failure::Usage(format!("unknown wallet command `{other}`"))),
-    }
-}
-
-/// The network as people name it.
-pub(crate) fn network_name(network: Network) -> &'static str {
-    match network.to_core_arg() {
-        "main" => "mainnet",
-        "test" => "testnet",
-        other => other,
     }
 }
 

@@ -21,11 +21,12 @@ use vortex_ng_joinstr::rules;
 use vortex_ng_joinstr::session::Peer;
 use vortex_ng_node::joinstr::{Hosting, join_pool, list_pools, pool_client, run_pool};
 use vortex_ng_nostr::client::unix_now;
+use vortex_ng_round::claims::Claims;
+use vortex_ng_round::round::runtime;
 use vortex_ng_wallet::{MIXDEPTHS, PitWallet};
 
 use crate::args::Args;
-use crate::claims::Claims;
-use crate::market::{node, relays, runtime};
+use crate::market::{node, relays};
 use crate::tor::Way;
 use crate::wallet::{failed, network_name, parse};
 use crate::{Failure, secret, wallet};
