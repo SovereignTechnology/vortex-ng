@@ -343,11 +343,17 @@ impl NickPath {
     }
 }
 
-/// A running shim; stops accepting when dropped.
+/// Connections the shim will serve at once; further connections wait in the kernel's backlog.
+const MAX_SHIM_CONNECTIONS: usize = 64;
+/// How long the SOCKS handshake (methods, auth, CONNECT) may take before the connection is dropped.
+const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A running shim; stops accepting and drops every in-flight connection when dropped.
 #[derive(Debug)]
 pub struct SocksShim {
     addr: SocketAddr,
     task: JoinHandle<()>,
+    connections: Arc<std::sync::Mutex<Vec<JoinHandle<()>>>>,
 }
 
 impl SocksShim {
@@ -356,15 +362,33 @@ impl SocksShim {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let addr = listener.local_addr()?;
         let connector = Arc::new(connector);
+        let connections = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let live = Arc::clone(&connections);
         let task = tokio::spawn(async move {
+            let slots = Arc::new(tokio::sync::Semaphore::new(MAX_SHIM_CONNECTIONS));
             while let Ok((conn, _)) = listener.accept().await {
+                let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
+                    // Too many connections: drop this one rather than queue unboundedly.
+                    drop(conn);
+                    continue;
+                };
                 let connector = Arc::clone(&connector);
-                tokio::spawn(async move {
+                let live = Arc::clone(&live);
+                let handle = tokio::spawn(async move {
+                    let _permit = permit;
                     let _ = serve(conn, connector).await;
                 });
+                if let Ok(mut guard) = live.lock() {
+                    guard.retain(|h| !h.is_finished());
+                    guard.push(handle);
+                }
             }
         });
-        Ok(SocksShim { addr, task })
+        Ok(SocksShim {
+            addr,
+            task,
+            connections,
+        })
     }
 
     /// The address to give as the proxy.
@@ -376,6 +400,11 @@ impl SocksShim {
 impl Drop for SocksShim {
     fn drop(&mut self) {
         self.task.abort();
+        if let Ok(guard) = self.connections.lock() {
+            for handle in guard.iter() {
+                handle.abort();
+            }
+        }
     }
 }
 
@@ -398,7 +427,12 @@ fn bad(why: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, why)
 }
 
-async fn serve<C: Connector>(mut conn: TcpStream, connector: Arc<C>) -> io::Result<()> {
+/// The SOCKS handshake (greeting, optional auth, CONNECT) bounded in time; on success the relayed
+/// connection and its upstream. The steady-state copy afterwards is unbounded on purpose.
+async fn handshake<C: Connector>(
+    mut conn: TcpStream,
+    connector: Arc<C>,
+) -> io::Result<(TcpStream, TcpStream)> {
     // Greeting: VER NMETHODS METHODS...
     let mut head = [0u8; 2];
     conn.read_exact(&mut head).await?;
@@ -469,6 +503,14 @@ async fn serve<C: Connector>(mut conn: TcpStream, connector: Arc<C>) -> io::Resu
         }
     };
     reply(&mut conn, REPLY_OK).await?;
+    Ok((conn, upstream))
+}
+
+async fn serve<C: Connector>(mut conn: TcpStream, connector: Arc<C>) -> io::Result<()> {
+    let (mut conn, mut upstream) =
+        tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake(conn, connector))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS handshake timed out"))??;
     copy_bidirectional(&mut conn, &mut upstream).await?;
     Ok(())
 }

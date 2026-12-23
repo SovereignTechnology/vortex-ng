@@ -334,7 +334,12 @@ impl Reassembler {
         if entry.parts.len() != part.total {
             return None;
         }
-        entry.parts[part.index - 1] = Some(received.content);
+        match entry.parts[part.index - 1].as_ref() {
+            // An identical retransmit is fine; a different payload for an already-filled slot is not.
+            Some(existing) if existing != &received.content => return None,
+            Some(_) => {}
+            None => entry.parts[part.index - 1] = Some(received.content),
+        }
         if entry.parts.iter().all(Option::is_some) {
             let done = self.pending.remove(&key)?;
             return Some(Delivered {

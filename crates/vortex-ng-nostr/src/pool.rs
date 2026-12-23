@@ -7,7 +7,7 @@
 //! when, and a pool message proves nothing about who wrote it, since every peer holds the pool key. What
 //! arrives here is plaintext from strangers for `vortex-ng-joinstr` to judge.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::time::{Duration, Instant};
@@ -19,13 +19,17 @@ use nostr::prelude::{Event, EventBuilder, EventId, Filter, FinalizeEvent, Kind, 
 use nostr_sdk::prelude::{Client, ClientNotification, Proxy};
 
 use crate::ChannelError;
+use crate::client::unix_now;
+
+/// Events dated further than this into the future are dropped (clock skew allowance).
+const MAX_FUTURE_SKEW: u64 = 15 * 60;
 
 /// Kind of a joinstr pool announcement.
 pub const KIND_POOL: u16 = 2022;
 /// The largest encrypted message read, bytes: a registration PSBT is a few hundred bytes, a ring
 /// signature a few kilobytes.
 pub const MAX_CONTENT: usize = 64 * 1024;
-/// Most event ids remembered for deduplication.
+/// Most event ids remembered for deduplication (FIFO eviction).
 const SEEN_CAP: usize = 100_000;
 
 /// Something a pool connection received.
@@ -60,6 +64,7 @@ pub struct PoolClient {
     // As in `NickClient`: only `next(&mut self)` touches the stream; the Mutex makes the client `Sync`.
     notifications: std::sync::Mutex<Pin<Box<dyn Stream<Item = ClientNotification> + Send>>>,
     seen: HashSet<EventId>,
+    seen_order: VecDeque<EventId>,
 }
 
 impl std::fmt::Debug for PoolClient {
@@ -109,6 +114,7 @@ impl PoolClient {
             client,
             notifications: std::sync::Mutex::new(notifications),
             seen: HashSet::new(),
+            seen_order: VecDeque::new(),
         })
     }
 
@@ -185,11 +191,14 @@ impl PoolClient {
                 ClientNotification::Message { .. } => continue,
             };
             if self.seen.len() >= SEEN_CAP {
-                self.seen.clear();
+                if let Some(oldest) = self.seen_order.pop_front() {
+                    self.seen.remove(&oldest);
+                }
             }
             if !self.seen.insert(event.id) {
                 continue;
             }
+            self.seen_order.push_back(event.id);
             if let Some(incoming) = self.read(&event) {
                 return Some(incoming);
             }
@@ -201,6 +210,9 @@ impl PoolClient {
             return None;
         }
         let created_at = event.created_at.as_secs();
+        if created_at > unix_now().saturating_add(MAX_FUTURE_SKEW) {
+            return None;
+        }
         if event.kind == Kind::Custom(KIND_POOL) {
             return Some(PoolIncoming::Announcement {
                 author: event.pubkey.to_hex(),

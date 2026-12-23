@@ -92,6 +92,9 @@ pub enum AmountError {
     Cost(i64),
     /// The coin is not worth `denom_sats + 500` to `denom_sats + 5000`.
     InputWindow,
+    /// The fee cannot land inside `fee_in_bounds` for every coin in the advertised window: announcing
+    /// the pool would strand every peer at the combine step, after signatures are exchanged.
+    Infeasible,
 }
 
 impl std::fmt::Display for AmountError {
@@ -111,6 +114,9 @@ impl std::fmt::Display for AmountError {
             }
             AmountError::InputWindow => {
                 f.write_str("the coin is not the denomination plus 500 to 5000 sats")
+            }
+            AmountError::Infeasible => {
+                f.write_str("the fee cannot stay inside the combine-round bounds for the advertised coin window")
             }
         }
     }
@@ -134,6 +140,17 @@ pub fn check_amounts(
     let cost = denom_sats(denomination_btc) - output;
     if cost > MAX_PERSONAL_COST {
         return Err(AmountError::Cost(cost));
+    }
+    // The combine step requires the round's total fee within `MIN_FEE_PER_INPUT * n ..=
+    // MAX_FEE_PER_INPUT * n`, and every coin may carry up to INPUT_SLACK_MAX of slack. Refuse to
+    // announce a pool whose fee is outside that band for any coin in the window: everyone's signature
+    // would be spent on a transaction the combine can only reject.
+    let (lo, hi) = (
+        cost.saturating_add(i64::from(INPUT_SLACK_MIN)),
+        cost.saturating_add(i64::from(INPUT_SLACK_MAX)),
+    );
+    if lo < i64::from(MIN_FEE_PER_INPUT) || hi > i64::from(MAX_FEE_PER_INPUT) {
+        return Err(AmountError::Infeasible);
     }
     u64::try_from(output).map_err(|_| AmountError::Dust { output, limit })
 }
@@ -294,12 +311,19 @@ mod tests {
                 limit: 330
             })
         );
-        // A fee rate that would cost a peer more than 15,000 sats is refused.
+        // A fee rate whose per-output share plus the maximum input slack cannot land the round's
+        // total fee inside `fee_in_bounds` (10_000 sats per input) is refused outright: the round
+        // would be announced fine and then die at the combine step after everyone signed.
+        assert!(check_amounts(0.01, 50.0, 2, &[]).is_ok());
+        assert_eq!(
+            check_amounts(0.01, 50.1, 2, &[]),
+            Err(AmountError::Infeasible)
+        );
+        // A fee rate whose personal cost exceeds 15,000 sats is refused as before.
         assert_eq!(
             check_amounts(0.01, 151.0, 2, &[]),
             Err(AmountError::Cost(15_100))
         );
-        assert!(check_amounts(0.01, 150.0, 2, &[]).is_ok());
     }
 
     #[test]
