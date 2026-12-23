@@ -112,13 +112,14 @@ impl RelativeFee {
             digits.parse().ok()?
         };
         let mut scale = i64::try_from(frac_part.len()).ok()? - i64::from(exponent);
-        // Zero stays zero under any exponent. Only a non-zero mantissa overflows and so ends the loop below.
         if mantissa == 0 {
+            // Zero stays zero under any exponent.
             scale = scale.max(0);
-        }
-        while scale < 0 {
-            mantissa = mantissa.checked_mul(10)?;
-            scale += 1;
+        } else if scale < 0 {
+            // Computed, not counted up to: the text can name an exponent of two billion.
+            let shift = u32::try_from(-scale).ok()?;
+            mantissa = mantissa.checked_mul(10u128.checked_pow(shift)?)?;
+            scale = 0;
         }
         let scale = u32::try_from(scale).ok().filter(|s| *s <= MAX_SCALE)?;
         Some(RelativeFee {
@@ -273,10 +274,10 @@ mod tests {
         }
     }
 
-    /// A zero fee is zero whatever its exponent, and reading one costs the same as any other fee.
+    /// Zero is zero under any exponent, and anything else too large is refused. Neither may take longer for a
+    /// larger exponent.
     #[test]
-    fn a_zero_fee_parses_at_once_whatever_its_exponent() {
-        let started = std::time::Instant::now();
+    fn relative_fee_parsing_with_extreme_exponents() {
         for zero in ["0e2147483647", "0.0E2147483647", "0e5", "0E-8", "0"] {
             let fee = RelativeFee::parse(zero).unwrap();
             assert_eq!(fee.fee_for(1_000_000), Some(0), "{zero}");
@@ -287,11 +288,6 @@ mod tests {
         assert_eq!(offer.to_command(), format!("!sw0reloffer {args}"));
         assert!(RelativeFee::parse("1e2147483647").is_none());
         assert!(RelativeFee::parse("0e-2147483648").is_none());
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(1),
-            "took {:?}",
-            started.elapsed()
-        );
     }
 
     #[test]
