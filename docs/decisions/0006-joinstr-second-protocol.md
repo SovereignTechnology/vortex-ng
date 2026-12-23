@@ -62,6 +62,10 @@ the trust model and the signatures differ. There is nothing to bridge.
     pays;
   - one whose signature it cannot check. It checks P2WPKH and P2TR key spends. The rules do not limit the coin
     types, so a round with another kind can finish among the other clients and not here.
+- vortex-ng takes no part in a pool for more than 100 peers, where joinstr sets no maximum (R1.4): the work of a
+  recovery round grows with the square of the peers.
+- As a pool's creator it answers no join request once every output is registered. The pool is full then, and
+  checking an aut-ct proof would hold up the round. R2.2 says whom a creator answers, not until when.
 - vortex-ng follows joinstr's wire rules even where it would choose differently, and reports disagreements
   upstream (after Cameron has read them) instead of diverging.
 - joinstr and its fuzzer are MIT; test vectors derived from them are used under that licence.

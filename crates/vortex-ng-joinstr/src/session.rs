@@ -15,15 +15,23 @@
 //! a registered coin that the chain does not have, which only the transport can find out, is taken out again
 //! with [`Peer::refuse_coins`]: the round goes on with the others.
 
-use bitcoin::secp256k1::{PublicKey, SecretKey};
-use bitcoin::{Address, Network, OutPoint, ScriptBuf, Transaction, TxOut, Witness};
+use std::collections::HashMap;
+use std::mem::{Discriminant, discriminant};
+use std::str::FromStr;
 
-use crate::lsag::LsagError;
+use bitcoin::secp256k1::{PublicKey, SecretKey};
+use bitcoin::{Address, Network, OutPoint, Psbt, ScriptBuf, Transaction, TxOut, Witness};
+
+use crate::lsag::{LsagError, Signature};
 use crate::message::PoolMessage;
 use crate::pool::Pool;
 use crate::recovery::{self, Recovery, RingMember};
 use crate::rules::{self, AmountError};
 use crate::tx::{self, Terms, TxError};
+
+/// The most peers a pool may have for us to take part. joinstr sets no maximum (R1.4), but in the recovery round
+/// every member checks a ring signature as long as the ring from every other, and a pool may announce any number.
+pub const MAX_PEERS: u32 = 100;
 
 /// What the transport must do next.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,6 +53,8 @@ pub enum SessionError {
     Recovery(&'static str),
     /// Our own coin is not there any more.
     OurCoin,
+    /// The pool is for more than [`MAX_PEERS`] peers.
+    TooManyPeers,
     /// The ring signature could not be made.
     Lsag(LsagError),
 }
@@ -56,6 +66,7 @@ impl std::fmt::Display for SessionError {
             SessionError::Tx(e) => write!(f, "{e}"),
             SessionError::Recovery(why) => write!(f, "recovery round: {why}"),
             SessionError::OurCoin => f.write_str("our own coin is spent, or was never there"),
+            SessionError::TooManyPeers => write!(f, "the pool is for more than {MAX_PEERS} peers"),
             SessionError::Lsag(e) => write!(f, "{e}"),
         }
     }
@@ -78,6 +89,8 @@ pub struct Peer {
     coin_txout: TxOut,
     key: SecretKey,
     log: Vec<String>,
+    /// How many of the others' messages of each type are in the log.
+    kept: HashMap<Discriminant<PoolMessage>, usize>,
     template: Option<Vec<TxOut>>,
     /// Coins that are not there as somebody registered them: see [`Peer::refuse_coins`].
     refused: Vec<(OutPoint, TxOut)>,
@@ -108,6 +121,9 @@ impl Peer {
         coin_txout: TxOut,
         key: SecretKey,
     ) -> Result<Peer, SessionError> {
+        if pool.peers > MAX_PEERS {
+            return Err(SessionError::TooManyPeers);
+        }
         let denom = pool.denom_sats();
         let value = i64::try_from(coin_txout.value.to_sat()).unwrap_or(i64::MAX);
         if value < denom.saturating_add(rules::INPUT_SLACK_MIN)
@@ -142,6 +158,7 @@ impl Peer {
             coin_txout,
             key,
             log: Vec::new(),
+            kept: HashMap::new(),
             template: None,
             refused: Vec::new(),
             recovery: None,
@@ -149,9 +166,27 @@ impl Peer {
         })
     }
 
-    /// The most channel messages a peer keeps: enough for every phase of a full pool several times over.
-    fn log_cap(&self) -> usize {
-        64 * self.pool.peers as usize + 256
+    /// The most messages of one type a peer keeps: enough for a full pool several times over. Everybody in the
+    /// pool posts with its key, so there is no telling who sent one too many.
+    fn type_cap(&self) -> usize {
+        16 * self.pool.peers as usize + 64
+    }
+
+    /// Whether some step of the round could use this message. The others are not kept, so they take no room from
+    /// those that count.
+    fn is_usable(&self, message: &PoolMessage) -> bool {
+        let address = |a: &str| rules::output_address(a, self.network).is_some();
+        match message {
+            PoolMessage::Output { address: a } => address(a),
+            PoolMessage::Input { psbt } | PoolMessage::Resign { psbt } => {
+                Psbt::from_str(psbt.trim()).is_ok()
+            }
+            // Not its `pool_id`: what counts is the one the signature is over.
+            PoolMessage::Reregister {
+                address: a, sig, ..
+            } => address(a) && Signature::from_field(sig).is_some(),
+            PoolMessage::JoinPool { .. } | PoolMessage::Reject { .. } => false,
+        }
     }
 
     fn terms(&self) -> Terms {
@@ -250,10 +285,18 @@ impl Peer {
 
     /// A decrypted message of the pool's channel arrived (ours included, if the relay echoes them).
     pub fn on_message(&mut self, plaintext: &str) -> Result<Vec<Action>, SessionError> {
-        if self.done || self.log.len() >= self.log_cap() || self.log.iter().any(|m| m == plaintext)
-        {
+        if self.done || self.log.iter().any(|m| m == plaintext) {
             return Ok(Vec::new());
         }
+        let Some(message) = PoolMessage::parse(plaintext).filter(|m| self.is_usable(m)) else {
+            return Ok(Vec::new());
+        };
+        let cap = self.type_cap();
+        let kept = self.kept.entry(discriminant(&message)).or_default();
+        if *kept >= cap {
+            return Ok(Vec::new());
+        }
+        *kept += 1;
         self.log.push(plaintext.to_string());
         self.step()
     }
@@ -519,6 +562,57 @@ mod tests {
         // Nothing more happens after the round, and a timeout is a no-op.
         assert!(peers[0].on_message("anything").unwrap().is_empty());
         assert!(peers[0].on_timeout().unwrap().is_empty());
+    }
+
+    #[test]
+    fn junk_takes_no_room_from_the_messages_that_count() {
+        let mut peers: Vec<Peer> = (1..=3).map(|i| peer(i, 3)).collect();
+        let cap = peers[0].type_cap();
+        let mut queue = Vec::new();
+        // Nothing here can be used, whatever its type.
+        for i in 0..5 * cap {
+            queue.push(format!("junk {i}"));
+            queue.push(format!(r#"{{"type": "reject", "reason": "{i}"}}"#));
+            queue.push(format!(r#"{{"type": "output", "address": "nowhere {i}"}}"#));
+            queue.push(format!(r#"{{"type": "input", "psbt": "none {i}"}}"#));
+            queue.push(format!(r#"{{"type": "resign", "psbt": "none {i}"}}"#));
+        }
+        for p in &mut peers {
+            assert!(queue.iter().all(|m| p.on_message(m).unwrap().is_empty()));
+            assert!(p.log.is_empty());
+        }
+        // One type kept to its limit: an output that is there already, said again and again in other words.
+        let mut queue: Vec<String> = Vec::new();
+        for p in &mut peers {
+            queue.extend(sends(p.start().unwrap()));
+        }
+        let first = queue[0].trim_end_matches('}').to_string();
+        queue.extend((0..5 * cap).map(|i| format!(r#"{first}, "n": {i}}}"#)));
+        let txs = run(&mut peers, queue);
+        assert!(txs[0].is_some());
+        assert!(txs.iter().all(|t| t == &txs[0]));
+        assert!(peers.iter().all(|p| p.log.len() <= cap + 2 * 3 + 1));
+    }
+
+    #[test]
+    fn a_pool_for_too_many_peers_is_not_entered() {
+        let coin = |peers| {
+            Peer::new(
+                pool(peers),
+                Network::Regtest,
+                address(&key(101)),
+                OutPoint::null(),
+                TxOut {
+                    value: Amount::from_sat(101_000),
+                    script_pubkey: address(&key(1)).script_pubkey(),
+                },
+                key(1),
+            )
+        };
+        assert!(coin(MAX_PEERS).is_ok());
+        for peers in [MAX_PEERS + 1, u32::MAX] {
+            assert_eq!(coin(peers).err(), Some(SessionError::TooManyPeers));
+        }
     }
 
     #[test]

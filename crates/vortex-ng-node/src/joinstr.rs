@@ -21,7 +21,7 @@ use vortex_ng_core::bitcoin::secp256k1::SecretKey;
 use vortex_ng_core::bitcoin::{OutPoint, Transaction, TxOut};
 use vortex_ng_joinstr::message::{PoolMessage, admit_join};
 use vortex_ng_joinstr::pool::{Pool, Transport, accept_credentials};
-use vortex_ng_joinstr::session::{Action, Peer};
+use vortex_ng_joinstr::session::{Action, MAX_PEERS, Peer};
 use vortex_ng_nostr::client::unix_now;
 use vortex_ng_nostr::pool::{PoolClient, PoolIncoming, keys_from_secret};
 use vortex_ng_taker::COINBASE_MATURITY;
@@ -30,8 +30,10 @@ use crate::{CONNECT_TIMEOUT, NodeError, blocking};
 
 /// Most pools kept from one listing.
 pub const MAX_POOLS: usize = 500;
-/// A pool's creator answers at most this many join requests per peer slot.
+/// A pool's creator admits at most this many joiners per peer slot.
 pub const JOINS_PER_SLOT: usize = 4;
+/// Joiners refused that a pool's creator remembers, so as to answer each of them once.
+const REFUSED_KEPT: usize = 10_000;
 
 fn now() -> i64 {
     i64::try_from(unix_now()).unwrap_or(i64::MAX)
@@ -77,6 +79,7 @@ pub async fn list_pools(
             continue;
         };
         let joinable = pool.open_at(now())
+            && pool.peers <= MAX_PEERS
             && pool.transport == Transport::Tor
             && (with_autct || pool.autct.is_none());
         if joinable
@@ -297,7 +300,8 @@ pub async fn run_pool(
 ) -> Result<Transaction, NodeError> {
     let pool_key = client.public_key();
     client.subscribe_direct(since).await?;
-    let mut answered: Vec<String> = Vec::new();
+    let mut admitted: Vec<String> = Vec::new();
+    let mut refused: VecDeque<String> = VecDeque::new();
     let mut key_images: Vec<String> = Vec::new();
     let mut registered_at: Option<Instant> = None;
     let mut recovering = false;
@@ -352,20 +356,32 @@ pub async fn run_pool(
                 let Some(host) = hosting else {
                     continue;
                 };
-                let room = answered.len() < JOINS_PER_SLOT * host.pool.peers as usize;
+                // Once every output is in, the pool is full: a proof takes seconds to verify, and the round would
+                // wait for it.
+                let room = !peer.has_registered()
+                    && admitted.len() < JOINS_PER_SLOT * host.pool.peers as usize
+                    && !refused.contains(&sender);
                 let Some(PoolMessage::JoinPool { autct_proof, .. }) =
-                    admit_join(&plaintext, &sender, &pool_key, &answered).filter(|_| room)
+                    admit_join(&plaintext, &sender, &pool_key, &admitted).filter(|_| room)
                 else {
                     continue;
                 };
-                // Answered once, whatever the answer: a proof costs seconds to verify.
-                answered.push(sender.clone());
                 let answer = match admission(&host, autct_proof.as_deref(), &mut key_images).await {
-                    Ok(()) => host.pool.credentials(host.key),
-                    Err(reason) => PoolMessage::Reject {
-                        reason: reason.into(),
+                    Ok(()) => {
+                        admitted.push(sender.clone());
+                        host.pool.credentials(host.key)
                     }
-                    .to_plaintext(),
+                    // Takes no place from those with a proof: anybody can send a request without one.
+                    Err(reason) => {
+                        refused.push_back(sender.clone());
+                        if refused.len() > REFUSED_KEPT {
+                            refused.pop_front();
+                        }
+                        PoolMessage::Reject {
+                            reason: reason.into(),
+                        }
+                        .to_plaintext()
+                    }
                 };
                 // A failed send to one joiner must not stop the pool.
                 let _ = client.send(&sender, &answer).await;
@@ -517,6 +533,23 @@ mod tests {
             Instant::now() + WAIT,
         )
         .await
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pool_for_too_many_peers_is_not_listed() {
+        let relay = mock_relay().await;
+        let url = relay.url().await.to_string();
+        let since = unix_now() - 60;
+        for (byte, id, peers) in [(207, "most", MAX_PEERS), (208, "more", MAX_PEERS + 1)] {
+            let pool = Pool::create(&key(byte), id, 0.001, peers, now() + 3600, &url, 2.5).unwrap();
+            let client = pool_client(&key(byte), &url, None).await.unwrap();
+            client.announce(&pool.announcement()).await.unwrap();
+        }
+        let listed = list_pools(&url, None, since, Duration::from_secs(2), false)
+            .await
+            .unwrap();
+        let ids: Vec<&str> = listed.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, ["most"]);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -932,6 +965,11 @@ mod tests {
 
     /// Send a join request by hand and return the creator's plaintext answer.
     async fn raw_join(pool: &Pool, request: &PoolMessage) -> String {
+        let answer = ask_to_join(pool, request, WAIT).await;
+        answer.expect("an answer to the join request")
+    }
+
+    async fn ask_to_join(pool: &Pool, request: &PoolMessage, wait: Duration) -> Option<String> {
         let keys = vortex_ng_nostr::nostr::key::Keys::generate();
         let mut client = PoolClient::connect(keys, &pool.relay, None, CONNECT_TIMEOUT)
             .await
@@ -941,10 +979,47 @@ mod tests {
             .send(&pool.public_key, &request.to_plaintext())
             .await
             .unwrap();
-        let Some(PoolIncoming::Direct { plaintext, .. }) = client.next(WAIT).await else {
-            panic!("no answer to the join request")
+        match client.next(wait).await {
+            Some(PoolIncoming::Direct { plaintext, .. }) => Some(plaintext),
+            _ => None,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_full_pool_answers_no_join_request() {
+        let relay = mock_relay().await;
+        let url = relay.url().await.to_string();
+        let since = unix_now() - 60;
+        let pool_key = key(206);
+        let pool = Pool::create(&pool_key, "pool7", 0.001, 2, now() + 3600, &url, 2.5).unwrap();
+        let creator = tokio::spawn(host(pool.clone(), pool_key, since, WAIT));
+        let join = PoolMessage::JoinPool {
+            autct_proof: None,
+            autct_token: None,
         };
-        plaintext
+        assert!(raw_join(&pool, &join).await.contains("private_key"));
+
+        // The second output fills the pool: the creator registers its input.
+        let mut member = pool_client(&pool_key, &pool.relay, None).await.unwrap();
+        member.subscribe_direct(since).await.unwrap();
+        let output = PoolMessage::Output {
+            address: address(&key(150)).to_string(),
+        };
+        member
+            .send(&pool.public_key, &output.to_plaintext())
+            .await
+            .unwrap();
+        loop {
+            let Some(PoolIncoming::Direct { plaintext, .. }) = member.next(WAIT).await else {
+                panic!("the creator did not register its input")
+            };
+            if let Some(PoolMessage::Input { .. }) = PoolMessage::parse(&plaintext) {
+                break;
+            }
+        }
+        let late = ask_to_join(&pool, &join, Duration::from_secs(2)).await;
+        assert_eq!(late, None);
+        creator.abort();
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1013,15 +1088,17 @@ mod tests {
             raw_join(&pool, &plain).await,
             r#"{"type": "reject", "reason": "missing_proof"}"#
         );
-        // A proof the verifier refuses.
+        // A proof the verifier refuses, as often as the pool admits joiners: none of them takes a place.
         let forged = PoolMessage::JoinPool {
             autct_proof: Some("forged".into()),
             autct_token: Some("x".into()),
         };
-        assert_eq!(
-            raw_join(&pool, &forged).await,
-            r#"{"type": "reject", "reason": "invalid_proof"}"#
-        );
+        for _ in 0..JOINS_PER_SLOT * 3 {
+            assert_eq!(
+                raw_join(&pool, &forged).await,
+                r#"{"type": "reject", "reason": "invalid_proof"}"#
+            );
+        }
 
         // A real proof is admitted and yields the pool key.
         let prover = |wif: &'static str| AutctProver {
