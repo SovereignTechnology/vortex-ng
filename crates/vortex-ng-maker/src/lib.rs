@@ -106,9 +106,9 @@ pub trait CommitmentKeeper: Send {
 pub trait WalletClaims: Send {
     /// The coins held by someone else now.
     fn held_elsewhere(&self) -> Result<HashSet<OutPoint>, String>;
-    /// Hold `coins` for this maker for `seconds`, or for longer if it holds them for longer already. Returns the unix
-    /// time those seconds end at, counted from when the coins are held; `Ok(None)`, and nothing held, if one of them
-    /// is held elsewhere already.
+    /// Hold `coins` for this maker for `seconds`, counted from when they are held, or for longer if it holds them for
+    /// longer already. Returns the unix time the longest of these holds ends at; `Ok(None)`, and nothing held, if one
+    /// of the coins is held elsewhere already.
     fn hold(&self, coins: &[OutPoint], seconds: u64) -> Result<Option<u64>, String>;
     /// The next address of `wallet`'s mixdepth `mixdepth` (its change chain when `change`) that no other user
     /// of the wallet has been given, now taken for good: `wallet` is moved past what others took.

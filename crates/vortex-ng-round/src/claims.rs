@@ -210,7 +210,8 @@ impl Claims {
     }
 
     /// [`Claims::hold_until`] the time that `end` makes of the time the file is ours: another process can have it
-    /// for a while first. Returns that end, or `None` when nothing is held.
+    /// for a while first. Returns when the hold ends, which is later where this process had one of `coins` for longer
+    /// already, or `None` when nothing is held.
     fn hold_to(
         &self,
         coins: &[OutPoint],
@@ -223,17 +224,21 @@ impl Claims {
                 return (None, false);
             }
             let until = end(now);
+            let mut kept = until;
             for coin in coins {
                 let own = state
                     .coins
                     .iter_mut()
                     .find(|(held, who, _)| held == coin && *who == holder);
                 match own {
-                    Some((_, _, end)) => *end = until.max(*end),
+                    Some((_, _, end)) => {
+                        *end = until.max(*end);
+                        kept = kept.max(*end);
+                    }
                     None => state.coins.push((*coin, holder.clone(), until)),
                 }
             }
-            (Some(until), true)
+            (Some(kept), true)
         })
     }
 

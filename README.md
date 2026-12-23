@@ -377,6 +377,7 @@ one round the makers can link them, since every one of them sees the round's com
   `coinjoin` or a pool holds, until when, and the highest address index handed out on each chain, read and
   written under a file lock. A coin one of them holds is never put into another's transaction and no address
   is handed out twice, so a `maker` and `pool` commands can run on one wallet at the same time (issue #51).
+  Stop them all before you update vortex-ng: a command of an older version can miss what a newer one writes.
 - **Tor by default.** `orderbook`, `maker`, `coinjoin` and the pool commands go through a Tor daemon's SOCKS
   port: `127.0.0.1:9050`, or the one `--proxy <address>` names. If none answers there, the command stops
   rather than connect without Tor. Every nick reaches its channels under SOCKS credentials of its own, so Tor
