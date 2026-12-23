@@ -227,6 +227,9 @@ pub struct SetRoute {
 pub struct ChannelSet {
     channels: Vec<Box<dyn DynChannel>>,
     closed: Vec<bool>,
+    /// The channel to poll first next: advanced past the one that just delivered, so a flooding channel
+    /// cannot starve the others.
+    first: usize,
     /// Peer nick -> (channel, last private line).
     pins: Mutex<HashMap<String, (usize, Instant)>>,
     pin_ttl: Duration,
@@ -250,6 +253,7 @@ impl ChannelSet {
         Ok(ChannelSet {
             closed: vec![false; channels.len()],
             channels,
+            first: 0,
             pins: Mutex::new(HashMap::new()),
             pin_ttl: PIN_TTL,
         })
@@ -422,18 +426,22 @@ impl Channel for ChannelSet {
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             let closed = &self.closed;
-            let mut waiting: Vec<(usize, BoxFuture<'_, Next<AnyRoute>>)> = self
-                .channels
-                .iter_mut()
-                .enumerate()
-                .filter(|(i, _)| !closed[*i])
-                .map(|(i, c)| (i, c.erased_receive(left)))
+            let count = self.channels.len();
+            let start = self.first % count;
+            let order: Vec<usize> = (0..count)
+                .map(|k| (start + k) % count)
+                .filter(|i| !closed[*i])
                 .collect();
+            let mut waiting: Vec<(usize, BoxFuture<'_, Next<AnyRoute>>)> =
+                Vec::with_capacity(order.len());
+            for &i in &order {
+                waiting.push((i, self.channels[i].erased_receive(left)));
+            }
             if waiting.is_empty() {
                 return Next::Closed;
             }
-            // The first channel with something to say; the others' waits are dropped (receive is
-            // cancel-safe).
+            // The first channel with something to say, starting after the one that spoke last; the others'
+            // waits are dropped (receive is cancel-safe).
             let (channel, next) = std::future::poll_fn(|cx| {
                 for (i, future) in &mut waiting {
                     if let Poll::Ready(next) = future.as_mut().poll(cx) {
@@ -444,6 +452,7 @@ impl Channel for ChannelSet {
             })
             .await;
             drop(waiting);
+            self.first = (channel + 1) % count;
             let incoming = match next {
                 Next::Closed => {
                     self.closed[channel] = true;
@@ -627,6 +636,35 @@ mod tests {
         set.ask_orderbook().await.unwrap();
         h1.fail_sends(true);
         assert!(set.ask_orderbook().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_flooding_channel_does_not_starve_the_others() {
+        let (mut set, [h0, h1]) = two(["J5takerA", "J5takerB"], [false, false]);
+        let maker = NickIdentity::generate();
+        for i in 0..6 {
+            h0.deliver_private(
+                &maker,
+                "J5takerA",
+                "sw0absoffer",
+                &format!("0 1 2 3 {i}"),
+                "a",
+            );
+        }
+        h1.deliver_private(&maker, "J5takerB", "sw0absoffer", "9 1 2 3 4", "b");
+        let mut order = Vec::new();
+        for _ in 0..4 {
+            let Next::Message(Incoming::Private { route, .. }) = set.receive(WAIT).await else {
+                panic!("a message")
+            };
+            order.push(set.channel_of(&route));
+        }
+        assert!(order.contains(&1), "channel 1 was served among {order:?}");
+        assert!(order.contains(&0));
+        assert_eq!(
+            order[1], 1,
+            "the first turn went back to channel 0, the next to channel 1"
+        );
     }
 
     #[tokio::test]
