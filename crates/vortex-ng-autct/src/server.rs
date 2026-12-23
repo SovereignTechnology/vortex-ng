@@ -6,6 +6,7 @@
 //! server keeps its key images on disk, which is what stops a UTXO proving twice across a restart; they are
 //! never cleared here.
 
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
@@ -85,6 +86,14 @@ impl Server {
         ready: Duration,
     ) -> Result<Server, AutctError> {
         let args = serve_args(pairs, port, network)?;
+        // A listener already on the port is a squatter, not our server: our child would die on EADDRINUSE and we
+        // would send it the key file path and password.
+        let address = SocketAddr::from(([127, 0, 0, 1], port));
+        if TcpStream::connect_timeout(&address, Duration::from_millis(200)).is_ok() {
+            return Err(AutctError::Transport(format!(
+                "something else is already listening on 127.0.0.1:{port}"
+            )));
+        }
         let mut child = Command::new(binary)
             .args(&args)
             .stdin(Stdio::null())
@@ -116,6 +125,12 @@ impl Server {
                 }
             }
             if client.is_up().await {
+                if let Ok(Some(status)) = child.try_wait() {
+                    let _ = child.wait();
+                    return Err(AutctError::Transport(format!(
+                        "the autct server exited before it was ready ({status})"
+                    )));
+                }
                 return Ok(Server { child, client });
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
@@ -192,6 +207,24 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, AutctError::Transport(_)));
+    }
+
+    #[tokio::test]
+    async fn a_port_already_listening_is_refused_as_a_squatter() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let pairs = [pair("aa", "/k/autct-1-2-3-4-5.aks")];
+        let err = Server::start(
+            Path::new("/bin/false"),
+            &pairs,
+            port,
+            "regtest",
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("already listening"), "{err}");
+        drop(listener);
     }
 
     #[tokio::test]
