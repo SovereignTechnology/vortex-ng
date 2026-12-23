@@ -110,6 +110,23 @@ impl Drop for RestartingNode {
     }
 }
 
+/// A login to a node on regtest that answers one request, and nobody after that.
+pub(crate) fn gone_after_login() -> CoreRpc {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        let mut answered = false;
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { return };
+            if !std::mem::replace(&mut answered, true) {
+                answer(stream, "user:password", None, "regtest");
+            }
+        }
+    });
+    let auth = Auth::UserPass("user".into(), "password".into());
+    CoreRpc::new(&url, &auth, Duration::from_secs(5)).unwrap()
+}
+
 /// Answer one request, a coin being `depth` deep, or gone: whether it asked for a coin, or `None` when its
 /// login was refused.
 fn answer(

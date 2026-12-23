@@ -107,17 +107,25 @@ impl CostLimit {
 /// The hold ends [`HOLD_PAST_DEADLINE`] after the deadline at the earliest: `now_unix` is whole seconds, rounded
 /// down, so one more second is added. In a round that opens a channel, the peer's signature may come after the
 /// round's deadline, up to [`FUNDING_WINDOW`] after the open: the hold outlasts that too.
-fn round_window(wait: u32, opens_channel: bool, now_unix: u64, now: Instant) -> (Instant, u64) {
+/// A round that would not have its whole time before `by` ([`Plan::broadcast_by`]) gets none.
+fn round_window(
+    wait: u32,
+    opens_channel: bool,
+    by: Option<u64>,
+    now_unix: u64,
+    now: Instant,
+) -> Result<(Instant, u64), Failure> {
+    time_left(by, wait, now_unix)?;
     let round_time = round_time(wait);
     let busy = if opens_channel {
         round_time.max(FUNDING_WINDOW)
     } else {
         round_time
     };
-    (
+    Ok((
         now + round_time,
         now_unix + busy.as_secs() + HOLD_PAST_DEADLINE.as_secs() + 1,
-    )
+    ))
 }
 
 /// How often a node that does not answer at a round's end is asked again.
@@ -766,9 +774,11 @@ pub fn coinjoin(
     }
     // One window for the whole round, from here (`round_window`). The steps before the round (the coins' hold,
     // their checks, the makers to leave out) come out of it and must be done by `ready_by`, or the round does not
-    // start: so it keeps its time, and the hold and the node's lease outlast it.
+    // start: so it keeps its time, and the hold and the node's lease outlast it. The open and the lease may have
+    // taken long too: a round that could no longer broadcast in time ends here, and its channel is cancelled.
     let start = Instant::now();
-    let (round_deadline, held_until) = round_window(wait, opens_channel, unix_now(), start);
+    let (round_deadline, held_until) =
+        round_window(wait, opens_channel, plan.broadcast_by, unix_now(), start)?;
     let ready_by = start + BEFORE_ROUND;
     if lease
         .as_ref()
@@ -1364,6 +1374,9 @@ mod tests {
         assert!(time_left(Some(1_315), 15, 1_000).is_ok());
         assert!(time_left(Some(1_314), 15, 1_000).is_err());
         assert!(time_left(None, 15, u64::MAX).is_ok());
+        // However long what comes before it took, the round's own time starts only with all of it left.
+        let window = |by| round_window(15, true, Some(by), 1_000, Instant::now());
+        assert!(window(1_315).is_ok() && window(1_314).is_err());
     }
 
     #[test]
@@ -1471,13 +1484,14 @@ mod tests {
     #[test]
     fn a_round_that_opens_a_channel_fits_in_the_peers_wait() {
         let (now, now_unix) = (Instant::now(), 1_800_000_000);
-        let (deadline, _) = round_window(MAX_CHANNEL_WAIT, true, now_unix, now);
+        let window = |wait| round_window(wait, true, None, now_unix, now).unwrap();
+        let (deadline, _) = window(MAX_CHANNEL_WAIT);
         // A minute is left for the peer's signature after the makers' last one.
         assert!(deadline + Duration::from_secs(60) <= now + FUNDING_WINDOW);
         // The peer may sign as late as the end of its window, whatever the round's: the coins are still held then,
         // with a minute to broadcast.
         for wait in [1, 15, MAX_CHANNEL_WAIT] {
-            let (_, held_until) = round_window(wait, true, now_unix, now);
+            let (_, held_until) = window(wait);
             assert!(
                 held_until > now_unix + FUNDING_WINDOW.as_secs() + 60,
                 "{wait}"
@@ -1606,7 +1620,7 @@ mod tests {
     fn a_coinjoins_coins_stay_held_past_its_deadline() {
         let (now, now_unix) = (Instant::now(), 1_800_000_000);
         for wait in [1, 15, 600] {
-            let (deadline, held_until) = round_window(wait, false, now_unix, now);
+            let (deadline, held_until) = round_window(wait, false, None, now_unix, now).unwrap();
             // A round whose steps and gathering keep to their time still has a minute to look at the bonds before
             // it is too late to fill its makers.
             let filled = now + BEFORE_ROUND + Duration::from_secs(wait.into());

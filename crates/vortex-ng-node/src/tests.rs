@@ -1935,6 +1935,9 @@ async fn a_flood_of_nicks_does_not_push_out_a_real_bond() {
     )
     .await
     .unwrap();
+    // It did: had its time run out instead, some of the flood would still be there to read.
+    let left = channel.receive(Duration::from_millis(100)).await;
+    assert!(matches!(left, Next::Timeout), "{left:?} was not read");
     for nick in &bonded {
         assert!(book.proofs.contains_key(nick), "{nick} kept its place");
     }

@@ -167,13 +167,13 @@ pub struct Plan {
 pub enum Stage<'a> {
     /// The channel's peer is about to be asked to sign for the funding output `funding`. If the program dies from here
     /// on, the node may be left holding the channel pending there. An error ends the round: the peer is not asked, and
-    /// the open is cancelled.
+    /// the node is told to cancel the open.
     AskingPeer {
         /// The channel's funding output.
         funding: OutPoint,
     },
-    /// The peer has signed, and the node holds the channel pending at `funding`. An error ends the round: the
-    /// channel is abandoned, and nothing is signed.
+    /// The peer has signed, and the node holds the channel pending at `funding`. An error ends the round: nothing is
+    /// signed, and the node is told to abandon the channel.
     PeerSigned {
         /// The channel's funding output.
         funding: OutPoint,
@@ -257,6 +257,10 @@ pub trait Host: Sync {
     fn log_in_again(&self) -> Option<CoreRpc>;
     /// The round has come this far. A program that has to pick a round up after it was stopped writes this down before
     /// it returns; with an error, the round does not go on ([`Stage`] says what becomes of it).
+    ///
+    /// The round's own error does not say whether the LND node did let a channel go: the node may have been away for
+    /// longer than the round tries. A program that has to know asks the node, until it answers:
+    /// [`Lnd::abandon_waiting`].
     fn reached(&self, _stage: Stage<'_>) -> Result<(), String> {
         Ok(())
     }

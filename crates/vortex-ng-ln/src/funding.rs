@@ -569,12 +569,16 @@ fn waits_to_open(pending: &Value, funding: OutPoint) -> Result<bool, FundingErro
         .get("pending_open_channels")
         .and_then(Value::as_array)
         .ok_or_else(|| funding_fail("the node's list of pending channels has no list of opens"))?;
-    let funding = funding.to_string();
     for open in opening {
-        let point = open
+        let point: OutPoint = open
             .pointer("/channel/channel_point")
             .and_then(Value::as_str)
-            .ok_or_else(|| funding_fail("the node lists a pending channel without its outpoint"))?;
+            .and_then(|point| point.parse().ok())
+            .ok_or_else(|| {
+                funding_fail(
+                    "the node lists a pending channel without an outpoint that can be read",
+                )
+            })?;
         if point == funding {
             return Ok(true);
         }
@@ -1020,6 +1024,9 @@ mod tests {
         // An answer that cannot be read is no answer: never "there is none".
         assert!(waits_to_open(&json!({}), at(1, 0)).is_err());
         assert!(waits_to_open(&json!({"pending_open_channels": [{}]}), at(1, 0)).is_err());
+        let garbled = json!({"channel": {"channel_point": "not-an-outpoint"}});
+        let pending = json!({"pending_open_channels": [garbled, listed(at(1, 0))]});
+        assert!(waits_to_open(&pending, at(1, 0)).is_err());
     }
 
     #[test]

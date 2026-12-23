@@ -65,15 +65,16 @@ impl<C: Fn() -> Result<CoreRpc, Failure>> MixNode<C> {
         loop {
             let why = match (self.connect)() {
                 Ok(chain) => match wrong_network(&chain, self.network) {
-                    Ok(Some(why)) => why,
-                    // One that is gone again already is found out by whoever asks it next.
-                    Ok(None) | Err(_) => {
+                    Ok(None) => {
                         self.chain = chain;
                         if told.is_some() {
                             println!("The node answers again.");
                         }
                         return Ok(told.is_some());
                     }
+                    Ok(Some(why)) => why,
+                    // It has not said which network it is on, so nothing it says next would count.
+                    Err(e) => e.to_string(),
                 },
                 Err(Failure::Failed(why)) => why,
                 Err(usage) => return Err(usage),
@@ -326,6 +327,7 @@ pub fn mix<C: Fn() -> Result<CoreRpc, Failure>>(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::sync::atomic::Ordering;
 
     use vortex_ng_chain::Auth;
@@ -333,7 +335,7 @@ mod tests {
     use vortex_ng_core::bitcoin::{Network, Txid};
 
     use super::*;
-    use crate::testing::RestartingNode;
+    use crate::testing::{RestartingNode, gone_after_login};
 
     #[test]
     fn a_mix_plan_whose_numbers_cannot_be_is_refused() {
@@ -416,18 +418,42 @@ mod tests {
         assert!(why.contains("block source"), "{why}");
     }
 
+    /// A login, which asks a node nothing, where there is none.
+    fn nobody() -> CoreRpc {
+        // Nothing listens on port 1.
+        let auth = Auth::UserPass("user".into(), "password".into());
+        CoreRpc::new("http://127.0.0.1:1", &auth, Duration::from_secs(5)).unwrap()
+    }
+
+    #[test]
+    fn a_mix_asks_nothing_of_a_node_that_has_not_said_its_network() {
+        let node = RestartingNode::start(0, false);
+        let real = node.mix_node(Duration::from_secs(20)).connect;
+        let logins = Cell::new(0);
+        let mut waiting = MixNode {
+            network: Network::Regtest,
+            chain: nobody(),
+            connect: || {
+                logins.set(logins.get() + 1);
+                if logins.get() < 3 {
+                    Ok(nobody())
+                } else {
+                    real()
+                }
+            },
+            poll: Duration::from_millis(5),
+            limit: Duration::from_secs(20),
+        };
+        assert!(matches!(waiting.back(), Ok(true)));
+        assert_eq!(logins.get(), 3);
+        assert!(matches!(waiting.chain.tip_height(), Ok(200)));
+    }
+
     #[test]
     fn only_a_node_that_is_there_and_fails_stops_a_mixs_sync() {
-        use std::cell::Cell;
         // The BIP84 test mnemonic (a public test vector, not anyone's wallet).
         let words = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
         let seed = vortex_ng_wallet::Seed::from_mnemonic(words, "", Network::Regtest).unwrap();
-        // Logged in to, and gone again before it is asked for anything.
-        let gone = || {
-            // Nothing listens on port 1.
-            let auth = Auth::UserPass("user".into(), "password".into());
-            CoreRpc::new("http://127.0.0.1:1", &auth, Duration::from_secs(5)).unwrap()
-        };
         let node = RestartingNode::start(0, false);
         let real = node.mix_node(Duration::from_secs(20)).connect;
         let logins = Cell::new(0);
@@ -435,13 +461,14 @@ mod tests {
             logins.set(0);
             let mut waiting = MixNode {
                 network: Network::Regtest,
-                chain: gone(),
+                chain: nobody(),
                 connect: || {
                     logins.set(logins.get() + 1);
                     match logins.get() {
                         n if outages && n % 2 == 1 => Err(failed("away")),
                         n if outages && n > 2 * MIX_SYNCS + 2 => real(),
-                        _ => Ok(gone()),
+                        // It says its network, and is gone again before it is asked for anything else.
+                        _ => Ok(gone_after_login()),
                     }
                 },
                 poll: Duration::from_millis(5),
