@@ -63,10 +63,15 @@ jobs:
       - name: every file
         run: '"$RUNNER_TEMP/gitleaks" dir --redact --no-banner .'
       - name: every commit
+        # Also after a finding in the files, so that one run shows both.
+        if: ${{ !cancelled() }}
         env:
           # A pull request: its own commits. Everything else: the whole history.
           RANGE: ${{ github.event_name == 'pull_request' && format('{0}..{1}', github.event.pull_request.base.sha, github.event.pull_request.head.sha) || 'HEAD' }}
-        run: '"$RUNNER_TEMP/gitleaks" git --redact --no-banner --log-opts="--diff-merges=first-parent $RANGE" .'
+        # gitleaks says "no leaks found" when git cannot read the range. The first line fails instead.
+        run: |
+          git rev-list --count "$RANGE"
+          "$RUNNER_TEMP/gitleaks" git --redact --no-banner --log-opts="--diff-merges=first-parent $RANGE" .
 
   deny:
     name: cargo deny
