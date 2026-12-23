@@ -92,7 +92,6 @@ impl std::fmt::Debug for KeyFile {
 impl KeyFile {
     /// Write `wif` (the proving UTXO's private key) under `dir`, sealed with a fresh password.
     pub fn create(dir: &Path, wif: &str) -> Result<KeyFile, AutctError> {
-        let io = |e: std::io::Error| AutctError::KeyFile(e.to_string());
         let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
         let password = hex(&random_bytes::<16>());
         let sealed = seal(
@@ -101,20 +100,11 @@ impl KeyFile {
             random_bytes(),
             random_bytes(),
         )?;
-        let path = dir.join(format!("autct-{}.enc", hex(&random_bytes::<8>())));
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let file = KeyFile { path, password };
-        options
-            .open(&file.path)
-            .and_then(|mut f| f.write_all(&sealed))
-            .map_err(io)?;
-        Ok(file)
+        create_at(
+            dir.join(format!("autct-{}.enc", hex(&random_bytes::<8>()))),
+            password,
+            &sealed,
+        )
     }
 
     /// Where the file is.
@@ -126,6 +116,27 @@ impl KeyFile {
     pub fn password(&self) -> &str {
         &self.password
     }
+}
+
+/// Open `path` as a new file and write `sealed` to it, returning a [`KeyFile`] only once both succeeded. If
+/// `path` already exists (a file or symbolic link), nothing is touched and no `KeyFile` is made that could
+/// remove it when dropped. A write that fails removes only the file this call created.
+fn create_at(path: PathBuf, password: String, sealed: &[u8]) -> Result<KeyFile, AutctError> {
+    let io = |e: std::io::Error| AutctError::KeyFile(e.to_string());
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&path).map_err(io)?;
+    if let Err(e) = file.write_all(sealed).and_then(|()| file.sync_all()) {
+        let _ = std::fs::remove_file(&path);
+        return Err(io(e));
+    }
+    drop(file);
+    Ok(KeyFile { path, password })
 }
 
 impl Drop for KeyFile {
@@ -159,6 +170,21 @@ mod tests {
             seal(wif.as_bytes(), b"hunter2", [8; 32], [9; 12]).unwrap(),
             file
         );
+    }
+
+    #[test]
+    fn a_file_that_was_already_there_is_left_alone() {
+        let dir = std::env::temp_dir().join(format!(
+            "vortex-ng-keyfile-test-{}-{:016x}",
+            std::process::id(),
+            random_u64()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("foreign.enc");
+        std::fs::write(&path, b"keep me").unwrap();
+        assert!(create_at(path.clone(), "password".into(), b"ours").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"keep me");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

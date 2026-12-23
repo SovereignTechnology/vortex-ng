@@ -85,7 +85,7 @@ impl Server {
         ready: Duration,
     ) -> Result<Server, AutctError> {
         let args = serve_args(pairs, port, network)?;
-        let child = Command::new(binary)
+        let mut child = Command::new(binary)
             .args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -94,17 +94,34 @@ impl Server {
             .map_err(|e| {
                 AutctError::Transport(format!("cannot start {}: {e}", binary.display()))
             })?;
-        let server = Server {
-            child,
-            client: Client::new("127.0.0.1", port)?,
-        };
+        let client = Client::new("127.0.0.1", port)?;
         let deadline = tokio::time::Instant::now() + ready;
         while tokio::time::Instant::now() < deadline {
-            if server.client.is_up().await {
-                return Ok(server);
+            // Something else may already listen on the port (a stale server, or a local squatter): a
+            // server that has exited is never the one answering, and its password must not go to it.
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    let _ = child.wait();
+                    return Err(AutctError::Transport(format!(
+                        "the autct server exited before it was ready ({status})"
+                    )));
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(AutctError::Transport(format!(
+                        "cannot check the autct server: {e}"
+                    )));
+                }
+            }
+            if client.is_up().await {
+                return Ok(Server { child, client });
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
+        let _ = child.kill();
+        let _ = child.wait();
         Err(AutctError::Transport(
             "the server did not become ready".into(),
         ))
@@ -175,5 +192,22 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, AutctError::Transport(_)));
+    }
+
+    #[tokio::test]
+    async fn a_child_that_exits_is_not_mistaken_for_a_server() {
+        let pairs = [pair("aa", "/k/autct-1-2-3-4-5.aks")];
+        let started = tokio::time::Instant::now();
+        let err = Server::start(
+            Path::new("/bin/false"),
+            &pairs,
+            1,
+            "regtest",
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("exited"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 }
