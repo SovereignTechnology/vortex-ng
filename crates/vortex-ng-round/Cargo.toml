@@ -26,3 +26,4 @@ rustix = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }
+vortex-ng-channel = { workspace = true, features = ["test-util"] }

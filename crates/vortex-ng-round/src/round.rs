@@ -6,8 +6,9 @@ use std::time::{Duration, Instant};
 
 use vortex_ng_chain::{ChainError, CoreRpc};
 use vortex_ng_channel::Channel;
+use vortex_ng_channel::set::ChannelSet;
 use vortex_ng_core::bitcoin::consensus::encode::serialize_hex;
-use vortex_ng_core::bitcoin::{OutPoint, Script, ScriptBuf, Transaction, TxOut, Txid};
+use vortex_ng_core::bitcoin::{Network, OutPoint, Script, ScriptBuf, Transaction, TxOut, Txid};
 use vortex_ng_core::bond::BondValueParams;
 use vortex_ng_core::offer::Pit;
 use vortex_ng_core::sig::InputSigner;
@@ -447,7 +448,8 @@ pub fn coinjoin(
         // Offers are chosen for the whole of it: the round's amount is the total less the fees the chosen
         // makers actually charge and the mining fee, worked out once they are known (`Taker::sweep`). Held
         // down to the total less the most they may charge, the difference would go to the miners.
-        if total <= estimated_cost(&cfg, count, ASSUMED_MAKER_INPUTS) + TAKER_DUST_SAT {
+        let costs = estimated_cost(&cfg, count, ASSUMED_MAKER_INPUTS);
+        if total <= costs.saturating_add(TAKER_DUST_SAT) {
             return Err(failed(format!(
                 "mixdepth {mixdepth} holds {total} sat: too little to sweep once the makers and the mining \
                  fee are paid"
@@ -626,6 +628,7 @@ pub fn coinjoin(
     let rt = runtime()?;
     let _in_runtime = rt.enter();
     let mut client = host.channels(&rt)?;
+    channels_allowed(network, &client)?;
 
     // Then the Lightning channel's open: the node agrees it with its peer and names the output to pay. It
     // comes right before the round's window, since the peer now waits FUNDING_WINDOW at most; and before the
@@ -883,11 +886,22 @@ pub fn coinjoin(
     Ok((ours, used))
 }
 
+/// Outside regtest a round uses only channels that may leave it (ADR 0007).
+fn channels_allowed(network: Network, channels: &ChannelSet) -> Result<(), Failure> {
+    if network == Network::Regtest || channels.beyond_regtest() {
+        return Ok(());
+    }
+    Err(failed(
+        "JoinMarket's own channels are enabled on regtest only in this pre-release: nothing was sent",
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use vortex_ng_channel::testing::mock_channel;
     use vortex_ng_core::bitcoin::BlockHash;
     use vortex_ng_core::bitcoin::hashes::Hash;
     use vortex_ng_ln::funding::FundingError;
@@ -895,6 +909,38 @@ mod tests {
     use super::*;
     use crate::mix::MixNode;
     use crate::testing::RestartingNode;
+
+    #[test]
+    fn a_round_leaves_regtest_only_on_channels_that_may() {
+        let set = |nostr| {
+            let (channel, _) = mock_channel("J5taker", nostr);
+            ChannelSet::new(vec![Box::new(channel)]).unwrap()
+        };
+        assert!(channels_allowed(Network::Regtest, &set(false)).is_ok());
+        for network in [Network::Signet, Network::Testnet, Network::Testnet4] {
+            assert!(channels_allowed(network, &set(true)).is_ok());
+            assert!(matches!(
+                channels_allowed(network, &set(false)),
+                Err(Failure::Failed(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn a_mainnet_wallet_is_refused_before_anything_is_read_or_made() {
+        let path = std::env::temp_dir().join(format!(
+            "vortex-ng-mainnet-{:016x}.json",
+            vortex_ng_core::tx::random_u64()
+        ));
+        let open = |network| {
+            let file = WalletFile::generate(network, 12, 0).unwrap();
+            open_pit_wallet(&path, &file, Pit::Tr0)
+        };
+        assert!(
+            matches!(open(Network::Bitcoin), Err(Failure::Failed(why)) if why.contains("mainnet"))
+        );
+        assert!(open(Network::Signet).is_ok());
+    }
 
     #[test]
     fn a_round_of_a_mix_spends_the_coin_of_the_round_before() {

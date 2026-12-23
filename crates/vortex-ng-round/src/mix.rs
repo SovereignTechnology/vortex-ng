@@ -196,6 +196,27 @@ pub struct MixPlan {
     pub gap: (u64, u64),
 }
 
+/// The longest gap between two rounds of a mix, in minutes: a day.
+pub const MAX_GAP: u64 = 24 * 60;
+
+impl MixPlan {
+    /// Whether the parts of the plan go together. A mix checks this before its first round.
+    pub fn check(&self) -> Result<(), Failure> {
+        let wrong = |why: &str| Err(Failure::Usage(why.into()));
+        let (low, high) = self.gap;
+        if low > high {
+            return wrong("a mix's shortest gap is longer than its longest");
+        }
+        if high > MAX_GAP {
+            return wrong("a mix waits at most a day between two rounds");
+        }
+        if self.from >= MIXDEPTHS {
+            return wrong("no such mixdepth");
+        }
+        Ok(())
+    }
+}
+
 /// Sweeps from mixdepth to mixdepth, each round leaving out the makers of the rounds before. `round` runs one:
 /// a sweep of the mixdepth it is given, of coins [`PODLE_MIN_CONFIRMATIONS`] deep, leaving out the makers in
 /// `avoid_log` and recording its own there, which must spend the coin it is given, if any. It returns what
@@ -214,18 +235,14 @@ pub fn mix<C: Fn() -> Result<CoreRpc, Failure>>(
         gap: (gap_low, gap_high),
         ..
     } = *plan;
-    if gap_low > gap_high {
-        return Err(Failure::Usage(
-            "a mix's shortest gap is longer than its longest".into(),
-        ));
-    }
+    plan.check()?;
     // Every maker and bond of this mix stays out of its later rounds, however long it runs: the ledger keeps one
     // for a week from its last record, so the makers of earlier rounds are recorded again before each round, and
     // once more after the last, for the week from there.
     let mut used_in_mix: Vec<UsedMaker> = Vec::new();
     let mut previous: Option<OutPoint> = None;
     for k in 0..rounds {
-        let mixdepth = (from + k) % MIXDEPTHS;
+        let mixdepth = (from + k % MIXDEPTHS) % MIXDEPTHS;
         if let Some(coin) = previous {
             // The coin the last round paid to this mixdepth: until it confirms, the wallet does not count it.
             node.wait_deep(&[coin], false)?;
@@ -303,6 +320,29 @@ mod tests {
 
     use super::*;
     use crate::testing::RestartingNode;
+
+    #[test]
+    fn a_mix_plan_whose_numbers_cannot_be_is_refused() {
+        let plan = |from, gap| MixPlan {
+            wallet: "wallet.json".into(),
+            pit: Pit::Tr0,
+            rounds: 2,
+            from,
+            gap,
+        };
+        for fine in [plan(0, (0, 0)), plan(MIXDEPTHS - 1, (MAX_GAP, MAX_GAP))] {
+            assert!(fine.check().is_ok(), "{fine:?}");
+        }
+        for wrong in [
+            plan(0, (2, 1)),
+            plan(0, (0, MAX_GAP + 1)),
+            plan(0, (0, u64::MAX)),
+            plan(MIXDEPTHS, (0, 0)),
+            plan(u32::MAX, (0, 0)),
+        ] {
+            assert!(matches!(wrong.check(), Err(Failure::Usage(_))), "{wrong:?}");
+        }
+    }
 
     #[test]
     fn a_waiting_mix_rides_out_its_nodes_restart() {

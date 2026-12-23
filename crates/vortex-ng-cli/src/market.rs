@@ -32,9 +32,9 @@ use vortex_ng_onion::wire::is_v3_onion;
 use vortex_ng_onion::{Directory, OnionChannel, OnionConfig, PeerPolicy, Serve};
 use vortex_ng_round::avoid::AvoidLog;
 use vortex_ng_round::coins::{confirmed_coins, open_pit_wallet};
-use vortex_ng_round::mix::{self, MixNode, MixPlan};
+use vortex_ng_round::mix::{self, MAX_GAP, MixNode, MixPlan};
 use vortex_ng_round::round::{self, MAX_CHANNEL_WAIT, channel_kind_name, runtime};
-use vortex_ng_round::{Host, Pays, Plan, Source, funding_pit, log_in};
+use vortex_ng_round::{Host, MAX_MAKERS, Pays, Plan, Source, funding_pit, log_in};
 use vortex_ng_taker::{BondError, PODLE_MIN_CONFIRMATIONS, verify_bond};
 use vortex_ng_wallet::MIXDEPTHS;
 
@@ -1062,7 +1062,9 @@ fn coinjoin_round(
         (Some(_), true) => return Err(usage("`--amount` or `--sweep`, not both")),
         _ => return Err(usage("`--amount <sats>` or `--sweep` is required")),
     };
-    let makers = args.number("makers", 3, 1..=20).map_err(Failure::Usage)? as usize;
+    let makers = args
+        .number("makers", 3, 1..=MAX_MAKERS as u32)
+        .map_err(Failure::Usage)? as usize;
     // Off by default: going on with fewer makers than asked for is a smaller anonymity set.
     let min_makers = args
         .number("min-makers", makers as u32, 1..=makers as u32)
@@ -1166,7 +1168,7 @@ fn mix_gap(text: &str) -> Result<(u64, u64), Failure> {
         }
         part.parse::<u64>()
             .ok()
-            .filter(|m| *m <= 1440)
+            .filter(|m| *m <= MAX_GAP)
             .ok_or_else(wrong)
     };
     let (low, high) = (minutes(low)?, minutes(high)?);

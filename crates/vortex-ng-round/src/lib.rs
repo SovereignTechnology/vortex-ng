@@ -72,6 +72,20 @@ pub fn log_in(url: &str, auth: &Auth, network: Network) -> Result<CoreRpc, Failu
     Ok(rpc)
 }
 
+/// The most makers a round asks for.
+pub const MAX_MAKERS: usize = 20;
+
+/// Mainnet is refused, whoever asks: every command and round on a wallet passes here before it reads or holds
+/// anything.
+pub(crate) fn not_mainnet(network: Network) -> Result<(), Failure> {
+    if network == Network::Bitcoin {
+        return Err(failed(
+            "mainnet is disabled in this pre-release: vortex-ng is unaudited",
+        ));
+    }
+    Ok(())
+}
+
 /// Whose coins a round spends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
@@ -144,6 +158,9 @@ impl Plan {
         if self.makers == 0 || !(1..=self.makers).contains(&self.min_makers) {
             return wrong("a round needs at least one maker, and no more than it asks for");
         }
+        if self.makers > MAX_MAKERS {
+            return wrong("a round asks for at most 20 makers");
+        }
         if self.mixdepth >= MIXDEPTHS {
             return wrong("no such mixdepth");
         }
@@ -190,7 +207,9 @@ pub trait Host {
     /// Whether to go on, once the round has said what it will do. With an error, nothing is sent.
     fn confirm(&self) -> Result<(), Failure>;
     /// The channels to the makers, connected on `runtime`. This comes before the coins are held or a commitment is
-    /// used: channels that cannot be reached cost neither.
+    /// used: channels that cannot be reached cost neither. Outside regtest, connect to none that may not be used there
+    /// ([`Channel::beyond_regtest`](vortex_ng_channel::Channel::beyond_regtest)): the round refuses such a set and
+    /// sends nothing on it, but its servers would have seen the connection.
     fn channels(&self, runtime: &tokio::runtime::Runtime) -> Result<ChannelSet, Failure>;
     /// The Bitcoin node, logged in to again after a restart; `None` when it cannot be reached yet, or not without
     /// asking for its password again.
@@ -279,6 +298,15 @@ mod tests {
             },
             Plan {
                 min_makers: 4,
+                ..plan()
+            },
+            Plan {
+                makers: MAX_MAKERS + 1,
+                ..plan()
+            },
+            Plan {
+                makers: usize::MAX,
+                min_makers: 1,
                 ..plan()
             },
             Plan {

@@ -15,7 +15,7 @@ use vortex_ng_wallet::PitWallet;
 
 use crate::claims::Claims;
 use crate::podle_log::PodleLog;
-use crate::{Failure, failed};
+use crate::{Failure, failed, not_mainnet};
 
 /// Which of the wallet's coins a round takes, among those nobody else holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,6 +34,7 @@ pub fn open_pit_wallet(
     file: &vortex_ng_wallet::file::WalletFile,
     pit: Pit,
 ) -> Result<(PitWallet, Claims), Failure> {
+    not_mainnet(file.network())?;
     let mut pit_wallet = PitWallet::new(&file.seed().map_err(failed)?, pit).map_err(failed)?;
     let claims = Claims::open(path).map_err(failed)?;
     claims.apply(&mut pit_wallet).map_err(failed)?;
