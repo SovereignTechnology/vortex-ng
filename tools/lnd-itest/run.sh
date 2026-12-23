@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # A CoinJoin spending what real channel closes left in a real LND node's wallet, on regtest
-# (crates/vortex-ng-cli/tests/regtest_lnd.rs, set up by drive.py).
+# (crates/vortex-ng-cli/tests/regtest_lnd.rs, set up by drive.py), and channels opened inside CoinJoin rounds
+# (crates/vortex-ng-cli/tests/regtest_open.rs, set up by open.py).
 #
 #   kata-run --net --cwd ~/Projects/vortex-ng -- bash tools/lnd-itest/run.sh
 #
@@ -14,6 +15,14 @@ CORE_VERSION=32.1
 CORE_SHA256=61545c17c3120fb7412f896d248b11993af04ec8817aad3649c55b2afb044963
 LND_VERSION=v0.21.8-beta
 LND_SHA256=4910a14801e10164ca2ea67f5935e2486874331d56bbd0638a68c6158a8e82c9
+
+# LND_ITEST_ONLY=lnd|open runs one of the two: coins from LND's wallet (drive.py), or channels opened inside
+# rounds (open.py, issue #65).
+only=${LND_ITEST_ONLY:-}
+case "$only" in
+  "" | lnd | open) ;;
+  *) echo "LND_ITEST_ONLY=$only: no such test (lnd or open)" >&2; exit 97 ;;
+esac
 
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 work=$(mktemp -d)
@@ -44,5 +53,10 @@ done
 
 cd "$repo"
 status=0
-PATH="$work/bin:$PATH" python3 -I tools/lnd-itest/drive.py "$work/run" || status=$?
+if [ -z "$only" ] || [ "$only" = lnd ]; then
+  PATH="$work/bin:$PATH" python3 -I tools/lnd-itest/drive.py "$work/run" || status=$?
+fi
+if [ -z "$only" ] || [ "$only" = open ]; then
+  PATH="$work/bin:$PATH" python3 -I tools/lnd-itest/open.py "$work/open" || status=$?
+fi
 exit "$status"

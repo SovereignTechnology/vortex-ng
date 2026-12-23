@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use vortex_ng_chain::ChainLookup;
 pub use vortex_ng_channel::{Channel, ChannelError, Incoming, Next};
 use vortex_ng_core::bitcoin::secp256k1::Secp256k1;
-use vortex_ng_core::bitcoin::{OutPoint, Transaction};
+use vortex_ng_core::bitcoin::{OutPoint, Transaction, TxOut};
 use vortex_ng_core::bond::BondProof;
 use vortex_ng_core::command::{Command, ENCRYPTED, Outgoing, parse_plaintext};
 use vortex_ng_core::line::PrivMsg;
@@ -136,6 +136,8 @@ pub enum NodeError {
     Maker(String),
     /// A joinstr pool round failed.
     Pool(String),
+    /// The step before the taker signs failed (a channel's `funding_signed` did not come): nothing is signed.
+    BeforeSigning(String),
 }
 
 impl std::fmt::Display for NodeError {
@@ -147,6 +149,7 @@ impl std::fmt::Display for NodeError {
             NodeError::BeforeFill(e) => f.write_str(e),
             NodeError::Maker(e) => write!(f, "maker: {e}"),
             NodeError::Pool(e) => write!(f, "pool: {e}"),
+            NodeError::BeforeSigning(e) => write!(f, "before signing: {e}"),
         }
     }
 }
@@ -957,6 +960,17 @@ pub trait RoundSteps {
     fn before_fill(&mut self) -> Result<(), String> {
         Ok(())
     }
+
+    /// Every maker has signed and the taker has not: `unsigned` is the round's transaction, `prevouts` the outputs
+    /// its inputs spend. Here a channel funded by the taker's output waits for the peer's `funding_signed` (ADR
+    /// 0004). An error ends the round with nothing of the taker's signed.
+    fn before_signing(
+        &mut self,
+        _unsigned: &Transaction,
+        _prevouts: &[TxOut],
+    ) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// A round with nothing between its steps.
@@ -1088,6 +1102,11 @@ pub async fn run_taker_with<C: Channel>(
                     // A line that could not go (a full queue, say) does not end the round: the deadline does.
                     let _ = deliver(client, &peers, chain, outgoing).await;
                     if progress == Progress::MakersSigned {
+                        let unsigned = taker.unsigned_tx().ok_or_else(|| {
+                            NodeError::BeforeSigning("no transaction to hand over".into())
+                        })?;
+                        blocking(|| steps.before_signing(unsigned, taker.prevouts()))
+                            .map_err(NodeError::BeforeSigning)?;
                         let tx = blocking(|| taker.finish(signer)).map_err(NodeError::Taker)?;
                         let used = taker
                             .maker_nicks()

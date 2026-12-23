@@ -14,12 +14,11 @@ around JoinMarket's maker/taker market instead of a central coordinator:
   so vortex-ng can share their market; then a bridge for clients without Tor. Tracked in issue #33.
 - **Three pits.** `sw0` (P2WPKH, JMP-0001), `tr0` (taproot, JMP-0010), and `wsh0` (P2WSH 2-of-2, shaped
   exactly like a Lightning funding output; draft in this repo).
-- **Lightning channel opens inside the coinjoin (designed, not built yet: M4).** A taker's equal-amount output
-  can be the funding output of a private taproot channel (in `tr0`) or a public regular channel (in `wsh0`);
-  makers see an ordinary output of the pit's type. LND first: in a lab on LND v0.21.8 both kinds opened through
-  its PSBT funding shim, from a transaction with equal outputs that the opening node's own wallet built. Core
-  Lightning and LDK later. Any implementation can be the peer of a regular channel; a taproot channel's peer
-  must support simple taproot channels (LND does).
+- **Lightning channel opens inside the coinjoin (LND, regtest only so far).** A taker's equal-amount output is the
+  funding output of a private taproot channel (in `tr0`) or of an anchors channel, private or public (in `wsh0`);
+  makers see an ordinary output of the pit's type: `coinjoin --open-channel`, under "Command line". It uses LND's
+  PSBT funding shim (tested on v0.21.8); Core Lightning and LDK later. Any implementation can be the peer of an
+  anchors channel; a taproot channel's peer must support simple taproot channels (LND does).
 - **CoinJoin from a channel close.** A coin a Lightning channel close paid your wallet is recognised from
   the transaction that created it (a mutual close, a force close, or the sweep of one), and
   `coinjoin --from-closes` spends those coins and no others, so they are not merged with coins of another
@@ -53,7 +52,7 @@ unaudited: mainnet wallets are refused. Do not use it with real funds.**
 | `vortex-ng-bridge` | The onion channel carried over Nostr to a bridge: the client's tunnel and the bridge service (draft, regtest only) |
 | `vortex-ng-wallet` | JoinMarket-compatible wallet (mixdepths per pit, fidelity bonds) |
 | `vortex-ng-chain` | Chain backend over Core-compatible JSON-RPC (Bitcoin Core or rbitcoin) |
-| `vortex-ng-ln` | LND: a node's coins and signatures for CoinJoins from its wallet; channel funding is M4 |
+| `vortex-ng-ln` | LND: a node's coins and signatures for CoinJoins from its wallet, and channels opened inside a round |
 | `vortex-ng-maker`, `vortex-ng-taker` | The two roles |
 | `vortex-ngd`, `vortex-ng-cli` (binary `vortex-ng`) | Daemon (a stub until it becomes bipnip's executor) and command line |
 
@@ -61,14 +60,14 @@ unaudited: mainnet wallets are refused. Do not use it with real funds.**
 
 ![The CoinJoin channel cycle: mixing, channels funded inside CoinJoins, a Mostro trade, closes mixed again](docs/img/coinjoin-cycle.svg)
 
-Phase 1 is built, the rest is planned. The cycle is what vortex-ng is for in
+Phases 1 and 2 are built, the rest is planned. The cycle is what vortex-ng is for in
 [bipnip](https://github.com/SovereignTechnology/bipnip): every on-chain step of a Lightning trade's life. Coins are
 mixed in `tr0` rounds, each with makers no earlier round used (phase 1: `mix --pit tr0`, see "Command line"). A
-channel is to be funded as the taker's own equal output of a round, one round per channel (phase 2). The trade is
-to run over those channels on a Mostro instance (phase 3): between LND v0.21.8 nodes in a lab, a payout by hop hint
-crossed a private taproot channel, and one by blinded path failed. Each channel's cooperative close is to pay a
-fresh vortex-ng address, and that coin to be mixed again (phase 4). bipnip's ADR 0012 has the decisions and
-options; the work left here is the channel open in the taker, and `vortex-ngd` as bipnip's executor.
+channel is funded as the taker's own equal output of a round, one round per channel (phase 2: `coinjoin
+--open-channel`). The trade is to run over those channels on a Mostro instance (phase 3): between LND v0.21.8 nodes
+in a lab, a payout by hop hint crossed a private taproot channel, and one by blinded path failed. Each channel's
+cooperative close is to pay a fresh vortex-ng address, and that coin to be mixed again (phase 4). bipnip's ADR 0012
+has the decisions and options; the work left here is `vortex-ngd` as bipnip's executor.
 
 ## Roadmap
 
@@ -283,6 +282,52 @@ one round the makers can link them, since every one of them sees the round's com
     ```
 
     The first four calls are enough for `lnd-coins`.
+- **Into a Lightning channel, opened by the round** (issue #65, ADR 0004). `coinjoin --amount <capacity>
+  --open-channel <node key>[@host:port] lnd` makes the taker's own equal output the funding output of a channel
+  from your LND node to that peer, paid with this wallet's coins. The makers see an ordinary output of the pit.
+  - A private taproot channel (the default) needs `--pit tr0`. `--public` opens an announced anchors channel and
+    needs `--pit wsh0`; announcing it publishes that output as a channel. A private channel is opened with an
+    alias, so its invoices do not name the output either: both nodes need `protocol.option-scid-alias`. LND
+    keeps 10,000 sat of the node's own wallet per announced anchors channel (at most 100,000), and a `--public`
+    open is refused before the round when the wallet holds less.
+  - The taker signs only once the peer has signed the channel's first commitment for this very output. If the
+    round fails before the broadcast, the command lets the channel go: cancelled before the peer signed,
+    abandoned after. The peer keeps its side until its own timeout, and may refuse another open from the same
+    node until then.
+  - **The signed transaction is kept in `<wallet>.funding-<txid>.hex` before it is broadcast**, whole or not at
+    all; the channel can open only with this one. Send it by hand (`bitcoin-cli sendrawtransaction`) if your node
+    never took it, and delete the file once the channel is open. A transaction that cannot be kept (a full disk,
+    say) is not broadcast: the channel stays pending then, and is safe to abandon unless you send it yourself.
+  - **If the broadcast call fails, or the coins' hold ends just before it, the channel stays pending, and the
+    command says so.** The transaction may be out all the same, or be sent by hand. Do not abandon such a channel
+    while its transaction could still confirm: its coins would be lost. It is safe once another transaction that
+    spends one of its inputs has confirmed. A Bitcoin node that is only restarting is waited for, while the
+    round's coins are held.
+  - If the process is stopped or killed during the round, nobody lets the channel go. The command names the
+    channel's outpoint and that file before it asks the peer to sign. Once the command has ended, a channel your
+    node lists as pending at `<txid>:<vout>` is safe to abandon (`lncli abandonchannel --i_know_what_i_am_doing`)
+    only if there has been no `<wallet>.funding-<txid>.hex`, and none ending in `.hex.new` (left by a command
+    stopped while it wrote the file): neither is there, and you have neither deleted one nor sent the transaction
+    from one. Otherwise the rule above holds. Go by the files, not by what the command printed: a lost terminal or
+    a closed pipe shows less than happened.
+  - **The Bitcoin node (`--rpc-url`) must be your own, over loopback or a tunnel.** It is asked whether it would
+    take the signed transaction before the channel is past letting go. A node, or somebody in between on plain
+    HTTP, that kept the transaction, called it refused and sent it after the channel was abandoned would lose
+    you the channel's coins.
+  - The peer waits eight minutes for the whole round, so `--wait` is at most 120.
+  - LND opens no channel while it takes in a new block. The command asks again for up to a minute, before anything of
+    the round is held or shown to a maker.
+  - **This macaroon is as good as the node's money.** LND has no permission for "open with a funding shim only":
+    whoever holds it can open channels with the node's own coins and abandon its channels, which can lose their
+    coins. Keep it mode 600, and bake it for exactly these calls (`WalletBalance` only for `--public`):
+
+    ```
+    lncli bakemacaroon --save_to vortex-open.macaroon \
+      uri:/lnrpc.Lightning/GetInfo uri:/lnrpc.Lightning/OpenChannel \
+      uri:/lnrpc.Lightning/FundingStateStep uri:/lnrpc.Lightning/AbandonChannel \
+      uri:/lnrpc.Lightning/ConnectPeer uri:/lnrpc.Lightning/WalletBalance
+    chmod 600 vortex-open.macaroon
+    ```
 - No command hands out an address twice: each is written to `<wallet>.claims` (the highest index per pit,
   mixdepth and chain) before it leaves the process, and every command starts past them, so a failed or
   unconfirmed round's addresses do not come back in the next one, whichever command or process asks.

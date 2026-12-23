@@ -163,10 +163,13 @@ fn read_limited(file: std::fs::File, path: &Path, limit: u64) -> Result<Vec<u8>,
 }
 
 /// A connection to one LND node's REST API. Each call is a connection of its own.
+#[derive(Clone)]
 pub struct Lnd {
     address: String,
     tls: Arc<ClientConfig>,
     macaroon: Zeroizing<String>,
+    /// How long the node may keep a read or a write waiting: [`IO_TIMEOUT`].
+    io_timeout: Duration,
 }
 
 impl std::fmt::Debug for Lnd {
@@ -217,10 +220,21 @@ impl Lnd {
             address: address.to_string(),
             tls: Arc::new(tls),
             macaroon: hex,
+            io_timeout: IO_TIMEOUT,
         })
     }
 
-    fn call(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value, LndError> {
+    /// A TLS connection to the node with `request` sent on it, and a second handle to its socket, so that
+    /// whoever holds that can end a connection another thread reads from. `read_timeout` is for the answer; none:
+    /// the reader waits as long as the node stays silent (a stream of updates). Until the request is sent, a node
+    /// that says nothing (writing it reads the TLS handshake too) is given up after the usual time either way.
+    pub(crate) fn send(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        read_timeout: Option<Duration>,
+    ) -> Result<(StreamOwned<ClientConnection, TcpStream>, TcpStream), LndError> {
         let to = self
             .address
             .to_socket_addrs()
@@ -229,8 +243,9 @@ impl Lnd {
             .ok_or_else(|| fail(format!("{}: no address", self.address)))?;
         let tcp = TcpStream::connect_timeout(&to, CONNECT_TIMEOUT)
             .map_err(|e| fail(format!("{}: {e}", self.address)))?;
-        tcp.set_read_timeout(Some(IO_TIMEOUT)).map_err(fail)?;
-        tcp.set_write_timeout(Some(IO_TIMEOUT)).map_err(fail)?;
+        tcp.set_read_timeout(Some(self.io_timeout)).map_err(fail)?;
+        tcp.set_write_timeout(Some(self.io_timeout)).map_err(fail)?;
+        let handle = tcp.try_clone().map_err(fail)?;
         // The name is not what is checked (the certificate is), and this one tells a watcher nothing.
         let name = ServerName::try_from("localhost").map_err(fail)?;
         let connection = ClientConnection::new(self.tls.clone(), name).map_err(fail)?;
@@ -248,6 +263,17 @@ impl Lnd {
             .and_then(|()| stream.write_all(body.as_bytes()))
             .and_then(|()| stream.flush())
             .map_err(|e| fail(format!("{}: {e}", self.address)))?;
+        stream.sock.set_read_timeout(read_timeout).map_err(fail)?;
+        Ok((stream, handle))
+    }
+
+    pub(crate) fn call(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Value, LndError> {
+        let (mut stream, _) = self.send(method, path, body, Some(self.io_timeout))?;
 
         let mut raw = Vec::new();
         let mut chunk = [0u8; 16 * 1024];
@@ -274,13 +300,7 @@ impl Lnd {
         let value: Value = serde_json::from_slice(&answer)
             .map_err(|_| fail(format!("{path}: the answer ({status}) is not JSON")))?;
         if status != 200 {
-            let message: String = value
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("no message")
-                .chars()
-                .take(200)
-                .collect();
+            let message = error_text(&value).unwrap_or_else(|| "no message".into());
             return Err(fail(format!("{path}: {status}: {message}")));
         }
         Ok(value)
@@ -652,20 +672,26 @@ pub fn keeps_reserve(coins: &[LndCoin], spending: &[OutPoint], reserve: u64) -> 
     left >= reserve
 }
 
-/// Whether a resolution's sweep is this node's own claim. Others are recorded too: a timed-out incoming HTLC
+/// Whether a resolution's sweep may be this node's own claim. Others are recorded too: a timed-out incoming HTLC
 /// is the peer's sweep, a claimed outgoing one the peer's, an anchor may be a third party's, and an anchor
 /// we did sweep was paid for with an unrelated wallet coin, so its change is not a channel's money.
+///
+/// Our own output of a commitment counts even as `UNCLAIMED`: when the node's sweeper finds the output spent by a
+/// transaction other than the one it was waiting for, LND records it so, though that transaction can be an
+/// earlier sweep of its own (`ErrRemoteSpend` in `commit_sweep_resolver.go`, v0.21). Only coins this node's wallet
+/// holds are ever looked up here ([`parse_coins`]), so a transaction that paid somebody else marks nothing.
 fn swept_by_us(resolution: &Value) -> bool {
     let field = |name| resolution.get(name).and_then(Value::as_str);
     matches!(
         (field("resolution_type"), field("outcome")),
-        (Some("COMMIT" | "INCOMING_HTLC"), Some("CLAIMED"))
+        (Some("COMMIT"), Some("CLAIMED" | "UNCLAIMED"))
+            | (Some("INCOMING_HTLC"), Some("CLAIMED"))
             | (Some("OUTGOING_HTLC"), Some("TIMEOUT"))
     )
 }
 
 /// A protobuf integer in JSON: a number, or for 64-bit fields a string.
-fn int(value: Option<&Value>) -> Option<u64> {
+pub(crate) fn int(value: Option<&Value>) -> Option<u64> {
     let value = value?;
     value
         .as_u64()
@@ -750,9 +776,26 @@ fn parse_coins(utxos: &Value, closes: &HashMap<Txid, CloseKind>) -> Result<Vec<L
         .collect()
 }
 
+/// What an error answer says went wrong: at its top level or, from a streaming call, under `error`. Part of it can be
+/// another node's words, so nothing in it reaches a terminal as a control character. The most kept is well past what
+/// LND puts before a peer's reason (some 220 characters: the peer's key, the channel's id).
+pub(crate) fn error_text(answer: &Value) -> Option<String> {
+    let text = answer
+        .get("error")
+        .unwrap_or(answer)
+        .get("message")?
+        .as_str()?;
+    Some(
+        text.chars()
+            .take(400)
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect(),
+    )
+}
+
 /// `(status, body)` of an HTTP/1.1 response read to the end of the connection. `clean_end` says the
 /// connection ended properly: without it, only a body whose framing proves it complete is accepted.
-fn parse_http(raw: &[u8], clean_end: bool) -> Result<(u16, Vec<u8>), String> {
+pub(crate) fn parse_http(raw: &[u8], clean_end: bool) -> Result<(u16, Vec<u8>), String> {
     let split = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -849,6 +892,7 @@ mod tests {
     const TX6: &str = "6666666666666666666666666666666666666666666666666666666666666666";
     const TX7: &str = "7777777777777777777777777777777777777777777777777777777777777777";
     const TX8: &str = "8888888888888888888888888888888888888888888888888888888888888888";
+    const TX9: &str = "9999999999999999999999999999999999999999999999999999999999999999";
 
     fn txid(text: &str) -> Txid {
         Txid::from_str(text).unwrap()
@@ -865,6 +909,7 @@ mod tests {
                 {"resolution_type": "OUTGOING_HTLC", "outcome": "CLAIMED", "sweep_txid": TX7},
                 {"resolution_type": "OUTGOING_HTLC", "outcome": "TIMEOUT", "sweep_txid": TX8},
                 {"resolution_type": "COMMIT", "outcome": "CLAIMED", "sweep_txid": ""},
+                {"resolution_type": "COMMIT", "outcome": "UNCLAIMED", "sweep_txid": TX9},
             ]},
             {"close_type": "FUNDING_CANCELED", "closing_tx_hash": TX4},
         ]}))
@@ -873,11 +918,13 @@ mod tests {
         assert_eq!(closes.get(&txid(TX2)), Some(&CloseKind::Unilateral));
         assert_eq!(closes.get(&txid(TX3)), Some(&CloseKind::Sweep));
         assert_eq!(closes.get(&txid(TX8)), Some(&CloseKind::Sweep));
+        // LND did not recognise its own sweep: it still names it.
+        assert_eq!(closes.get(&txid(TX9)), Some(&CloseKind::Sweep));
         // The peer's sweeps, an anchor's, and a channel that never paid anyone.
         for other in [TX4, TX5, TX6, TX7] {
             assert_eq!(closes.get(&txid(other)), None, "{other}");
         }
-        assert_eq!(closes.len(), 4);
+        assert_eq!(closes.len(), 5);
         // A close without a close_type field is proto3's zero value, cooperative.
         let zero = parse_closes(&json!({"channels": [{"closing_tx_hash": TX1}]})).unwrap();
         assert_eq!(zero.get(&txid(TX1)), Some(&CloseKind::Cooperative));
@@ -1162,5 +1209,32 @@ mod tests {
             assert!(error.0.contains(why), "{mode:o}: {error}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_node_silent_in_the_tls_handshake_is_given_up_also_by_a_stream() {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let algorithms = provider.signature_verification_algorithms;
+        let cert = CertificateDer::from(vec![0]);
+        let tls = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(Pinned { cert, algorithms }))
+            .with_no_client_auth();
+        // Takes the connection (the kernel does) and never says a word.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let lnd = Lnd {
+            address: silent.local_addr().unwrap().to_string(),
+            tls: Arc::new(tls),
+            macaroon: Zeroizing::new(String::new()),
+            io_timeout: Duration::from_millis(200),
+        };
+        // On a thread of its own, so that waiting for ever fails this test instead of hanging it.
+        let (done, answer) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(lnd.send("POST", "/v1/channels/stream", None, None).is_err());
+        });
+        assert!(answer.recv_timeout(Duration::from_secs(20)).unwrap());
     }
 }

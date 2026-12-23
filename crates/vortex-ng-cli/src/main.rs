@@ -56,7 +56,9 @@ Usage:
                       [--min-makers <n>] [--mixdepth 0-4] [--destination <address>] [--pit sw0|tr0|wsh0]
                       [--fee-rate <sat/vB>] [--max-maker-fee <sats>] [--wait <seconds>]
                       [--allow-bondless-fees] [--strict-routes] [--avoid-used] [--min-confirmations <n>]
-                      [--from-closes | --from-lnd lnd [--merge-closes]] [--yes]
+                      [--from-closes | --from-lnd lnd [--merge-closes]
+                       | --open-channel <node key>[@host:port] [--channel-type taproot|anchors] [--public] lnd]
+                      [--yes]
   vortex-ng mix       --wallet <file> --password-file <file> where node --rounds <n>
                       [--from-mixdepth 0-4] [--gap <min>-<max>] [--makers <n>] [--pit sw0|tr0|wsh0]
                       [--fee-rate <sat/vB>] [--max-maker-fee <sats>] [--wait <seconds>]
@@ -180,6 +182,35 @@ merged with coins that have another history. Only the transaction that created a
 that the node sweeps into its own wallet, and the coin sent on from there, look like an ordinary payment and
 are not recognised here. The recognition is evidence, not proof, and a mutual close of a taproot channel is
 not recognised.
+
+A channel inside the round: `coinjoin --amount <capacity> --open-channel <node key>[@host:port]` with the lnd
+options makes the taker's own CoinJoin output the funding output of a channel from that LND node to the peer,
+paid with this wallet's coins (ADR 0004). Once this command is on its channels the node opens the channel and
+names the output; the round runs; after every maker has signed, the node gets the unsigned transaction, and
+only once the peer has signed the channel's first commitment does the taker sign. If the round fails before
+the broadcast, the command lets the channel go: cancelled before the peer signed, abandoned after. If you stop
+it yourself (Ctrl-C) it cannot: it names the channel's outpoint before it asks the peer to sign, and the signed
+transaction is kept in <wallet>.funding-<txid>.hex before it is broadcast. With the command ended, a channel
+pending there is safe to abandon by hand only if there has been no such file, and none ending in .hex.new (left by a
+command stopped while it wrote the file): neither is there, and you have neither deleted one nor sent the
+transaction from one. With a file there the transaction may be out, even if the broadcast call failed or came too
+late, so the channel stays pending on the node and the command says so: abandoned while its transaction can still
+confirm, a channel's coins are lost. Send the transaction by hand if the node never took it, and delete the file
+once the channel is open. The peer waits eight minutes for the whole round, so `--wait` is at most 120. The Bitcoin
+node (`--rpc-url`) sees the signed transaction before the channel is past letting go, so it must be your own, over
+loopback or a tunnel: one that kept the transaction, called it refused and sent it later would lose you the
+channel's coins.
+A private taproot channel (the default) is funded in a `--pit tr0` round, where its output looks like every
+other; `--public` channels are anchors channels (LND announces no taproot channel), in a `--pit wsh0` round,
+and announcing one publishes that output as a channel. LND keeps 10,000 sat in the node's own wallet per
+announced anchors channel (at most 100,000) to fee-bump their closes, so a `--public` open is refused before
+the round when the wallet holds less than that with this channel counted; a private channel needs none. Both
+nodes need `protocol.simple-taproot-chans` for a taproot channel, and `protocol.option-scid-alias`: a private
+channel is named by an alias in invoices, never by the short channel id that gives away its funding output.
+The macaroon needs `uri:/lnrpc.Lightning/GetInfo`, `.../OpenChannel`, `.../FundingStateStep`,
+`.../AbandonChannel` and `.../ConnectPeer`, and `.../WalletBalance` for `--public`. LND has no narrower
+permission: whoever holds this macaroon can also open channels with the node's own coins and abandon its
+channels, which can lose their coins. Keep it as you would the node's admin macaroon.
 
 From an LND node's own wallet, force closes included: `lnd-coins` marks the coins by the node's close records,
 and `coinjoin --from-lnd --mixdepth <n>` spends one of them, the node signing. The amount goes to this wallet
