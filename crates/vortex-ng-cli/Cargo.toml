@@ -31,6 +31,10 @@ tokio = { workspace = true }
 zeroize = { workspace = true }
 rustix = { workspace = true }
 
+[lib]
+name = "vortex_ng_cli"
+path = "src/lib.rs"
+
 [[bin]]
 name = "vortex-ng"
 path = "src/main.rs"

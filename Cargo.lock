@@ -5937,10 +5937,20 @@ dependencies = [
 ]
 
 [[package]]
-name = "vortex-ngd"
+name = "vortexd"
 version = "0.0.1"
 dependencies = [
+ "rustix",
+ "serde_json",
+ "tokio",
+ "vortex-ng-chain",
+ "vortex-ng-channel",
+ "vortex-ng-cli",
  "vortex-ng-core",
+ "vortex-ng-ln",
+ "vortex-ng-nostr",
+ "vortex-ng-round",
+ "vortex-ng-wallet",
 ]
 
 [[package]]

@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 /// The options of one command, as given.
 #[derive(Debug, Default)]
-pub(crate) struct Args {
+pub struct Args {
     values: HashMap<&'static str, String>,
     flags: Vec<&'static str>,
 }
@@ -12,7 +12,7 @@ pub(crate) struct Args {
 impl Args {
     /// Parse `given` against the options a command takes: `valued` ones take a value, `flags` do not.
     /// Anything else, a repeated option or a missing value is an error.
-    pub(crate) fn parse(
+    pub fn parse(
         given: &[String],
         valued: &[&'static str],
         flags: &[&'static str],
@@ -54,18 +54,18 @@ impl Args {
     }
 
     /// The value of `--name`, if given.
-    pub(crate) fn get(&self, name: &str) -> Option<&str> {
+    pub fn get(&self, name: &str) -> Option<&str> {
         self.values.get(name).map(String::as_str)
     }
 
     /// The value of `--name`, which the command cannot do without.
-    pub(crate) fn required(&self, name: &str) -> Result<&str, String> {
+    pub fn required(&self, name: &str) -> Result<&str, String> {
         self.get(name)
             .ok_or_else(|| format!("`--{name}` is required"))
     }
 
     /// The value of `--name` as a number within `range`, or `default` when not given.
-    pub(crate) fn number(
+    pub fn number(
         &self,
         name: &str,
         default: u32,
@@ -91,7 +91,7 @@ impl Args {
     }
 
     /// The value of `--name` as an amount in satoshis (at most 21 million coins), if given.
-    pub(crate) fn sats(&self, name: &str) -> Result<Option<u64>, String> {
+    pub fn sats(&self, name: &str) -> Result<Option<u64>, String> {
         const MAX: u64 = 21_000_000 * 100_000_000;
         let Some(text) = self.get(name) else {
             return Ok(None);
@@ -108,7 +108,7 @@ impl Args {
     }
 
     /// Whether `--name` was given.
-    pub(crate) fn flag(&self, name: &str) -> bool {
+    pub fn flag(&self, name: &str) -> bool {
         self.flags.contains(&name)
     }
 }

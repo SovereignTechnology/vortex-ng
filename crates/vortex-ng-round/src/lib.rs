@@ -1,16 +1,16 @@
-//! A taker's CoinJoin rounds on a wallet file, for the programs that run them: the `vortex-ng` command, and the
-//! daemon to come. What keeps a round's coins and its Lightning channel safe is here, once:
+//! A taker's CoinJoin rounds on a wallet file, for the programs that run them: the `vortex-ng` command and the daemon
+//! `vortexd`. What keeps a round's coins and its Lightning channel safe is here, once:
 //!
 //! - [`round`]: one round, from the choice of its coins to its broadcast. It holds the coins, records the
 //!   commitment, has the channel's peer sign before the taker does, and keeps a copy of a channel's funding
-//!   transaction before that can go anywhere;
+//!   transaction before that is broadcast;
 //! - [`mix`]: rounds one after another, each spending what the one before it paid;
 //! - [`claims`], [`avoid`] and [`podle_log`]: the files beside the wallet file that every program using the wallet
 //!   shares;
 //! - [`coins`] and [`lnd`]: the coins a round may spend, from the wallet or from an LND node.
 //!
-//! The program that runs a round says what it wants in a [`Plan`], and is asked for the rest through [`Host`].
-//! What a round has to say goes to standard output and standard error.
+//! The program that runs a round says what it wants in a [`Plan`], and is asked for the rest through [`Host`]. What
+//! the round has to say goes there too ([`Host::say`]). Only that it waits for a Bitcoin node goes to standard error.
 
 pub mod avoid;
 pub mod claims;
@@ -23,6 +23,8 @@ pub mod round;
 #[cfg(test)]
 mod testing;
 
+use std::fmt::Arguments;
+use std::io::Write;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -156,8 +158,11 @@ pub enum Stage<'a> {
         /// The channel's funding output.
         funding: OutPoint,
     },
-    /// `tx` is signed and about to be broadcast; a channel's is kept in [`round::funding_copy`] by now. With an error
-    /// it is not broadcast, but a channel stays pending all the same: whoever finds the copy may send it.
+    /// `tx` is signed. Once this has returned it is kept beside the wallet, if it funds a channel
+    /// ([`round::funding_copy`]), and broadcast. Until then only the round and the program have it, and the Bitcoin node,
+    /// which was asked whether it would take it. With an error neither happens, but a channel stays pending all the same:
+    /// the program may have written the transaction down before it failed, and send it one day. Letting that channel go
+    /// is then left to the program.
     Broadcasting {
         /// The signed transaction.
         tx: &'a Transaction,
@@ -243,6 +248,21 @@ pub trait Host: Sync {
     fn reached(&self, _stage: Stage<'_>) -> Result<(), String> {
         Ok(())
     }
+    /// A line on how the round goes, for whoever watches it. It names coins, amounts and transactions. It goes to
+    /// standard output, unless the program has another place for it, or none.
+    fn say(&self, line: Arguments<'_>) {
+        // The reader of the output being gone must not stop the round: `println!` panics then.
+        let _ = writeln!(std::io::stdout(), "{line}");
+    }
+    /// [`Host::say`] for what went wrong and what is to be done about it by hand: on standard error.
+    fn warn(&self, line: Arguments<'_>) {
+        warn(line);
+    }
+}
+
+/// Print a line on standard error, whether or not anybody can read it there: `eprintln!` panics when nobody can.
+pub fn warn(line: Arguments<'_>) {
+    let _ = writeln!(std::io::stderr(), "vortex-ng: {line}");
 }
 
 #[cfg(test)]
