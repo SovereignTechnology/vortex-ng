@@ -112,6 +112,10 @@ impl RelativeFee {
             digits.parse().ok()?
         };
         let mut scale = i64::try_from(frac_part.len()).ok()? - i64::from(exponent);
+        // Zero stays zero under any exponent. Only a non-zero mantissa overflows and so ends the loop below.
+        if mantissa == 0 {
+            scale = scale.max(0);
+        }
         while scale < 0 {
             mantissa = mantissa.checked_mul(10)?;
             scale += 1;
