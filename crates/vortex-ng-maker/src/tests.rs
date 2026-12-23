@@ -715,23 +715,117 @@ fn a_round_without_its_tx_is_over_sooner() {
     assert!(open_round(&mut maker, "J5three", &three, &chain, 400_000, last).is_some());
 }
 
-/// A maker of the taker's earlier round has that round's proof. While the taker's next round is open with us,
-/// it shows us the old proof, which we have not seen: it learns nothing new, and the taker's round goes on.
+/// A maker of the taker's earlier round has that round's proof, and can show it to us while the taker's next round
+/// is open with us. It is shown the same coin, but it cannot spend the one the proof is for. Whoever comes first,
+/// with the `!auth` or with the `!tx`, we sign for the taker and not for that maker.
 #[test]
-fn an_old_proof_from_another_maker_leaves_the_takers_open_round_alone() {
-    let (taker, chain) = new_taker();
+fn an_old_proof_from_another_maker_takes_no_coin_from_the_takers_round() {
+    let change = 500_000 - 200_000 - 100 + 200;
+    for (taker_opens_first, taker_sends_first) in
+        [(true, true), (true, false), (false, true), (false, false)]
+    {
+        let case = format!("opens first: {taker_opens_first}, sends first: {taker_sends_first}");
+        let (taker, mut chain) = new_taker();
+        let other_maker = taker_on(&mut chain, 2);
+        let mut maker = funded_maker();
+        let mut open = |index: u8, nick: &str| {
+            let podle = podle_at(&taker, index);
+            open_round_with(podle, &mut maker, nick, &taker, &chain, 200_000, NOW).expect(nick)
+        };
+        let (live, old) = if taker_opens_first {
+            let live = open(1, "J5taker");
+            (live, open(0, "J5othermaker"))
+        } else {
+            let old = open(0, "J5othermaker");
+            (open(1, "J5taker"), old)
+        };
+        assert_eq!(old.1.utxos, live.1.utxos, "{case}");
+
+        let mut send = |nick: &str, (session, ioauth): &(Session, Ioauth), payer: &Taker| {
+            let tx = tx_for(session, ioauth, payer, 200_000, change);
+            private(&maker.handle(nick, tx, &chain, NOW)[0])
+                .0
+                .to_string()
+        };
+        let (to_taker, to_other) = if taker_sends_first {
+            let to_taker = send("J5taker", &live, &taker);
+            (to_taker, send("J5othermaker", &old, &other_maker))
+        } else {
+            let to_other = send("J5othermaker", &old, &other_maker);
+            (send("J5taker", &live, &taker), to_other)
+        };
+        assert_eq!((&*to_taker, &*to_other), ("sig", "error"), "{case}");
+    }
+}
+
+/// The old proof again, used up before its taker is back. What we signed then is not the taker's, so the taker is
+/// shown another coin.
+#[test]
+fn a_coin_signed_for_on_an_old_proof_is_not_shown_to_its_taker() {
+    let coins: Vec<OutPoint> = maker_coins().into_iter().map(|(coin, _)| coin).collect();
+    let (taker, mut chain) = new_taker();
+    let other_maker = taker_on(&mut chain, 2);
+    let mut maker = funded_maker();
+    let open = |maker: &mut Maker, index: u8, nick: &str, now: u64| {
+        let podle = podle_at(&taker, index);
+        open_round_with(podle, maker, nick, &taker, &chain, 200_000, now).expect(nick)
+    };
+    let (session, ioauth) = open(&mut maker, 0, "J5othermaker", NOW);
+    assert_eq!(ioauth.utxos, vec![coins[0]]);
+    let change = 500_000 - 200_000 - 100 + 200;
+    let tx = tx_for(&session, &ioauth, &other_maker, 200_000, change);
+    let out = maker.handle("J5othermaker", tx, &chain, NOW);
+    assert_eq!(private(&out[0]).0, "sig");
+
+    let (_, ioauth) = open(&mut maker, 1, "J5taker", NOW);
+    assert_eq!(ioauth.utxos, vec![coins[1]]);
+    let (_, ioauth) = open(&mut maker, 2, "J5later", NOW + SIGNED_HOLD + 1);
+    assert_eq!(ioauth.utxos, vec![coins[0]]);
+}
+
+/// Some takers prove a coin their transaction does not spend: with joinmarket's external commitments, or when a
+/// Lightning node's channel close pays for the round. Neither their own last round with us nor an old proof from
+/// another maker costs them the next one.
+#[test]
+fn a_taker_that_does_not_spend_the_coin_it_proves_can_come_back() {
+    let (taker, mut chain) = new_taker();
+    let payer = taker_on(&mut chain, 2);
     let mut maker = funded_maker();
     let mut open = |index: u8, nick: &str| {
         let podle = podle_at(&taker, index);
         open_round_with(podle, &mut maker, nick, &taker, &chain, 200_000, NOW).expect(nick)
     };
-    let (session, ioauth) = open(1, "J5taker");
-    let (_, replayed) = open(0, "J5othermaker");
-    assert_eq!(replayed.utxos, ioauth.utxos);
+    // The first round ends before its `!tx`, and we do not know that it has.
+    open(1, "J5first");
+    let (session, ioauth) = open(2, "J5second");
+    open(0, "J5othermaker");
     let change = 500_000 - 200_000 - 100 + 200;
-    let tx = tx_for(&session, &ioauth, &taker, 200_000, change);
-    let out = maker.handle("J5taker", tx, &chain, NOW);
-    assert_eq!(out.first().map(|line| private(line).0), Some("sig"));
+    let tx = tx_for(&session, &ioauth, &payer, 200_000, change);
+    let out = maker.handle("J5second", tx, &chain, NOW);
+    assert_eq!(private(&out[0]).0, "sig");
+}
+
+/// joinmarket-ng's takers send no `!auth` before every maker has answered its `!fill` or had a minute for it, and
+/// then fill others in the place of the silent ones, up to three times.
+#[test]
+fn a_taker_that_waited_for_silent_makers_is_answered() {
+    let (taker, chain) = new_taker();
+    let mut maker = funded_maker();
+    let podle = podle_of(&taker);
+    let fill = Command::Fill {
+        oid: 0,
+        amount: 200_000,
+        nacl_pubkey: taker.nacl.public_hex(),
+        commitment: podle.commitment(),
+    };
+    let out = maker.handle("J5taker", fill, &chain, NOW);
+    let session = taker.nacl.session(key_of(private(&out[0]).1)).unwrap();
+    let auth = Command::Encrypted {
+        name: "auth".into(),
+        ciphertext: session.encrypt(&podle.revelation()).unwrap(),
+    };
+    let out = maker.handle("J5taker", auth, &chain, NOW + 4 * 60 + 15);
+    assert_eq!(out.first().map(|line| private(line).0), Some("ioauth"));
 }
 
 #[test]
