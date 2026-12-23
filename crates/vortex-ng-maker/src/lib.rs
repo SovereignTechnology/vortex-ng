@@ -174,7 +174,8 @@ struct Authed {
 enum Stage {
     Filled(Filled),
     Authed(Box<Authed>),
-    Signed(Txid),
+    /// The transaction we signed, and our coins in it.
+    Signed(Txid, Vec<OutPoint>),
 }
 
 impl Stage {
@@ -752,7 +753,7 @@ impl Maker {
             _ if !open => 0,
             Stage::Filled(_) => 1,
             Stage::Authed(_) => 2,
-            Stage::Signed(_) => 3,
+            Stage::Signed(..) => 3,
         }
     }
 
@@ -893,10 +894,22 @@ impl Maker {
         ])
     }
 
-    /// Confirmed UTXOs per mixdepth that no other user of the wallet holds, largest first, with each
-    /// mixdepth's total.
+    /// Our coins in rounds still open: each was shown to its taker, who may already have the signature that
+    /// spends it.
+    fn in_open_rounds(&self) -> HashSet<OutPoint> {
+        let coins = |stage: &Stage| match stage {
+            Stage::Filled(_) => Vec::new(),
+            Stage::Authed(authed) => authed.our_utxos.keys().copied().collect(),
+            Stage::Signed(_, coins) => coins.clone(),
+        };
+        self.sessions.values().flat_map(coins).collect()
+    }
+
+    /// Confirmed UTXOs per mixdepth that no other user of the wallet holds and that are not in `taken`,
+    /// largest first, with each mixdepth's total.
     fn confirmed(
         &self,
+        taken: &HashSet<OutPoint>,
     ) -> Result<Vec<(u64, u32, Vec<vortex_ng_wallet::bdk_wallet::LocalOutput>)>, MakerError> {
         let held = self.held_elsewhere()?;
         let mut all = Vec::new();
@@ -906,7 +919,11 @@ impl Maker {
                 .utxos(m)
                 .map_err(|e| MakerError::Internal(e.to_string()))?
                 .into_iter()
-                .filter(|u| u.chain_position.is_confirmed() && !held.contains(&u.outpoint))
+                .filter(|u| {
+                    u.chain_position.is_confirmed()
+                        && !held.contains(&u.outpoint)
+                        && !taken.contains(&u.outpoint)
+                })
                 .collect();
             utxos.sort_by_key(|u| std::cmp::Reverse(u.txout.value));
             let total = utxos.iter().map(|u| u.txout.value.to_sat()).sum();
@@ -917,10 +934,11 @@ impl Maker {
 
     /// The most one round can draw on: the largest confirmed total of any one mixdepth (a round spends
     /// from a single mixdepth), less coins another user of the wallet holds. What the wallet knows, without
-    /// asking the node.
+    /// asking the node. Coins of our own open rounds count: offers that follow this must not show everyone
+    /// when a round begins.
     pub fn liquidity(&self) -> Result<u64, MakerError> {
         Ok(self
-            .confirmed()?
+            .confirmed(&HashSet::new())?
             .into_iter()
             .map(|(total, _, _)| total)
             .max()
@@ -938,7 +956,11 @@ impl Maker {
     }
 
     /// Pick confirmed UTXOs that cover `needed` from one mixdepth: the mixdepth with the most confirmed
-    /// value first, its largest UTXOs first.
+    /// value first, its largest UTXOs first. Always at least one, also when the fee pays for the whole round:
+    /// its key signs the `!ioauth`.
+    ///
+    /// The coins of another open round are left out, as in joinmarket-ng: only one of the two transactions
+    /// could confirm.
     ///
     /// A UTXO the node no longer has unspent (mempool included) is passed over. The wallet learns of a
     /// spend only when its block arrives, so a maker that has just signed a round would otherwise put the
@@ -949,8 +971,9 @@ impl Maker {
         needed: u64,
         chain: &impl Chain,
     ) -> Result<(u32, Vec<vortex_ng_wallet::bdk_wallet::LocalOutput>), MakerError> {
+        let needed = needed.max(1);
         let mut ranked: Vec<_> = self
-            .confirmed()?
+            .confirmed(&self.in_open_rounds())?
             .into_iter()
             .filter(|(total, _, _)| *total >= needed)
             .collect();
@@ -1068,8 +1091,9 @@ impl Maker {
                 body,
             });
         }
+        let coins = authed.our_utxos.into_keys().collect();
         self.sessions
-            .insert(from.to_string(), Stage::Signed(tx.compute_txid()));
+            .insert(from.to_string(), Stage::Signed(tx.compute_txid(), coins));
         Ok(out)
     }
 
@@ -1093,7 +1117,7 @@ impl Maker {
 
     /// Whether `tx` is the transaction we signed for `from` (a `!push` request may be honoured).
     pub fn push_allowed(&self, from: &str, tx: &Transaction) -> bool {
-        matches!(self.sessions.get(from), Some(Stage::Signed(txid)) if *txid == tx.compute_txid())
+        matches!(self.sessions.get(from), Some(Stage::Signed(txid, _)) if *txid == tx.compute_txid())
     }
 
     /// The maker's pit.
