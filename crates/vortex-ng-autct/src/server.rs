@@ -6,7 +6,9 @@
 //! server keeps its key images on disk, which is what stops a UTXO proving twice across a restart; they are
 //! never cleared here.
 
-use std::net::{SocketAddr, TcpListener, TcpStream};
+#[cfg(test)]
+use std::net::TcpListener;
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
