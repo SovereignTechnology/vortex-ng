@@ -408,9 +408,9 @@ mod tests {
             wallet: wallet.clone(),
         });
         let (mut ours, served) = connect(&strange, &example());
-        assert!(served.join().unwrap().is_ok());
         // Closed with the request unread, which can show as an error here.
         assert_eq!(ours.read(&mut [0]).unwrap_or(0), 0);
+        assert!(served.join().unwrap().is_ok());
         assert_eq!(desk.journal.get(&intent().id), None);
         done(&wallet);
     }

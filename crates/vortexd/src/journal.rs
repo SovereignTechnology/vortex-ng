@@ -852,24 +852,23 @@ pub(crate) mod tests {
         drop(stuck_too);
 
         // No round starts before all of it is settled: that of the first would be next.
-        std::thread::scope(|scope| {
-            let (tell, next) = std::sync::mpsc::channel();
-            let journal = &journal;
-            scope.spawn(move || tell.send(journal.next_to_run().intent.id).unwrap());
-            let quiet = Duration::from_millis(200);
-            assert!(next.recv_timeout(quiet).is_err());
-            journal.settle(&second).unwrap();
-            assert_eq!(told(journal, &second).0["state"], "accepted");
-            assert!(next.recv_timeout(quiet).is_err());
-            // The disk has the change that failed: it goes from there.
-            let path = journal.path(&id);
-            let mut changed = before.clone().unwrap();
-            fail(&mut changed);
-            std::fs::write(&path, changed.to_json().to_string()).unwrap();
-            drop(stuck);
-            journal.settle(&id).unwrap();
-            assert_eq!(next.recv().unwrap(), id);
-        });
+        let journal = Arc::new(journal);
+        let (tell, next) = std::sync::mpsc::channel();
+        let runs = Arc::clone(&journal);
+        let round = std::thread::spawn(move || tell.send(runs.next_to_run().intent.id).unwrap());
+        let quiet = Duration::from_millis(200);
+        assert!(next.recv_timeout(quiet).is_err());
+        journal.settle(&second).unwrap();
+        assert_eq!(told(&journal, &second).0["state"], "accepted");
+        assert!(next.recv_timeout(quiet).is_err());
+        // The disk has the change that failed: it goes from there.
+        let mut changed = before.clone().unwrap();
+        fail(&mut changed);
+        std::fs::write(journal.path(&id), changed.to_json().to_string()).unwrap();
+        drop(stuck);
+        journal.settle(&id).unwrap();
+        assert_eq!(next.recv_timeout(Duration::from_secs(20)).unwrap(), id);
+        round.join().unwrap();
         assert_eq!(told(&journal, &id).0["state"], "accepted");
         assert!(journal.unsure().is_empty());
         drop(journal);
