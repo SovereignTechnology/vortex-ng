@@ -842,7 +842,6 @@ impl Maker {
         self.used_commitments.insert_verified(filled.commitment);
         self.rewrite_if_wanted();
         let commitment_hex = filled.commitment.to_lower_hex_string();
-        self.end_rounds_of(&outpoint);
 
         let cjfee = filled
             .offer
@@ -850,7 +849,7 @@ impl Maker {
             .ok_or(MakerError::Offer("amount out of range"))?;
         let needed =
             (filled.amount + filled.offer.txfee + MAKER_CHANGE_THRESHOLD_SAT).saturating_sub(cjfee);
-        let (mixdepth, selected) = self.select(needed, chain)?;
+        let (mixdepth, selected) = self.select(needed, &outpoint, chain)?;
         // Held for the session's lifetime before they are shown: another user of the wallet that holds one
         // meanwhile wins it, and this round is refused.
         if let Some(claims) = &self.claims {
@@ -911,29 +910,23 @@ impl Maker {
         ])
     }
 
-    /// Forget the open round of the taker who proved `coin`: it is back for another one, usually because that
-    /// one failed. Only the owner of `coin` can prove it again. Our coins of that round are free for this one,
-    /// so the taker sees the same coins again, not more of them.
-    fn end_rounds_of(&mut self, coin: &OutPoint) {
-        let started = &mut self.started;
-        self.sessions.retain(|nick, stage| {
-            let ends = stage.taker_coin() == Some(coin);
-            if ends {
-                started.remove(nick);
-            }
-            !ends
-        });
-    }
-
-    /// Our coins in rounds still open: each was shown to its taker, who may already have the signature that
-    /// spends it.
-    fn in_open_rounds(&self) -> HashSet<OutPoint> {
+    /// Our coins in the open rounds of other takers than the one who proved `taker_coin`: each was shown to
+    /// its taker, who may already have the signature that spends it.
+    ///
+    /// A taker that is back under a new nick, usually because its last round failed, is shown the same coins
+    /// again, not more of them. Its earlier round stays open all the same: the proof may be an old one of that
+    /// taker, replayed by a maker it was shown to, while the round open here is the live one.
+    fn in_rounds_of_others(&self, taker_coin: &OutPoint) -> HashSet<OutPoint> {
         let coins = |stage: &Stage| match stage {
             Stage::Filled(_) => Vec::new(),
             Stage::Authed(authed) => authed.our_utxos.keys().copied().collect(),
             Stage::Signed { coins, .. } => coins.clone(),
         };
-        self.sessions.values().flat_map(coins).collect()
+        self.sessions
+            .values()
+            .filter(|stage| stage.taker_coin() != Some(taker_coin))
+            .flat_map(coins)
+            .collect()
     }
 
     /// Confirmed UTXOs per mixdepth that no other user of the wallet holds and that are not in `taken`,
@@ -990,8 +983,9 @@ impl Maker {
     /// value first, its largest UTXOs first. Always at least one, also when the fee pays for the whole round:
     /// its key signs the `!ioauth`.
     ///
-    /// The coins of another open round are left out, as in joinmarket-ng: only one of the two transactions
-    /// could confirm.
+    /// The coins in the open round of another taker are left out, as in joinmarket-ng: only one of the two
+    /// transactions could confirm. The price, there too: whoever proves several coins of their own can see as
+    /// many of ours, and keep them from other takers until those rounds are past their time.
     ///
     /// A UTXO the node no longer has unspent (mempool included) is passed over. The wallet learns of a
     /// spend only when its block arrives, so a maker that has just signed a round would otherwise put the
@@ -1000,11 +994,12 @@ impl Maker {
     fn select(
         &self,
         needed: u64,
+        taker_coin: &OutPoint,
         chain: &impl Chain,
     ) -> Result<(u32, Vec<vortex_ng_wallet::bdk_wallet::LocalOutput>), MakerError> {
         let needed = needed.max(1);
         let mut ranked: Vec<_> = self
-            .confirmed(&self.in_open_rounds())?
+            .confirmed(&self.in_rounds_of_others(taker_coin))?
             .into_iter()
             .filter(|(total, _, _)| *total >= needed)
             .collect();
