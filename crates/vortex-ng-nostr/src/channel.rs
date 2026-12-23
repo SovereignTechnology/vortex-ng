@@ -67,6 +67,10 @@ impl Channel for NickClient {
         true
     }
 
+    fn beyond_regtest(&self) -> bool {
+        true
+    }
+
     async fn listen(&self, offers: bool, public: bool) -> Result<(), ChannelError> {
         self.subscribe(unix_now().saturating_sub(60), offers, public)
             .await?;

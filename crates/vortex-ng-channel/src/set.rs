@@ -84,6 +84,8 @@ pub trait DynChannel: Send + Sync {
     fn erased_authenticates(&self, route: &AnyRoute) -> bool;
     /// [`Channel::first_hand`]; `false` for a route of another channel.
     fn erased_first_hand(&self, route: &AnyRoute) -> bool;
+    /// [`Channel::beyond_regtest`].
+    fn erased_beyond_regtest(&self) -> bool;
     /// [`Channel::listen`].
     fn erased_listen(&self, offers: bool, public: bool) -> BoxFuture<'_, Result<(), ChannelError>>;
     /// [`Channel::send_private`].
@@ -132,6 +134,10 @@ impl<C: Channel> DynChannel for C {
             .0
             .downcast_ref::<C::Route>()
             .is_some_and(|route| Channel::authenticates(self, route))
+    }
+
+    fn erased_beyond_regtest(&self) -> bool {
+        Channel::beyond_regtest(self)
     }
 
     fn erased_first_hand(&self, route: &AnyRoute) -> bool {
@@ -345,6 +351,11 @@ impl Channel for ChannelSet {
             .is_some_and(|c| c.erased_authenticates(&route.route))
     }
 
+    /// Only when every channel of the set may.
+    fn beyond_regtest(&self) -> bool {
+        self.channels.iter().all(|c| c.erased_beyond_regtest())
+    }
+
     fn first_hand(&self, route: &SetRoute) -> bool {
         self.channels
             .get(route.channel)
@@ -505,6 +516,14 @@ mod tests {
             }
             _ => None,
         }
+    }
+
+    #[test]
+    fn a_set_leaves_regtest_only_when_every_channel_in_it_may() {
+        let may = |allowed| two(["J5a", "J5b"], allowed).0.beyond_regtest();
+        assert!(may([true, true]));
+        assert!(!may([true, false]));
+        assert!(!may([false, true]));
     }
 
     #[tokio::test]
