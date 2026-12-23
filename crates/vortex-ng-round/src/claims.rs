@@ -388,6 +388,38 @@ mod tests {
     }
 
     #[test]
+    fn a_hold_is_not_cut_short_by_a_later_one() {
+        let (dir, wallet) = wallet_in_new_dir("longest");
+        let claims = Claims::open(&wallet).unwrap();
+        let now = unix_now();
+        // A maker has signed for the first coin's round, and then shows its taker the coin again.
+        assert!(claims.hold_until(&[coin(1)], now + 600).unwrap());
+        assert!(claims.hold_until(&[coin(1), coin(2)], now + 300).unwrap());
+        // It signs for the second one too: that hold gets longer.
+        assert!(claims.hold_until(&[coin(2)], now + 900).unwrap());
+        let text = std::fs::read_to_string(dir.join("wallet.json.claims")).unwrap();
+        let ends: Vec<_> = text
+            .lines()
+            .map(|line| {
+                let fields: Vec<&str> = line.split(' ').collect();
+                (fields[1].to_string(), fields[3].parse::<u64>().unwrap())
+            })
+            .collect();
+        assert_eq!(
+            ends,
+            vec![
+                (coin(1).to_string(), now + 600),
+                (coin(2).to_string(), now + 900)
+            ]
+        );
+        // Letting go ends it at once all the same.
+        claims.release(&[coin(1)]).unwrap();
+        let other = Claims::open(&wallet).unwrap();
+        assert_eq!(other.held_by_others().unwrap(), HashSet::from([coin(2)]));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn an_address_is_handed_out_once_across_commands_and_runs() {
         let (dir, wallet) = wallet_in_new_dir("addresses");
         // Each process derives the wallet anew, so both would start at the same index.

@@ -1605,15 +1605,15 @@ fn the_keeper_is_rewritten_from_what_is_remembered_when_it_asks() {
     assert_eq!(keeper.kept().len(), 3);
 }
 
-/// Claims in memory, shared with the test: coins held by another user of the wallet, those held for the
-/// maker, and the highest address index handed out on each chain (mixdepth, change).
+/// Claims in memory, shared with the test: coins held by another user of the wallet, each hold taken for the
+/// maker with its seconds, and the highest address index handed out on each chain (mixdepth, change).
 #[derive(Clone, Default)]
 struct MemoryClaims(std::sync::Arc<std::sync::Mutex<ClaimsState>>);
 
 #[derive(Default)]
 struct ClaimsState {
     elsewhere: HashSet<OutPoint>,
-    ours: Vec<OutPoint>,
+    ours: Vec<(OutPoint, u64)>,
     issued: HashMap<(u32, bool), u32>,
 }
 
@@ -1622,12 +1622,12 @@ impl WalletClaims for MemoryClaims {
         Ok(self.0.lock().unwrap().elsewhere.clone())
     }
 
-    fn hold(&self, coins: &[OutPoint], _seconds: u64) -> Result<bool, String> {
+    fn hold(&self, coins: &[OutPoint], seconds: u64) -> Result<bool, String> {
         let mut state = self.0.lock().unwrap();
         if coins.iter().any(|c| state.elsewhere.contains(c)) {
             return Ok(false);
         }
-        state.ours.extend_from_slice(coins);
+        state.ours.extend(coins.iter().map(|coin| (*coin, seconds)));
         Ok(true)
     }
 
@@ -1678,7 +1678,43 @@ fn a_coin_held_by_another_user_of_the_wallet_is_never_offered_or_spent() {
     // A round the other coin covers goes ahead without it; the coins shown are now held for the maker.
     let ioauth = auth_round(&mut maker, &taker, &chain, 200_000).expect("an !ioauth");
     assert!(!ioauth.utxos.contains(&big));
-    assert_eq!(claims.0.lock().unwrap().ours, ioauth.utxos);
+    let held = claims.0.lock().unwrap().ours.clone();
+    assert_eq!(held, vec![(ioauth.utxos[0], SESSION_TTL)]);
+}
+
+/// The taker can send what we signed for as long as we keep its coins from other takers. The wallet's other users,
+/// and this maker once restarted, know that only from the claims.
+#[test]
+fn a_signed_rounds_coin_is_held_for_the_wallets_other_users_too() {
+    let (taker, chain) = new_taker();
+    let claims = MemoryClaims::default();
+    let mut maker = funded_maker();
+    maker.share_wallet(Box::new(claims.clone()));
+    let (session, ioauth) =
+        open_round(&mut maker, "J5one", &taker, &chain, 400_000, NOW).expect("an !ioauth");
+    let coin = ioauth.utxos[0];
+    let change = 500_000 - 400_000 - 100 + 400;
+    let tx = tx_for(&session, &ioauth, &taker, 400_000, change);
+    assert_eq!(private(&maker.handle("J5one", tx, &chain, NOW)[0]).0, "sig");
+    let held = claims.0.lock().unwrap().ours.clone();
+    assert_eq!(held, vec![(coin, SESSION_TTL), (coin, SIGNED_HOLD)]);
+}
+
+/// Another user of the wallet has the coin by now, as when the claims file was replaced during the round.
+#[test]
+fn nothing_is_signed_for_a_coin_that_can_no_longer_be_held() {
+    let (taker, chain) = new_taker();
+    let claims = MemoryClaims::default();
+    let mut maker = funded_maker();
+    maker.share_wallet(Box::new(claims.clone()));
+    let (session, ioauth) =
+        open_round(&mut maker, "J5one", &taker, &chain, 400_000, NOW).expect("an !ioauth");
+    let change = 500_000 - 400_000 - 100 + 400;
+    let tx = tx_for(&session, &ioauth, &taker, 400_000, change);
+    claims.0.lock().unwrap().elsewhere.insert(ioauth.utxos[0]);
+    let out = maker.handle("J5one", tx, &chain, NOW);
+    let sent: Vec<_> = out.iter().map(|line| private(line).0.to_string()).collect();
+    assert_eq!(sent, vec!["error"]);
 }
 
 #[test]
