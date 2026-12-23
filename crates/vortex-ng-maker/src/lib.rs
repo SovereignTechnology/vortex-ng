@@ -106,8 +106,8 @@ pub trait CommitmentKeeper: Send {
 pub trait WalletClaims: Send {
     /// The coins held by someone else now.
     fn held_elsewhere(&self) -> Result<HashSet<OutPoint>, String>;
-    /// Hold `coins` for this maker for `seconds`. `Ok(false)`, and nothing held, if one of them is held
-    /// elsewhere already.
+    /// Hold `coins` for this maker for `seconds`, or for longer if it holds them for longer already. `Ok(false)`,
+    /// and nothing held, if one of them is held elsewhere already.
     fn hold(&self, coins: &[OutPoint], seconds: u64) -> Result<bool, String>;
     /// The next address of `wallet`'s mixdepth `mixdepth` (its change chain when `change`) that no other user
     /// of the wallet has been given, now taken for good: `wallet` is moved past what others took.
@@ -867,15 +867,8 @@ impl Maker {
         let (mixdepth, selected) = self.select(needed, &outpoint, chain)?;
         // Held for the session's lifetime before they are shown: another user of the wallet that holds one
         // meanwhile wins it, and this round is refused.
-        if let Some(claims) = &self.claims {
-            let coins: Vec<OutPoint> = selected.iter().map(|u| u.outpoint).collect();
-            if !claims
-                .hold(&coins, SESSION_TTL)
-                .map_err(MakerError::Internal)?
-            {
-                return Err(MakerError::Liquidity);
-            }
-        }
+        let coins: Vec<OutPoint> = selected.iter().map(|u| u.outpoint).collect();
+        self.hold(&coins, SESSION_TTL)?;
         let cj = self.fresh_address((mixdepth + 1) % MIXDEPTHS, false)?;
         let change = self.fresh_address(mixdepth, true)?;
         let keys = self
@@ -1063,6 +1056,18 @@ impl Maker {
         Err(MakerError::Liquidity)
     }
 
+    /// Hold `coins` for this maker among the wallet's other users for `seconds`, or fail if one of them has one.
+    fn hold(&self, coins: &[OutPoint], seconds: u64) -> Result<(), MakerError> {
+        let Some(claims) = &self.claims else {
+            return Ok(());
+        };
+        if claims.hold(coins, seconds).map_err(MakerError::Internal)? {
+            Ok(())
+        } else {
+            Err(MakerError::Liquidity)
+        }
+    }
+
     fn on_tx(
         &mut self,
         from: &str,
@@ -1161,13 +1166,16 @@ impl Maker {
                 body,
             });
         }
-        // From here on the taker can send the transaction, with or without us.
-        for coin in authed.our_utxos.keys() {
+        // Once the signatures are out, the taker can send the transaction, with or without us. So its coins stay
+        // held for the wallet's other users too, and for this maker should it start again.
+        let coins: Vec<OutPoint> = authed.our_utxos.keys().copied().collect();
+        self.hold(&coins, SIGNED_HOLD)?;
+        for coin in coins {
             let round = SignedFor {
                 taker_coin: spends_proved_coin.then_some(authed.taker_coin),
                 until: now.saturating_add(SIGNED_HOLD),
             };
-            self.signed.insert(*coin, round);
+            self.signed.insert(coin, round);
         }
         self.sessions
             .insert(from.to_string(), Stage::Signed(tx.compute_txid()));

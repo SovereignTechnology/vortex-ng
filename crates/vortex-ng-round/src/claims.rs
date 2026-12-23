@@ -207,7 +207,8 @@ impl Claims {
         Ok(result)
     }
 
-    /// Hold `coins` until `until` (unix time) for this process, unless another holds one of them now.
+    /// Hold `coins` until `until` (unix time) for this process, unless another holds one of them now. A hold this
+    /// process has already is never cut short: [`Claims::release`] ends one early.
     pub fn hold_until(&self, coins: &[OutPoint], until: u64) -> Result<bool, String> {
         let holder = self.holder.clone();
         self.with_lock(true, |state, now| {
@@ -215,12 +216,16 @@ impl Claims {
             if coins.iter().any(|coin| elsewhere.contains(coin)) {
                 return (false, false);
             }
-            state
-                .coins
-                .retain(|(coin, who, _)| !(who == &holder && coins.contains(coin)));
-            state
-                .coins
-                .extend(coins.iter().map(|coin| (*coin, holder.clone(), until)));
+            for coin in coins {
+                let own = state
+                    .coins
+                    .iter_mut()
+                    .find(|(held, who, _)| held == coin && *who == holder);
+                match own {
+                    Some((_, _, end)) => *end = until.max(*end),
+                    None => state.coins.push((*coin, holder.clone(), until)),
+                }
+            }
             (true, true)
         })
     }
