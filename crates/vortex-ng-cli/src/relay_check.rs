@@ -1,9 +1,10 @@
 //! `vortex-ng relay-check`: the Nostr draft's relay conformance check against each relay named, all at once.
 
 use vortex_ng_nostr::conformance::{CHECK_NETWORK, Outcome, Timing, check_relays};
+use vortex_ng_round::round::runtime;
 
 use crate::Failure;
-use crate::market::{relays, runtime};
+use crate::market::relays;
 use crate::tor::Way;
 use crate::wallet::{failed, parse};
 

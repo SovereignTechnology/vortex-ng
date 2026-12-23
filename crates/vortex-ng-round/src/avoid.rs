@@ -26,14 +26,14 @@ use vortex_ng_node::{Avoid, UsedMaker};
 use vortex_ng_nostr::client::unix_now;
 
 /// How long a maker stays left out after a round it took part in.
-pub(crate) const AVOID_FOR_SECS: u64 = 7 * 24 * 3600;
+pub const AVOID_FOR_SECS: u64 = 7 * 24 * 3600;
 /// An avoid file this large is not one this program wrote.
 const MAX_BYTES: u64 = 4 * 1024 * 1024;
 /// The longest nick taken: JoinMarket nicks are 16 characters, with room for other implementations.
 const MAX_NICK: usize = 64;
 
 /// The avoid file of one wallet.
-pub(crate) struct AvoidLog {
+pub struct AvoidLog {
     path: PathBuf,
 }
 
@@ -110,7 +110,7 @@ impl State {
 
 impl AvoidLog {
     /// The avoid file of the wallet file `wallet`. Nothing is created until a round is recorded.
-    pub(crate) fn open(wallet: &Path) -> Result<AvoidLog, String> {
+    pub fn open(wallet: &Path) -> Result<AvoidLog, String> {
         let mut path = wallet.as_os_str().to_owned();
         path.push(".avoid");
         let log = AvoidLog {
@@ -167,13 +167,13 @@ impl AvoidLog {
     }
 
     /// The makers to leave out now.
-    pub(crate) fn current(&self) -> Result<Avoid, String> {
+    pub fn current(&self) -> Result<Avoid, String> {
         self.with_lock(false, |state, now| (state.current(now), false))
     }
 
     /// Leave out the makers of a round, and the bonds they showed, until `until`. A nick this file cannot keep
     /// does not keep the others, or any bond, out of it: they are written, then that nick is the error.
-    pub(crate) fn record(&self, used: &[UsedMaker], until: u64) -> Result<(), String> {
+    pub fn record(&self, used: &[UsedMaker], until: u64) -> Result<(), String> {
         let refused = self.with_lock(true, |state, _| {
             let mut refused = 0;
             for maker in used {

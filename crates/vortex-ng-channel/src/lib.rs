@@ -211,6 +211,12 @@ pub trait Channel: Send + Sync {
         self.authenticates(route)
     }
 
+    /// Whether this channel may carry a round on another network than regtest. In this pre-release only Nostr may
+    /// (ADR 0007), so a channel that does not say otherwise may not.
+    fn beyond_regtest(&self) -> bool {
+        false
+    }
+
     /// Start receiving private messages, and also offers and public messages as asked.
     fn listen(
         &self,
