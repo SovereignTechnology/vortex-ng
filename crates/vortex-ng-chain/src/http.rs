@@ -48,14 +48,57 @@ pub(crate) struct Http {
     addresses: Vec<SocketAddr>,
     /// What every request begins with, up to the length of its body. The login is in it.
     head: String,
+    /// How long making a connection may take, and then each call on it.
     timeout: Duration,
     terms: Arc<Mutex<Terms>>,
     /// The connection the last call left open.
     open: Mutex<Option<Connection>>,
 }
 
+/// The socket of a connection. A call has `limit` to be sent and answered in full, however slowly the answer comes in.
+struct Socket {
+    stream: TcpStream,
+    limit: Duration,
+    /// When the call that is on it now has to be over.
+    until: Instant,
+}
+
+impl Socket {
+    /// A call goes out on it now.
+    fn begin(&mut self) {
+        self.until = Instant::now() + self.limit;
+    }
+
+    /// How long the call that is on it may still take.
+    fn left(&self) -> std::io::Result<Duration> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(ErrorKind::TimedOut.into());
+        }
+        Ok(left)
+    }
+}
+
+impl Read for Socket {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        self.stream.set_read_timeout(Some(self.left()?))?;
+        self.stream.read(buffer)
+    }
+}
+
+impl Write for Socket {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.stream.set_write_timeout(Some(self.left()?))?;
+        self.stream.write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.stream.flush()
+    }
+}
+
 struct Connection {
-    stream: BufReader<TcpStream>,
+    stream: BufReader<Socket>,
     /// When it last carried an answer.
     used: Instant,
     /// Whether the node leaves it open after that answer.
@@ -134,13 +177,14 @@ impl Http {
                     continue;
                 }
             };
-            stream
-                .set_read_timeout(Some(self.timeout))
-                .and_then(|()| stream.set_write_timeout(Some(self.timeout)))
-                .map_err(lost)?;
+            let now = Instant::now();
             return Ok(Connection {
-                stream: BufReader::new(stream),
-                used: Instant::now(),
+                stream: BufReader::new(Socket {
+                    stream,
+                    limit: self.timeout,
+                    until: now,
+                }),
+                used: now,
                 stays: true,
                 network: None,
             });
@@ -221,7 +265,7 @@ impl Connection {
     /// Whether the next call may go over it: used a moment ago, not closed by the node, and with nothing on it that
     /// nobody asked for.
     fn is_quiet(&self) -> bool {
-        let socket = self.stream.get_ref();
+        let socket = &self.stream.get_ref().stream;
         let nothing_there = || {
             let looked = socket.set_nonblocking(true).map(|()| socket.peek(&mut [0]));
             let nothing = matches!(looked, Ok(Err(e)) if e.kind() == ErrorKind::WouldBlock);
@@ -235,7 +279,9 @@ impl Connection {
         let body = serde_json::to_vec(request).map_err(|_| ChainError::Parse("params"))?;
         let mut bytes = format!("{head}{}\r\n\r\n", body.len()).into_bytes();
         bytes.extend(body);
-        self.stream.get_mut().write_all(&bytes).map_err(lost)?;
+        let socket = self.stream.get_mut();
+        socket.begin();
+        socket.write_all(&bytes).map_err(lost)?;
         let answer = read_answer(&mut self.stream)?;
         self.used = Instant::now();
         self.stays = answer.stays;
@@ -781,6 +827,28 @@ mod tests {
             // Each on a connection of its own: an answer that comes late is not the next call's.
             open.push(listener.accept().unwrap());
         }
+    }
+
+    #[test]
+    fn an_answer_that_trickles_in_is_not_waited_for_without_end() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            let mut stream = BufReader::new(listener.accept().unwrap().0);
+            read_call(&mut stream).unwrap();
+            let whole = json!({"result": null, "error": null, "id": 1}).to_string();
+            // No byte is long in coming, but all of them together are.
+            for byte in http(200, "", &whole) {
+                std::thread::sleep(Duration::from_millis(20));
+                if stream.get_mut().write_all(&[byte]).is_err() {
+                    break;
+                }
+            }
+        });
+        let login = Auth::UserPass("user".into(), String::new());
+        let chain = CoreRpc::new(&url, &login, Duration::from_millis(500)).unwrap();
+        let late = ChainError::Transport("no answer in time".into());
+        assert_eq!(look(&chain), Err(late));
     }
 
     /// What becomes of a call that gets `answer`.
