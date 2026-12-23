@@ -8,6 +8,7 @@
 mod http;
 
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use jsonrpc::Client;
@@ -18,7 +19,7 @@ use vortex_ng_core::bitcoin::{
     Amount, Block, BlockHash, FeeRate, Network, OutPoint, ScriptBuf, Transaction, Txid,
 };
 
-use crate::http::{Http, Required, locked};
+use crate::http::{Http, Terms, locked};
 
 /// Core's RPC error code for an unknown transaction or block (`RPC_INVALID_ADDRESS_OR_KEY`).
 pub const RPC_NOT_FOUND: i32 = -5;
@@ -28,7 +29,9 @@ pub const RPC_ALREADY_IN_CHAIN: i32 = -27;
 /// Why a chain call failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ChainError {
-    /// The node could not be reached or the HTTP exchange failed.
+    /// Nothing was sent, or no more than the question for the node's network: the node has not got the call.
+    NotSent(String),
+    /// The call was sent, and no answer to it came back that can be read. The node may have done what it asks.
     Transport(String),
     /// The node answered with an RPC error.
     Rpc {
@@ -51,7 +54,9 @@ pub enum ChainError {
 impl std::fmt::Display for ChainError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ChainError::Transport(e) => write!(f, "chain backend unreachable: {e}"),
+            ChainError::NotSent(e) | ChainError::Transport(e) => {
+                write!(f, "chain backend unreachable: {e}")
+            }
             ChainError::Rpc { code, message } => write!(f, "chain backend error {code}: {message}"),
             ChainError::Parse(what) => write!(f, "unexpected chain backend answer: {what}"),
             ChainError::OtherNetwork { on, wanted } => write!(
@@ -136,10 +141,10 @@ fn chain_error(e: jsonrpc::Error) -> ChainError {
 }
 
 /// A Core-compatible JSON-RPC node. Each call is sent to it once: one that gets no answer fails, and may have been
-/// carried out all the same.
+/// carried out all the same ([`ChainError::Transport`]).
 pub struct CoreRpc {
     client: Client,
-    required: Required,
+    terms: Arc<Mutex<Terms>>,
 }
 
 impl std::fmt::Debug for CoreRpc {
@@ -155,19 +160,20 @@ impl CoreRpc {
             Auth::UserPass(user, pass) => format!("{user}:{pass}"),
             Auth::CookieFile(path) => read_cookie(path)?,
         };
-        let required = Required::default();
-        let http = Http::new(url, &login, timeout, Required::clone(&required))?;
+        let terms = Arc::default();
+        let http = Http::new(url, &login, timeout, Arc::clone(&terms))?;
         Ok(CoreRpc {
             client: Client::with_transport(http),
-            required,
+            terms,
         })
     }
 
-    /// Use another transport (tests). It is asked for its network by [`CoreRpc::require`] only, not again later.
+    /// Use another transport (tests). It is asked for its network by [`CoreRpc::require`] only, not again later, and
+    /// knows nothing of [`CoreRpc::at_once`].
     pub fn with_transport<T: jsonrpc::Transport>(transport: T) -> CoreRpc {
         CoreRpc {
             client: Client::with_transport(transport),
-            required: Required::default(),
+            terms: Arc::default(),
         }
     }
 
@@ -180,10 +186,9 @@ impl CoreRpc {
 
     /// Ask only a node on `network` from here on, and have this one say now that it is. A node that is restarted may
     /// come back as another, so every new connection begins with that question, and carries nothing else when the
-    /// answer is wrong ([`ChainError::OtherNetwork`]). A node that closes each connection after one answer, as neither
-    /// Bitcoin Core nor rbitcoin does, is asked on the connection right before the call's.
+    /// answer is wrong ([`ChainError::OtherNetwork`]).
     pub fn require(&self, network: Network) -> Result<(), ChainError> {
-        *locked(&self.required) = Some(network);
+        locked(&self.terms).network = Some(network);
         let on = self.network()?;
         if on != network {
             return Err(ChainError::OtherNetwork {
@@ -192,6 +197,18 @@ impl CoreRpc {
             });
         }
         Ok(())
+    }
+
+    /// Let the call that `ask` makes go out at once, on the connection the last call left open, or not at all
+    /// ([`ChainError::NotSent`]). For a call that must not go out late, since a new connection may take as long as the
+    /// time limit, and so may the node's word on its network: call [`CoreRpc::require`], which waits for both, then
+    /// look at the clock, and then ask with this. One call only: a second would go out after the wait for the first
+    /// one's answer.
+    pub fn at_once<T>(&mut self, ask: impl FnOnce(&CoreRpc) -> T) -> T {
+        locked(&self.terms).at_once = true;
+        let answer = ask(self);
+        locked(&self.terms).at_once = false;
+        answer
     }
 
     /// The node's network, from `getblockchaininfo`.
@@ -370,7 +387,7 @@ impl ChainLookup for CoreRpc {
 /// Read a `.cookie` file (`user:password`), trimming the trailing newline.
 fn read_cookie(path: &Path) -> Result<String, ChainError> {
     let cookie = std::fs::read_to_string(path)
-        .map_err(|e| ChainError::Transport(format!("cookie file: {e}")))?;
+        .map_err(|e| ChainError::NotSent(format!("cookie file: {e}")))?;
     let cookie = cookie.trim_end().to_string();
     if !cookie.contains(':') {
         return Err(ChainError::Parse("cookie file"));

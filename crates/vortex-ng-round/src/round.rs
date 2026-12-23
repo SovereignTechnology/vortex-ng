@@ -149,7 +149,8 @@ fn warn(text: impl std::fmt::Display) {
 /// answer it gives is final. `log_in` is `None` when it cannot be reached yet: then the old login is tried on.
 /// Whichever login it is, the node has to say that it is on `network` each time before it is asked. One that does not
 /// say, or is on another, is waited for as if it were away. Nothing is asked once `ran_out` says so: what is asked may
-/// be a broadcast, and the coins are only held until then.
+/// be a broadcast, and the coins are only held until then. `ask` makes one call, so that its error tells what became of
+/// the question.
 ///
 /// `None` when the node surely did nothing with the question. [`ChainError::Transport`] when a try may have got there
 /// and no answer settles it. Any other error is the node's answer, and no earlier try was lost.
@@ -164,21 +165,21 @@ fn ask_through_restart<T>(
     let mut told = None;
     loop {
         let there = chain.require(network);
-        // Looked at only now, when the node has just answered: the question then goes out at once, on that connection,
-        // and it goes out once (`CoreRpc`). A node that closes each connection after one answer, as neither Bitcoin
-        // Core nor rbitcoin does, is connected to and asked for its network once more before it.
+        // Looked at only now, when the node has just answered: the question then goes out on that connection, with
+        // nothing left to wait for, or not at all.
         let over = ran_out();
         let away = match there {
             Err(e) => e,
             Ok(()) if over => return unanswered.map(Err),
-            Ok(()) => match ask(chain) {
+            Ok(()) => match chain.at_once(&ask) {
                 Err(e @ ChainError::Transport(_)) => {
                     unanswered = Some(e.clone());
                     e
                 }
-                // It does nothing yet when it is still starting, and has not been asked when it is on another network.
+                // It has not been asked, or does nothing yet since it is still starting.
                 Err(
-                    e @ (ChainError::OtherNetwork { .. }
+                    e @ (ChainError::NotSent(_)
+                    | ChainError::OtherNetwork { .. }
                     | ChainError::Rpc {
                         code: RPC_IN_WARMUP,
                         ..
@@ -1066,7 +1067,7 @@ mod tests {
 
     use super::*;
     use crate::mix::MixNode;
-    use crate::testing::{RestartingNode, silent};
+    use crate::testing::{CLOSES, RestartingNode, silent};
 
     #[test]
     fn a_round_leaves_regtest_only_on_channels_that_may() {
@@ -1516,13 +1517,14 @@ mod tests {
             on: Network::Signet,
             wanted: Network::Regtest,
         };
+        let not_sent = ChainError::NotSent("the connection to the node is gone".into());
         let lost = ChainError::Transport("no answer in time".into());
         // A lost answer is not forgotten, whatever the next try comes to.
         let refused = ChainError::Rpc {
             code: -25,
             message: "bad-txns-inputs-missingorspent".into(),
         };
-        for next in [&starting, &refused] {
+        for next in [&starting, &not_sent, &refused] {
             let asked = AtomicUsize::new(0);
             let sent = ask_through_restart(
                 &mut chain,
@@ -1540,7 +1542,12 @@ mod tests {
             );
             assert_eq!(asked.load(Ordering::SeqCst), 2);
         }
-        for (why, known) in [(starting, true), (elsewhere, true), (lost, false)] {
+        for (why, known) in [
+            (starting, true),
+            (elsewhere, true),
+            (not_sent, true),
+            (lost, false),
+        ] {
             let asked = AtomicUsize::new(0);
             let sent = ask_through_restart(
                 &mut chain,
@@ -1554,6 +1561,30 @@ mod tests {
             );
             assert_eq!(sent, (!known).then_some(Err(why)));
         }
+    }
+
+    #[test]
+    fn a_lost_broadcast_is_tried_until_a_node_settles_it() {
+        let node = RestartingNode::start(0, false);
+        let mut chain = node.mix_node(Duration::from_secs(20)).chain;
+        let txid = Txid::from_byte_array([7; 32]);
+        let asked = AtomicUsize::new(0);
+        // A try that was not sent settles nothing.
+        let sent = ask_through_restart(
+            &mut chain,
+            Network::Regtest,
+            || None,
+            || false,
+            |_| match asked.fetch_add(1, Ordering::SeqCst) {
+                0 => Err(ChainError::Transport("no answer in time".into())),
+                1 => Err(ChainError::NotSent(
+                    "the connection to the node is gone".into(),
+                )),
+                _ => Ok(txid),
+            },
+        );
+        assert_eq!(sent, Some(Ok(txid)));
+        assert_eq!(asked.load(Ordering::SeqCst), 3);
     }
 
     fn an_empty_transaction() -> Transaction {
@@ -1593,21 +1624,35 @@ mod tests {
     fn a_broadcast_without_an_answer_is_not_sent_again_past_its_time() {
         let tx = an_empty_transaction();
         let broadcast = |chain: &CoreRpc| chain.broadcast(&tx);
-        // The node takes it and hangs up without a word, and its time is over by then.
-        let (mut chain, calls) = silent();
-        let ran_out = || calls.taken.load(Ordering::SeqCst) > 0;
-        let sent = ask_through_restart(&mut chain, Network::Regtest, || None, ran_out, broadcast);
-        // It may be out, so this is not "it was never asked".
-        assert!(
-            matches!(sent, Some(Err(ChainError::Transport(_)))),
-            "{sent:?}"
-        );
-        assert_eq!(calls.taken.load(Ordering::SeqCst), 1);
+        // The node takes it and hangs up without a word. Its time is over by then, or when the node is back.
+        for logins in [1, 2] {
+            let (mut chain, calls) = silent("");
+            let ran_out = || {
+                calls.taken.load(Ordering::SeqCst) > 0
+                    && calls.named.load(Ordering::SeqCst) == logins
+            };
+            let sent =
+                ask_through_restart(&mut chain, Network::Regtest, || None, ran_out, broadcast);
+            // It may be out, so this is not "it was never asked".
+            assert!(
+                matches!(sent, Some(Err(ChainError::Transport(_)))),
+                "{sent:?}"
+            );
+            assert_eq!(calls.taken.load(Ordering::SeqCst), 1);
+        }
         // Its time is over when the node has said which network it is on: it is not sent at all.
-        let (mut chain, calls) = silent();
+        let (mut chain, calls) = silent("");
         let ran_out = || calls.named.load(Ordering::SeqCst) > 0;
         let sent = ask_through_restart(&mut chain, Network::Regtest, || None, ran_out, broadcast);
         assert!(sent.is_none(), "{sent:?}");
+        assert_eq!(calls.taken.load(Ordering::SeqCst), 0);
+        // Its time is not over when the node has named its network, but that answer closes the connection. A new one
+        // would take the broadcast, but only when its time is over: it is not sent, and the round knows that it was not.
+        let (mut chain, calls) = silent(CLOSES);
+        let ran_out = || calls.named.load(Ordering::SeqCst) > 1;
+        let sent = ask_through_restart(&mut chain, Network::Regtest, || None, ran_out, broadcast);
+        assert!(sent.is_none(), "{sent:?}");
+        assert_eq!(calls.named.load(Ordering::SeqCst), 2);
         assert_eq!(calls.taken.load(Ordering::SeqCst), 0);
     }
 

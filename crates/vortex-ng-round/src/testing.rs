@@ -2,8 +2,8 @@
 
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -17,7 +17,7 @@ use crate::{Failure, log_in};
 
 /// A node on regtest that answers what a waiting mix asks. After the first `gettxout` (one confirmation) it restarts:
 /// `away` connections are dropped, and it then takes only the new cookie it wrote to its cookie file, and says the coin
-/// is five deep, or `gone`. It closes each connection after one answer, and says so.
+/// is five deep, or `gone`.
 pub(crate) struct RestartingNode {
     url: String,
     cookie_file: PathBuf,
@@ -41,43 +41,45 @@ impl RestartingNode {
         std::fs::create_dir(&dir).unwrap();
         let cookie_file = dir.join(".cookie");
         let new_cookie = || format!("__cookie__:{:016x}", random_u64());
-        let mut cookie = new_cookie();
+        let cookie = new_cookie();
         std::fs::write(&cookie_file, &cookie).unwrap();
-        let (listener, url) = listen();
         let refused = Arc::new(AtomicUsize::new(0));
         let (file, count) = (cookie_file.clone(), Arc::clone(&refused));
-        std::thread::spawn(move || {
-            let mut restarted = false;
-            let mut to_drop = 0;
-            for stream in listener.incoming() {
-                let Ok(stream) = stream else { return };
-                if to_drop > 0 {
-                    to_drop -= 1;
-                    continue;
-                }
-                let depth = match (restarted, gone) {
-                    (false, _) => Some(1),
-                    (true, false) => Some(5),
-                    (true, true) => None,
-                };
-                let network = if restarted { back_on } else { "regtest" };
-                let asked = answer(&stream, CLOSES, &cookie, |method| {
-                    Some(match method {
-                        "gettxout" => depth.map_or(Value::Null, coin),
-                        "getblockhash" => json!(genesis_block(Network::Regtest).block_hash()),
-                        _ => info(network),
-                    })
+        // Its cookie, whether it has restarted, and how many connections it still drops.
+        let state = Mutex::new((cookie, false, 0));
+        let url = serve(move |stream| {
+            if let (_, _, to_drop @ 1..) = &mut *state.lock().unwrap() {
+                *to_drop -= 1;
+                return;
+            }
+            loop {
+                let (cookie, restarted, _) = state.lock().unwrap().clone();
+                let asked = answer(&stream, &cookie, |method| {
+                    let result = match (method, restarted) {
+                        ("gettxout", false) => {
+                            // It is down before the client has this answer, which says that it closes the connection:
+                            // so do rbitcoin and Bitcoin Core up to 31 then. Later ones close it without a word.
+                            let cookie = new_cookie();
+                            std::fs::write(&file, &cookie).unwrap();
+                            *state.lock().unwrap() = (cookie, true, away);
+                            return Some((CLOSES, coin(1)));
+                        }
+                        ("gettxout", true) if gone => Value::Null,
+                        ("gettxout", true) => coin(5),
+                        ("getblockhash", _) => {
+                            json!(genesis_block(Network::Regtest).block_hash())
+                        }
+                        (_, false) => info("regtest"),
+                        (_, true) => info(back_on),
+                    };
+                    Some(("", result))
                 });
                 match asked.as_deref() {
-                    Some("gettxout") if !restarted => {
-                        restarted = true;
-                        cookie = new_cookie();
-                        std::fs::write(&file, &cookie).unwrap();
-                        to_drop = away;
-                    }
+                    Some("") => return,
                     Some(_) => {}
                     None => {
                         count.fetch_add(1, Ordering::SeqCst);
+                        return;
                     }
                 }
             }
@@ -130,15 +132,11 @@ pub(crate) fn a_login() -> (Auth, String) {
 
 /// A login to a node on regtest that answers one request, and nobody after that.
 pub(crate) fn gone_after_login() -> CoreRpc {
-    let (listener, url) = listen();
     let (auth, login) = a_login();
-    std::thread::spawn(move || {
-        let mut answered = false;
-        for stream in listener.incoming() {
-            let Ok(stream) = stream else { return };
-            if !std::mem::replace(&mut answered, true) {
-                answer(&stream, CLOSES, &login, |_| Some(info("regtest")));
-            }
+    let answered = AtomicBool::new(false);
+    let url = serve(move |stream| {
+        if !answered.swap(true, Ordering::SeqCst) {
+            answer(&stream, &login, |_| Some((CLOSES, info("regtest"))));
         }
     });
     CoreRpc::new(&url, &auth, Duration::from_secs(5)).unwrap()
@@ -154,35 +152,43 @@ pub(crate) struct Calls {
 }
 
 /// A login to a node on regtest that names its network, and leaves the connection open for the next call, as Bitcoin
-/// Core does. Any other call it takes and hangs up on.
-pub(crate) fn silent() -> (CoreRpc, Arc<Calls>) {
-    let (listener, url) = listen();
+/// Core does, unless its `first` answer [`CLOSES`] it. Any other call it takes and hangs up on.
+pub(crate) fn silent(first: &'static str) -> (CoreRpc, Arc<Calls>) {
     let (auth, login) = a_login();
     let calls = Arc::new(Calls::default());
     let count = Arc::clone(&calls);
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(stream) = stream else { return };
-            let names = || {
-                let asked = answer(&stream, "", &login, |method| {
-                    let named = method == "getblockchaininfo";
-                    let kind = if named { &count.named } else { &count.taken };
-                    kind.fetch_add(1, Ordering::SeqCst);
-                    named.then(|| info("regtest"))
-                });
-                asked.as_deref() == Some("getblockchaininfo")
-            };
-            while names() {}
-        }
+    let url = serve(move |stream| {
+        let names = || {
+            let asked = answer(&stream, &login, |method| {
+                let named = method == "getblockchaininfo";
+                let kind = if named { &count.named } else { &count.taken };
+                let says = match kind.fetch_add(1, Ordering::SeqCst) {
+                    0 => first,
+                    _ => "",
+                };
+                named.then(|| (says, info("regtest")))
+            });
+            asked.as_deref() == Some("getblockchaininfo")
+        };
+        while names() {}
     });
     let chain = CoreRpc::new(&url, &auth, Duration::from_secs(20)).unwrap();
     (chain, calls)
 }
 
-fn listen() -> (TcpListener, String) {
+/// The URL of a node that hands each connection made to it to `with`, on a thread of its own.
+fn serve(with: impl Fn(TcpStream) + Send + Sync + 'static) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    (listener, url)
+    let with = Arc::new(with);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { return };
+            let with = Arc::clone(&with);
+            std::thread::spawn(move || with(stream));
+        }
+    });
+    url
 }
 
 fn info(network: &str) -> Value {
@@ -195,15 +201,15 @@ fn coin(depth: u32) -> Value {
 }
 
 /// What a node says in its answer when it closes the connection after it.
-const CLOSES: &str = "Connection: close\r\n";
+pub(crate) const CLOSES: &str = "Connection: close\r\n";
 
-/// Give the next request on `stream` the `result` for its method, or no answer at all, and `say` that in the answer's
-/// head: which method that was, or `None` when it came with another login than `login` and was refused.
+/// Give the next request on `stream` the `result` for its method, with what the answer's head says besides, or no answer
+/// at all. Which method that was (an empty one when the client is gone), or `None` when it came with another login than
+/// `login` and was refused.
 fn answer(
     mut stream: &TcpStream,
-    say: &str,
     login: &str,
-    result: impl FnOnce(&str) -> Option<Value>,
+    result: impl FnOnce(&str) -> Option<(&'static str, Value)>,
 ) -> Option<String> {
     use std::io::{BufRead, BufReader, Read, Write};
     use vortex_ng_core::bitcoin::base64::Engine;
@@ -234,11 +240,11 @@ fn answer(
     }
     let request: Value = serde_json::from_slice(&body).unwrap();
     let method = request["method"].as_str().unwrap();
-    if let Some(result) = result(method) {
+    if let Some((says, result)) = result(method) {
         let text = json!({"result": result, "error": null, "id": request["id"]}).to_string();
         let _ = stream.write_all(
             format!(
-                "HTTP/1.1 200 OK\r\n{say}Content-Length: {}\r\n\r\n{text}",
+                "HTTP/1.1 200 OK\r\n{says}Content-Length: {}\r\n\r\n{text}",
                 text.len()
             )
             .as_bytes(),

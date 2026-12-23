@@ -2,9 +2,10 @@
 //!
 //! jsonrpc's own transport sends a call again, on a new connection, when no answer to it comes. The call may be a
 //! broadcast with a deadline, and the node on the new connection may be another than before (restarted on another
-//! network, say): whoever asks has to look at both first. So a call without an answer fails here, and a new connection
-//! carries nothing before the node on it has said that it is on the right network. A node that closes each connection
-//! after one answer, as neither Bitcoin Core nor rbitcoin does, says it on the connection right before the call's.
+//! network, say): whoever asks has to look at both first. So a call without an answer fails here. And once a network is
+//! required, a new connection carries nothing before the node on it has said that it is on that one. A node, or a proxy
+//! in front of it, that closes each connection after one answer can then not be used: neither Bitcoin Core nor rbitcoin
+//! does that.
 
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
@@ -28,8 +29,14 @@ const MAX_BODY: usize = 16 * 1024 * 1024;
 /// The call whose answer names the node's network.
 const INFO: &str = "getblockchaininfo";
 
-/// The network the node has to be on, if any: shared with the [`CoreRpc`](crate::CoreRpc) that says which.
-pub(crate) type Required = Arc<Mutex<Option<Network>>>;
+/// What the [`CoreRpc`](crate::CoreRpc) that shares it wants of the connection its next call goes out on.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Terms {
+    /// The network the node on it has to be on, if any.
+    pub(crate) network: Option<Network>,
+    /// Whether it has to be the one the last call left open.
+    pub(crate) at_once: bool,
+}
 
 pub(crate) fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -42,7 +49,7 @@ pub(crate) struct Http {
     /// What every request begins with, up to the length of its body. The login is in it.
     head: String,
     timeout: Duration,
-    required: Required,
+    terms: Arc<Mutex<Terms>>,
     /// The connection the last call left open.
     open: Mutex<Option<Connection>>,
 }
@@ -70,6 +77,14 @@ fn broken(why: &str) -> ChainError {
     ChainError::Transport(why.into())
 }
 
+/// What went wrong before a call was sent.
+fn not_sent(e: ChainError) -> ChainError {
+    match e {
+        ChainError::Transport(why) => ChainError::NotSent(why),
+        e => e,
+    }
+}
+
 /// Why a connection failed.
 fn lost(e: std::io::Error) -> ChainError {
     match e.kind() {
@@ -86,12 +101,13 @@ impl Http {
         url: &str,
         login: &str,
         timeout: Duration,
-        required: Required,
+        terms: Arc<Mutex<Terms>>,
     ) -> Result<Http, ChainError> {
-        let ((name, port), host, path) = url_parts(url).map_err(broken)?;
+        let ((name, port), host, path) =
+            url_parts(url).map_err(|why| ChainError::NotSent(why.into()))?;
         let addresses: Vec<SocketAddr> = (name, port)
             .to_socket_addrs()
-            .map_err(|e| ChainError::Transport(format!("{name}: {e}")))?
+            .map_err(|e| ChainError::NotSent(format!("{name}: {e}")))?
             .collect();
         let head = format!(
             "POST {path} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Basic {}\r\n\
@@ -102,12 +118,13 @@ impl Http {
             addresses,
             head,
             timeout,
-            required,
+            terms,
             open: Mutex::new(None),
         })
     }
 
-    fn connect(&self) -> Result<Connection, ChainError> {
+    /// A connection to the first of the node's addresses that takes one.
+    fn reach(&self) -> Result<Connection, ChainError> {
         let mut why = broken("the node's URL names no address");
         for address in &self.addresses {
             let stream = match TcpStream::connect_timeout(address, self.timeout) {
@@ -131,13 +148,10 @@ impl Http {
         Err(why)
     }
 
-    fn send(&self, request: &Request) -> Result<Response, ChainError> {
-        let mut open = locked(&self.open);
-        // Taken out, so that a call that fails leaves none open: its answer may still come, and is not the next call's.
-        let left_open = open.take().filter(Connection::is_quiet);
-        let mut connection = left_open.map_or_else(|| self.connect(), Ok)?;
-        let required = *locked(&self.required);
-        if required.is_some() && connection.network != required && request.method != INFO {
+    /// A new connection. With a network `required`, the node on it has said that it is on that.
+    fn connect(&self, required: Option<Network>) -> Result<Connection, ChainError> {
+        let mut connection = self.reach()?;
+        if required.is_some() {
             let nothing = jsonrpc::try_arg([(); 0]).map_err(|_| ChainError::Parse("params"))?;
             let which = Request {
                 method: INFO,
@@ -147,14 +161,39 @@ impl Http {
             };
             let answer = connection.ask(&self.head, &which)?;
             connection.hear_network(&answer, required)?;
-            // A node that closes its connections after each answer has said it right before the call, at least.
             if !connection.stays {
-                connection = self.connect()?;
+                return Err(broken(
+                    "the node, or a proxy in front of it, closes the connection once it has named its network: no \
+                     call can follow on it",
+                ));
             }
         }
+        Ok(connection)
+    }
+
+    fn send(&self, request: &Request) -> Result<Response, ChainError> {
+        let Terms { network, at_once } = *locked(&self.terms);
+        // This call may be the first on a connection: its own answer names the network.
+        let names_it = request.method == INFO;
+        let mut open = locked(&self.open);
+        // Taken out, so that a call that fails leaves none open: its answer may still come, and is not the next call's.
+        let left_open = open
+            .take()
+            .filter(|left| left.is_quiet() && (names_it || left.network == network));
+        let mut connection = match left_open {
+            Some(connection) => connection,
+            None if at_once => {
+                return Err(ChainError::NotSent(
+                    "the connection to the node is gone".into(),
+                ));
+            }
+            None => self
+                .connect(network.filter(|_| !names_it))
+                .map_err(not_sent)?,
+        };
         let answer = connection.ask(&self.head, request)?;
-        if request.method == INFO {
-            connection.hear_network(&answer, required)?;
+        if names_it {
+            connection.hear_network(&answer, network)?;
         }
         if connection.stays {
             *open = Some(connection);
@@ -310,7 +349,10 @@ fn read_answer(from: &mut impl BufRead) -> Result<Answer, ChainError> {
                 length = Some(bytes.ok_or_else(|| broken("an answer of an impossible length"))?);
             }
             "transfer-encoding" => return Err(broken("the node answers in chunks")),
-            "connection" => stays = !value.eq_ignore_ascii_case("close"),
+            "connection" => {
+                let closes = |option: &str| option.trim().eq_ignore_ascii_case("close");
+                stays &= !value.split(',').any(closes);
+            }
             _ => {}
         }
     }
@@ -350,7 +392,8 @@ mod tests {
     use super::*;
     use crate::{Auth, CoreRpc, Utxo};
 
-    /// What a node does with one connection: it says that it is on `on`, answers that many calls, and `ends` it.
+    /// What a node does with one connection: it says that it is on `on` (nothing while it starts: then each answer is an
+    /// error), answers that many calls, and `ends` it.
     #[derive(Clone, Copy)]
     struct Serves {
         on: &'static str,
@@ -425,7 +468,9 @@ mod tests {
                             INFO => json!({"chain": serves.on, "blocks": 200}),
                             _ => Value::Null,
                         };
-                        let body = json!({"result": result, "error": null, "id": call["id"]});
+                        let starting = json!({"code": -28, "message": "Loading block index"});
+                        let error = serves.on.is_empty().then_some(starting);
+                        let body = json!({"result": result, "error": error, "id": call["id"]});
                         let (says, more) = match serves.ends {
                             Ends::AsSaid if left == 0 => ("Connection: close\r\n", ""),
                             Ends::Talking if left == 0 => ("", "HTTP/1.1 200 OK\r\n"),
@@ -544,11 +589,18 @@ mod tests {
             on: "signet",
             ..REGTEST
         };
-        let node = Node::start(&[first, other, other, REGTEST]);
+        let starting = Serves { on: "", ..REGTEST };
+        let node = Node::start(&[first, starting, other, other, REGTEST]);
         let chain = node.log_in();
         chain.require(Network::Regtest).unwrap();
         assert_eq!(look(&chain), Ok(None));
         node.has_closed(1);
+        // It is back, but does not say yet which one it is on.
+        let not_yet = look(&chain);
+        assert!(
+            matches!(not_yet, Err(ChainError::Rpc { code: -28, .. })),
+            "{not_yet:?}"
+        );
         let refused = Err(ChainError::OtherNetwork {
             on: Network::Signet,
             wanted: Network::Regtest,
@@ -558,12 +610,20 @@ mod tests {
         assert_eq!(chain.tip_height(), refused.map(|_| 0));
         // Once it is the right one, it is asked again.
         assert_eq!(look(&chain), Ok(None));
-        let calls = [info(0), gettxout(0), info(1), info(2), info(3), gettxout(3)];
+        let calls = [
+            info(0),
+            gettxout(0),
+            info(1),
+            info(2),
+            info(3),
+            info(4),
+            gettxout(4),
+        ];
         assert_eq!(node.calls(), calls);
         // Another network can be asked for. The connection has to go by that from then on.
         assert!(chain.require(Network::Signet).is_err());
         assert!(look(&chain).is_err());
-        assert_eq!(node.calls(), [info(3)]);
+        assert_eq!(node.calls(), [info(4)]);
     }
 
     #[test]
@@ -592,20 +652,80 @@ mod tests {
     }
 
     #[test]
-    fn a_node_that_closes_after_each_answer_names_its_network_before_each_call() {
+    fn a_node_that_closes_after_each_answer_is_asked_nothing_but_its_network() {
         let once = Serves {
             answers: 1,
             ends: Ends::AsSaid,
             ..REGTEST
         };
-        let node = Node::start(&[once; 6]);
+        let node = Node::start(&[once; 3]);
         let chain = node.log_in();
         chain.require(Network::Regtest).unwrap();
-        assert_eq!(look(&chain), Ok(None));
+        let refused = look(&chain);
+        assert!(
+            matches!(&refused, Err(ChainError::NotSent(why)) if why.contains("closes")),
+            "{refused:?}"
+        );
         assert_eq!(chain.tip_height(), Ok(200));
+        assert_eq!(node.calls(), [info(0), info(1), info(2)]);
+    }
+
+    #[test]
+    fn a_call_that_goes_out_at_once_waits_for_no_connection() {
+        let first = Serves {
+            answers: 2,
+            ..REGTEST
+        };
+        let node = Node::start(&[first, REGTEST]);
+        let mut chain = node.log_in();
+        // None is open yet.
+        let gone = Err(ChainError::NotSent(
+            "the connection to the node is gone".into(),
+        ));
+        assert_eq!(chain.at_once(look), gone);
+        chain.require(Network::Regtest).unwrap();
+        assert_eq!(chain.at_once(look), Ok(None));
+        assert_eq!(node.calls(), [info(0), gettxout(0)]);
+        node.has_closed(1);
+        assert_eq!(chain.at_once(look), gone);
+        // That ends with the call: the next one waits, and its connection is the node's second.
         assert_eq!(look(&chain), Ok(None));
-        let calls = [info(0), info(1), gettxout(2), info(3), info(4), gettxout(5)];
-        assert_eq!(node.calls(), calls);
+        assert_eq!(node.calls(), [info(1), gettxout(1)]);
+    }
+
+    #[test]
+    fn only_a_call_that_was_sent_may_have_reached_the_node() {
+        let nobody = CoreRpc::new(
+            "http://127.0.0.1:1",
+            &Auth::UserPass("user".into(), String::new()),
+            Duration::from_secs(5),
+        );
+        let refused = look(&nobody.unwrap());
+        assert!(
+            matches!(refused, Err(ChainError::NotSent(_))),
+            "{refused:?}"
+        );
+        // The node hangs up without an answer: on its second connection to the question for its network, on its third to
+        // the call that follows it.
+        let silent = |answers| Serves {
+            answers,
+            ends: Ends::Silent,
+            ..REGTEST
+        };
+        let node = Node::start(&[REGTEST, silent(0), silent(1)]);
+        let chain = node.log_in();
+        assert_eq!(look(&chain), Ok(None));
+        // Its first connection is from before a network was required. It is still open, and must not carry the next call.
+        locked(&chain.terms).network = Some(Network::Regtest);
+        let not_sent = look(&chain);
+        assert!(
+            matches!(not_sent, Err(ChainError::NotSent(_))),
+            "{not_sent:?}"
+        );
+        assert_eq!(node.calls(), [gettxout(0), info(1)]);
+        let lost = look(&chain);
+        assert!(matches!(lost, Err(ChainError::Transport(_))), "{lost:?}");
+        assert_eq!(node.calls(), [info(2), gettxout(2)]);
     }
 
     #[test]
@@ -727,7 +847,7 @@ mod tests {
         };
         assert_eq!(read(&http(200, "", "{}")), answer(b"{}", true));
         assert_eq!(
-            read(b"HTTP/1.1 200 OK\r\ncontent-length:2\r\nCONNECTION: Close\r\n\r\n{}"),
+            read(b"HTTP/1.1 200 OK\r\ncontent-length:2\r\nCONNECTION: upgrade, Close\r\n\r\n{}"),
             answer(b"{}", false)
         );
         // What follows the answer is left where it is.
