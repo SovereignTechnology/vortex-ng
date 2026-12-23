@@ -164,6 +164,8 @@ struct Filled {
 
 struct Authed {
     filled: Filled,
+    /// The coin the taker's commitment proved.
+    taker_coin: OutPoint,
     mixdepth: u32,
     our_utxos: BTreeMap<OutPoint, TxOut>,
     cj_script: ScriptBuf,
@@ -174,8 +176,12 @@ struct Authed {
 enum Stage {
     Filled(Filled),
     Authed(Box<Authed>),
-    /// The transaction we signed, and our coins in it.
-    Signed(Txid, Vec<OutPoint>),
+    /// The transaction we signed, our coins in it, and the coin its taker proved.
+    Signed {
+        txid: Txid,
+        coins: Vec<OutPoint>,
+        taker_coin: OutPoint,
+    },
 }
 
 impl Stage {
@@ -184,6 +190,15 @@ impl Stage {
         match self {
             Stage::Filled(_) => FILLED_TTL,
             _ => SESSION_TTL,
+        }
+    }
+
+    /// The coin its taker proved, from `!auth` on.
+    fn taker_coin(&self) -> Option<&OutPoint> {
+        match self {
+            Stage::Filled(_) => None,
+            Stage::Authed(authed) => Some(&authed.taker_coin),
+            Stage::Signed { taker_coin, .. } => Some(taker_coin),
         }
     }
 }
@@ -753,7 +768,7 @@ impl Maker {
             _ if !open => 0,
             Stage::Filled(_) => 1,
             Stage::Authed(_) => 2,
-            Stage::Signed(..) => 3,
+            Stage::Signed { .. } => 3,
         }
     }
 
@@ -827,6 +842,7 @@ impl Maker {
         self.used_commitments.insert_verified(filled.commitment);
         self.rewrite_if_wanted();
         let commitment_hex = filled.commitment.to_lower_hex_string();
+        self.end_rounds_of(&outpoint);
 
         let cjfee = filled
             .offer
@@ -877,6 +893,7 @@ impl Maker {
             from.to_string(),
             Stage::Authed(Box::new(Authed {
                 filled,
+                taker_coin: outpoint,
                 mixdepth,
                 our_utxos,
                 cj_script: cj.script_pubkey(),
@@ -894,13 +911,27 @@ impl Maker {
         ])
     }
 
+    /// Forget the open round of the taker who proved `coin`: it is back for another one, usually because that
+    /// one failed. Only the owner of `coin` can prove it again. Our coins of that round are free for this one,
+    /// so the taker sees the same coins again, not more of them.
+    fn end_rounds_of(&mut self, coin: &OutPoint) {
+        let started = &mut self.started;
+        self.sessions.retain(|nick, stage| {
+            let ends = stage.taker_coin() == Some(coin);
+            if ends {
+                started.remove(nick);
+            }
+            !ends
+        });
+    }
+
     /// Our coins in rounds still open: each was shown to its taker, who may already have the signature that
     /// spends it.
     fn in_open_rounds(&self) -> HashSet<OutPoint> {
         let coins = |stage: &Stage| match stage {
             Stage::Filled(_) => Vec::new(),
             Stage::Authed(authed) => authed.our_utxos.keys().copied().collect(),
-            Stage::Signed(_, coins) => coins.clone(),
+            Stage::Signed { coins, .. } => coins.clone(),
         };
         self.sessions.values().flat_map(coins).collect()
     }
@@ -1091,9 +1122,14 @@ impl Maker {
                 body,
             });
         }
-        let coins = authed.our_utxos.into_keys().collect();
-        self.sessions
-            .insert(from.to_string(), Stage::Signed(tx.compute_txid(), coins));
+        self.sessions.insert(
+            from.to_string(),
+            Stage::Signed {
+                txid: tx.compute_txid(),
+                coins: authed.our_utxos.into_keys().collect(),
+                taker_coin: authed.taker_coin,
+            },
+        );
         Ok(out)
     }
 
@@ -1117,7 +1153,7 @@ impl Maker {
 
     /// Whether `tx` is the transaction we signed for `from` (a `!push` request may be honoured).
     pub fn push_allowed(&self, from: &str, tx: &Transaction) -> bool {
-        matches!(self.sessions.get(from), Some(Stage::Signed(txid, _)) if *txid == tx.compute_txid())
+        matches!(self.sessions.get(from), Some(Stage::Signed { txid, .. }) if *txid == tx.compute_txid())
     }
 
     /// The maker's pit.

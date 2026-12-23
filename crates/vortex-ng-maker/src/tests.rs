@@ -526,18 +526,23 @@ fn auth_round_after(
 
 /// The proof of `taker`'s coin at the first index.
 fn podle_of(taker: &Taker) -> Podle {
+    podle_at(taker, 0)
+}
+
+/// The proof of `taker`'s coin at `index`: a taker has one for each round it may start with the coin.
+fn podle_at(taker: &Taker, index: u8) -> Podle {
     generate(
         &Secp256k1::new(),
         &taker.key,
         &taker.utxo.to_string(),
-        0,
+        index,
         None,
     )
     .unwrap()
 }
 
-/// `!fill` and `!auth` from `taker` under `nick` at `now`: the round's encrypted session and the maker's
-/// `!ioauth`, or `None` when it refused.
+/// `!fill` from `taker` under `nick` at `now` and its `!auth` a second later: the round's encrypted session and
+/// the maker's `!ioauth`, or `None` when it refused.
 fn open_round(
     maker: &mut Maker,
     nick: &str,
@@ -546,7 +551,19 @@ fn open_round(
     amount: u64,
     now: u64,
 ) -> Option<(Session, Ioauth)> {
-    let podle = podle_of(taker);
+    open_round_with(podle_of(taker), maker, nick, taker, chain, amount, now)
+}
+
+/// [`open_round`], with the proof `podle` of the taker's coin.
+fn open_round_with(
+    podle: Podle,
+    maker: &mut Maker,
+    nick: &str,
+    taker: &Taker,
+    chain: &FakeChain,
+    amount: u64,
+    now: u64,
+) -> Option<(Session, Ioauth)> {
     let fill = Command::Fill {
         oid: 0,
         amount,
@@ -563,7 +580,7 @@ fn open_round(
         name: "auth".into(),
         ciphertext: session.encrypt(&podle.revelation()).unwrap(),
     };
-    let out = maker.handle(nick, auth, chain, now);
+    let out = maker.handle(nick, auth, chain, now + 1);
     let (cmd, ciphertext) = private(&out[0]);
     if cmd != "ioauth" {
         return None;
@@ -652,6 +669,37 @@ fn a_coin_of_an_open_round_is_not_shown_to_another_taker() {
     let (_, ioauth) =
         open_round(&mut maker, "J5five", &five, &chain, 200_000, later).expect("an !ioauth");
     assert_eq!(ioauth.utxos, vec![coins[0]]);
+}
+
+#[test]
+fn a_taker_that_comes_back_ends_its_last_round_and_is_shown_the_same_coins() {
+    let coins: Vec<OutPoint> = maker_coins().into_iter().map(|(coin, _)| coin).collect();
+    let (taker, mut chain) = new_taker();
+    let other = taker_on(&mut chain, 2);
+    let mut maker = funded_maker();
+    let mut last = None;
+    // Its rounds fail, the first before the maker signs and the second after. It is back at once, under
+    // another nick and with the next commitment of its coin.
+    for (index, nick) in [(0, "J5first"), (1, "J5second"), (2, "J5third")] {
+        let podle = podle_at(&taker, index);
+        let (session, ioauth) =
+            open_round_with(podle, &mut maker, nick, &taker, &chain, 200_000, NOW).expect(nick);
+        assert_eq!(ioauth.utxos, vec![coins[0]], "{nick}");
+        assert_eq!(maker.started[nick], NOW, "{nick}: counted from its `!fill`");
+        if let Some(last) = last.replace(nick) {
+            assert!(!maker.in_session(last, NOW), "{last}");
+        }
+        if index == 0 {
+            // Another taker's round goes on through all of this, with the other coin.
+            open_round(&mut maker, "J5other", &other, &chain, 200_000, NOW).expect("J5other");
+        }
+        if index == 1 {
+            let change = 500_000 - 200_000 - 100 + 200;
+            let tx = tx_for(&session, &ioauth, &taker, 200_000, change);
+            assert_eq!(private(&maker.handle(nick, tx, &chain, NOW)[0]).0, "sig");
+        }
+    }
+    assert_eq!(maker.progress("J5other", NOW), 2);
 }
 
 #[test]
