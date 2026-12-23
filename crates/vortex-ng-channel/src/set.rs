@@ -428,15 +428,15 @@ impl Channel for ChannelSet {
             let closed = &self.closed;
             let count = self.channels.len();
             let start = self.first % count;
-            let order: Vec<usize> = (0..count)
-                .map(|k| (start + k) % count)
-                .filter(|i| !closed[*i])
-                .collect();
             let mut waiting: Vec<(usize, BoxFuture<'_, Next<AnyRoute>>)> =
-                Vec::with_capacity(order.len());
-            for &i in &order {
-                waiting.push((i, self.channels[i].erased_receive(left)));
+                Vec::with_capacity(count);
+            for (i, channel) in self.channels.iter_mut().enumerate() {
+                if closed[i] {
+                    continue;
+                }
+                waiting.push((i, channel.erased_receive(left)));
             }
+            waiting.sort_by_key(|(i, _)| (*i + count - start) % count);
             if waiting.is_empty() {
                 return Next::Closed;
             }
