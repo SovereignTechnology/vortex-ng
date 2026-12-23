@@ -81,6 +81,8 @@ pub enum Source {
     Wallet,
     /// The wallet's, but only those a channel close paid it.
     Closes,
+    /// This coin of the wallet, and no other that lies beside it.
+    Coin(OutPoint),
     /// The LND node's own channel-close coins, the node signing (ADR 0008).
     Lnd {
         /// Whether several of them may go into one round.
@@ -106,7 +108,8 @@ pub struct Plan {
     pub wallet: PathBuf,
     /// The pit.
     pub pit: Pit,
-    /// The amount in sat, or `None` for a sweep: everything in the mixdepth, with no change.
+    /// The amount in sat, or `None` for a sweep: everything in the mixdepth, or the one coin of [`Source::Coin`], with
+    /// no change.
     pub amount: Option<u64>,
     /// How many makers.
     pub makers: usize,
@@ -140,6 +143,9 @@ pub struct Plan {
     /// The Unix second after which the round broadcasts nothing. It does not start with less than a round's time left
     /// before it.
     pub broadcast_by: Option<u64>,
+    /// The name the round's coins are held under in `<wallet>.claims` ([`claims::Claims::held_as`]), so that a program
+    /// can hold a coin for a round that comes later. A name nobody else has, made for the round, when not given.
+    pub holder: Option<String>,
 }
 
 /// How far a round has come, for the program that runs it ([`Host::reached`]).
@@ -159,15 +165,17 @@ pub enum Stage<'a> {
         funding: OutPoint,
     },
     /// `tx` is signed. Once this has returned it is kept beside the wallet, if it funds a channel
-    /// ([`round::funding_copy`]), and broadcast. Until then only the round and the program have it, and the Bitcoin node,
-    /// which was asked whether it would take it. With an error neither happens, but a channel stays pending all the same:
-    /// the program may have written the transaction down before it failed, and send it one day. Letting that channel go
-    /// is then left to the program.
+    /// ([`round::funding_copy`]), and broadcast. Until then only the round and the program have it, and the Bitcoin
+    /// node, which was asked whether it would take it. With an error neither happens, but a channel stays pending all
+    /// the same: the program may have written the transaction down before it failed, and send it one day. Letting that
+    /// channel go is then left to the program.
     Broadcasting {
         /// The signed transaction.
         tx: &'a Transaction,
         /// The funding output of the channel the round opens, if it opens one.
         funding: Option<OutPoint>,
+        /// The CoinJoin output that stays in the wallet ([`Pays::Wallet`]), if one does.
+        kept: Option<OutPoint>,
     },
 }
 
@@ -291,6 +299,7 @@ mod tests {
             pays: Pays::Wallet,
             spends: None,
             broadcast_by: None,
+            holder: None,
         }
     }
 

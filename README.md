@@ -55,21 +55,22 @@ unaudited: mainnet wallets are refused. Do not use it with real funds.**
 | `vortex-ng-ln` | LND: a node's coins and signatures for CoinJoins from its wallet, and channels opened inside a round |
 | `vortex-ng-maker`, `vortex-ng-taker` | The two roles |
 | `vortex-ng-round` | A taker's rounds on a wallet file: its coins, its channel, and the files the commands on one wallet share |
-| `vortexd` | The daemon: channels opened inside rounds for a program that asks over a local socket (bipnip's executor) |
+| `vortexd` | The daemon: channels opened inside rounds, and mixes, for a program that asks over a local socket (bipnip's executor) |
 | `vortex-ng-cli` (binary `vortex-ng`) | The command line |
 
 ## The CoinJoin channel cycle
 
 ![The CoinJoin channel cycle: mixing, channels funded inside CoinJoins, a Mostro trade, closes mixed again](docs/img/coinjoin-cycle.svg)
 
-Phases 1 and 2 are built, the rest is planned. The cycle is what vortex-ng is for in
+Phases 1, 2 and vortex-ng's part of phase 4 are built, the rest is planned. The cycle is what vortex-ng is for in
 [bipnip](https://github.com/SovereignTechnology/bipnip): every on-chain step of a Lightning trade's life. Coins are
 mixed in `tr0` rounds, each with makers no earlier round used (phase 1: `mix --pit tr0`, see "Command line"). A
 channel is funded as the taker's own equal output of a round, one round per channel (phase 2: `coinjoin
 --open-channel`). The trade is to run over those channels on a Mostro instance (phase 3): between LND v0.21.8 nodes
 in a lab, a payout by hop hint crossed a private taproot channel, and one by blinded path failed. Each channel's
 cooperative close is to pay a fresh vortex-ng address, and that coin to be mixed again (phase 4). bipnip's ADR 0012
-has the decisions and options; `vortexd` opens the channels for it (see "The daemon"), and the mixes are next.
+has the decisions and options; `vortexd` opens the channels, hands out those addresses and runs the mixes for it (see
+"The daemon").
 
 ## Roadmap
 
@@ -242,7 +243,8 @@ the connection open after it.
   expires and withdraws it when there is too little to offer. Coins the node already shows as spent are
   never put into a round.
 - `coinjoin` does one CoinJoin as the taker, from one mixdepth to the next mixdepth of the same wallet or to
-  `--destination`. It merges no more coins than the round needs, bounds each maker's fee (0.1 % of the amount
+  `--destination`. It leaves out coins that another command on the wallet holds, or that the node already shows as
+  spent. It merges no more coins than the round needs, bounds each maker's fee (0.1 % of the amount
   and at least 2,000 sat unless `--max-maker-fee` says otherwise), takes makers without a fidelity bond only
   at a zero fee unless `--allow-bondless-fees`, shows what it is about to do and asks before sending anything
   (`--yes` skips the question). The transaction is checked with the node before it is broadcast.
@@ -378,7 +380,7 @@ the connection open after it.
   stops. Makers see ordinary rounds (issue #63; phase 1 of
   bipnip's CoinJoin channel cycle).
 - The commands that spend coins share `<wallet>.claims` beside the wallet file: every coin a maker's round, a
-  `coinjoin` or a pool holds, until when, and the highest address index handed out on each chain, read and
+  `coinjoin`, a pool or `vortexd` holds, until when, and the highest address index handed out on each chain, read and
   written under a file lock. A coin one of them holds is never put into another's transaction and no address
   is handed out twice, so a `maker` and `pool` commands can run on one wallet at the same time (issue #51). They must
   come from the same build: an older one writes this file in place, and a hold can get lost between the two.
@@ -395,44 +397,58 @@ the connection open after it.
 
 ## The daemon
 
-`vortexd` opens channels as `coinjoin --open-channel` does, for a program on the same machine that asks over a unix
-socket. bipnip's [`docs/executor-api.md`](https://github.com/SovereignTechnology/bipnip/blob/main/docs/executor-api.md)
-describes the requests, of which `open_intent` is built; ADR 0009 has the reasons for what follows. Regtest, signet
-and testnet only.
+`vortexd` opens channels as `coinjoin --open-channel` does, and mixes as `mix` does, for a program on the same machine
+that asks over a unix socket. bipnip's
+[`docs/executor-api.md`](https://github.com/SovereignTechnology/bipnip/blob/main/docs/executor-api.md) describes the
+requests, of which `open_intent`, `mix_intent`, `remix_intent` and `address` are built; ADR 0009 has the reasons for
+what follows. Regtest, signet and testnet only.
 
 ```
 vortexd --socket <path> --wallet <file> where node lnd
-        --max-capacity <sats> --max-fee <sats> --opens-per-day <n>
+        --max-capacity <sats> --max-fee <sats> --opens-per-day <n> [--mix-rounds-per-day <n>]
         [--makers <n>] [--min-makers <n>] [--wait <seconds>] [--fee-rate <sat/vB>] [--max-maker-fee <sats>]
         [--allow-bondless-fees] [--strict-routes] [--avoid-used] [--proxy <address> | --direct]
 ```
 
 - `where`, `node`, `lnd` and the options of a round are `coinjoin`'s, with everything "Command line" says about them.
   Above all, **the Bitcoin node must be your own, over loopback or a tunnel.** It must also still have every block since
-  the wallet's birthday: the daemon reads from them whether a channel's transaction has confirmed.
-- **Whoever can open the socket can spend the wallet's coins on channels to any node**, up to the three limits, which
-  have no default. `--opens-per-day` counts any 24 hours, without the requests that failed before the channel's peer was
-  asked. After a start with lower limits, a request that still waits is not run if its channel or its fee is over them,
-  or if the number a day is 0 now. The socket has mode 600, its directory must be yours and closed to everyone else
-  (mode 700), and the program that asks must run as the same user as the daemon.
+  the wallet's birthday: the daemon reads from them whether a round's transaction has confirmed.
+- **Whoever can open the socket can spend the wallet's coins on channels to any node, and on the fees of rounds**, up to
+  the limits. The first three have no default, and without `--mix-rounds-per-day` no mix is taken on. The two limits a
+  day count any 24 hours, without what came to nothing: a channel whose peer was never asked, or the rounds of a mix
+  that sent nothing before it ended. After a start with lower limits, a request that still waits is not run if its
+  channel or its fee is over them, or if its number a day is 0 now; a mix ends where it is then. The socket has mode
+  600, its directory must be yours and closed to everyone else (mode 700), and the program that asks must run as the
+  same user as the daemon.
 - The wallet's password is asked for at the start, or read from `--password-file`. The wallet file itself is only read.
   Name it by its own name, not by a symbolic link, here and in every other command on it: what they share goes by that
   name. If a link was used until now, first stop those commands, and move what they keep beside the link (`.claims`,
   `.podle`, `.commitments`, `.avoid`) beside the file. Its directory must be writable: the daemon and its rounds keep
-  `<wallet>.intents/`, `.claims`, `.podle`, `.funding-<txid>.hex` and, with `--avoid-used`, `.avoid` beside it.
-- Coins that another command on the same wallet holds are left alone; a round that cannot do without them fails before
-  anything is sent.
+  `<wallet>.intents/`, `.claims`, `.podle`, `.avoid` and `.funding-<txid>.hex` beside it.
+- Coins that another command on the same wallet holds are left alone. A channel's round that cannot do without them
+  fails before anything is sent; a mix waits for them, until its deadline. The other commands leave alone what `vortexd`
+  holds in turn: every coin that a transaction of an open request spends, and the one coin that a mix goes on with.
+  Before its first round, a request holds nothing yet but the coin that a `remix_intent` names.
 - A request is sent as one line of JSON, and answered with a line for each state it comes to. To see it again after a
   lost connection, send the same line again: nothing is started twice. Once its deadline has passed, do that before
   going another way: only an answer given after the deadline says for sure whether the transaction can still go out. A
-  line with `error` and no `state` is no such answer. At most 16 requests can be open at once; their rounds run one
-  after another.
-- `failed` can take eight minutes if the round ended after the channel's peer was asked. A peer that had signed by then
-  may refuse another channel from your node for up to two weeks (2016 blocks), as after a `coinjoin --open-channel` that
-  failed there.
+  line with `error` and no `state` is no such answer. At most 16 channels and 16 mixes can be open at once. All their
+  rounds run one after another, and a mix that waits for its next one holds nobody up.
+- `failed` can take eight minutes if a channel's round ended after the channel's peer was asked. A peer that had signed
+  by then may refuse another channel from your node for up to two weeks (2016 blocks), as after a
+  `coinjoin --open-channel` that failed there.
+- **A mix** starts from all of a mixdepth, or from one coin (a channel's close, say). Every round after the first spends
+  the coin the round before it paid, and no other that lies beside it, once that has five confirmations and the gap is
+  over. No maker is in two rounds of a week's mixes, as far as `mix` can tell makers apart (see above), with or without
+  `--avoid-used`; with that option, the rounds that open channels leave them out as well, and the mixes leave out
+  theirs. A mix whose round fails ends there, its coins where the round before left them.
+- **An address** to close a channel to is one of mixdepth 0, never given twice, and no more than 20 new ones are handed
+  out in any 24 hours. A mix of that mixdepth sweeps what was paid there too. A wallet restored from its words alone
+  looks 25 addresses past the last one that was paid, so ask for no more than you use.
 - **It can be stopped or killed at any moment.** What it has been asked to do is in `<wallet>.intents/`, one file each,
   and the next start goes by them: it lets go of every channel whose transaction never went out, and sends every
-  transaction that may be out, until it confirms or another one has taken one of its inputs for good. A
+  transaction that may be out, until it confirms or another one has taken one of its inputs for good. A mix goes on with
+  its next round, but has failed if it was stopped in the middle of one, before that had a transaction. A
   `<wallet>.funding-<txid>.hex` may go once its channel is open.
 - **Never delete one of the files in `<wallet>.intents/`, nor put back an older one.** If the log says that a request's
   file is older than what happened, there was a transaction that the file does not have. Nobody is told a state of that
@@ -442,9 +458,10 @@ vortexd --socket <path> --wallet <file> where node lnd
 - **Never abandon one of its channels by hand unless the request's file says `failed` or `conflicted`, with or without a
   `.hex`.** Until then the daemon lets go of the channel itself, or its transaction goes out as soon as it can. After
   `failed` one can be left: a peer that signs more than eight minutes after it was asked leaves it pending.
-- **While it is down with a request open, run no other command that spends from the wallet**: that request's coins are
-  held for ten minutes at most, and its channel stays pending. The daemon ends if Tor, the Bitcoin node or the LND node
-  does not answer at its start, so let something start it again. As a systemd user service, with `--password-file`:
+- **Do not leave it down for three days with a request open.** The coins that it holds for one stay held for close to
+  that long, and are then free for every other command on the wallet. A pending channel stays pending until it is back.
+  The daemon ends if Tor, the Bitcoin node or the LND node does not answer at its start, so let something start it
+  again. As a systemd user service, with `--password-file`:
 
   ```
   [Unit]

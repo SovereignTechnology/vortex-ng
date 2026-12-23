@@ -226,6 +226,17 @@ impl CoreRpc {
             .ok_or(ChainError::Parse("blocks"))
     }
 
+    /// Whether the node has every block it knows of, and no first sync under way. Until then a coin it does not know may
+    /// still turn up.
+    pub fn caught_up(&self) -> Result<bool, ChainError> {
+        let info = self.call("getblockchaininfo", json!([]))?;
+        let height = |name: &'static str| info[name].as_u64().ok_or(ChainError::Parse(name));
+        let first_sync = info["initialblockdownload"]
+            .as_bool()
+            .ok_or(ChainError::Parse("initialblockdownload"))?;
+        Ok(height("blocks")? >= height("headers")? && !first_sync)
+    }
+
     /// The output at `outpoint` if it is unspent, mempool included (`gettxout txid n true`).
     pub fn utxo(&self, outpoint: &OutPoint) -> Result<Option<Utxo>, ChainError> {
         let v = self.call(
@@ -474,6 +485,28 @@ mod tests {
         let odd = rpc(&[("getblockchaininfo", Ok(r#"{"chain":"weird","blocks":-1}"#))]);
         assert!(odd.network().is_err());
         assert!(odd.tip_height().is_err());
+    }
+
+    #[test]
+    fn a_node_has_caught_up_once_it_has_every_block_it_knows_of() {
+        for (info, caught_up) in [
+            (
+                r#"{"blocks":203,"headers":203,"initialblockdownload":false}"#,
+                Some(true),
+            ),
+            (
+                r#"{"blocks":202,"headers":203,"initialblockdownload":false}"#,
+                Some(false),
+            ),
+            (
+                r#"{"blocks":203,"headers":203,"initialblockdownload":true}"#,
+                Some(false),
+            ),
+            (r#"{"blocks":203,"headers":203}"#, None),
+        ] {
+            let node = rpc(&[("getblockchaininfo", Ok(info))]);
+            assert_eq!(node.caught_up().ok(), caught_up, "{info}");
+        }
     }
 
     #[test]
