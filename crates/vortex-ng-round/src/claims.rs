@@ -432,6 +432,18 @@ mod tests {
     }
 
     #[test]
+    fn a_hold_answers_with_the_end_the_file_keeps() {
+        let (dir, wallet) = wallet_in_new_dir("kept-end");
+        let claims = Claims::open(&wallet).unwrap();
+        // The clock was set back after the first hold, so the second one asks for an earlier end.
+        let kept = unix_now() + 900;
+        assert!(claims.hold_until(&[coin(1)], kept).unwrap());
+        let end = WalletClaims::hold(&claims, &[coin(1), coin(2)], 600).unwrap();
+        assert_eq!(end, Some(kept));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn an_address_is_handed_out_once_across_commands_and_runs() {
         let (dir, wallet) = wallet_in_new_dir("addresses");
         // Each process derives the wallet anew, so both would start at the same index.
