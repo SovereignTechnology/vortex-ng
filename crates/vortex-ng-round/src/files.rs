@@ -3,7 +3,7 @@
 
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, fchown};
 use std::path::{Path, PathBuf};
 
 use rustix::fs::OFlags;
@@ -71,9 +71,24 @@ fn open_nofollow(path: &Path, options: &mut OpenOptions) -> io::Result<File> {
     }
 }
 
+/// Give `file`, which is to take `path`'s place, to the user the file there belongs to. One command run as root
+/// would otherwise leave the wallet's own user with a file it cannot open.
+fn keep_owner(file: &File, path: &Path) -> io::Result<()> {
+    let old = match std::fs::symlink_metadata(path) {
+        Ok(old) => old,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if old.uid() == file.metadata()?.uid() {
+        return Ok(());
+    }
+    fchown(file, Some(old.uid()), Some(old.gid()))
+}
+
 /// Put a file holding `text` in `path`'s place: written and synced beside it as `<path>.new`, then renamed over
-/// it. Interrupted anywhere, `path` holds either what it held or `text`, whole. Two writers at once would share
-/// the `.new`: the caller holds the lock of the file it replaces ([`lock_plain`]).
+/// it. Interrupted anywhere, `path` holds either what it held or `text`, whole. It is for its owner alone, who
+/// stays the one it had. Two writers at once would share the `.new`: the caller holds the lock of the file it
+/// replaces ([`lock_plain`]).
 pub fn replace(path: &Path, text: &str) -> io::Result<()> {
     let mut fresh = path.as_os_str().to_owned();
     fresh.push(".new");
@@ -88,8 +103,8 @@ pub fn replace(path: &Path, text: &str) -> io::Result<()> {
         .create_new(true)
         .mode(0o600)
         .open(&fresh)?;
-    let put = file
-        .write_all(text.as_bytes())
+    let put = keep_owner(&file, path)
+        .and_then(|()| file.write_all(text.as_bytes()))
         .and_then(|()| file.sync_all())
         .and_then(|()| std::fs::rename(&fresh, path));
     if put.is_err() {

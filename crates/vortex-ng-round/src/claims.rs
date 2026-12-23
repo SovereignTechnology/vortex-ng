@@ -14,13 +14,14 @@
 //!   past what is recorded here, whichever command handed it out.
 //!
 //! Every read and write happens under an exclusive lock on the file, so commands in different processes see
-//! each other's claims at once. Expired coin claims are dropped whenever the file is rewritten. A line that is
-//! not a claim is an error: read as empty, the file would let a coin into two rounds and an address into two
-//! transactions. Indices and outpoints only: nothing here could spend.
+//! each other's claims at once. The file is replaced whole, never cut and written again: a write that fails (a
+//! full disk, say) or a crash leaves every claim that was there. Expired coin claims are dropped whenever it is
+//! rewritten. A line that is not a claim is an error: read as empty, the file would let a coin into two rounds
+//! and an address into two transactions. Indices and outpoints only: nothing here could spend.
 
 use std::collections::{HashMap, HashSet};
-use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::fs::OpenOptions;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -175,7 +176,8 @@ impl Claims {
             Ok(meta) if !meta.is_file() => return Err(shown(&"not a file")),
             Ok(_) => {}
         }
-        let mut file: File = crate::files::open_plain(
+        // Held until this returns: the lock goes with the file, also when another has taken its name.
+        let mut file = crate::files::lock_plain(
             &self.path,
             OpenOptions::new()
                 .read(true)
@@ -184,7 +186,6 @@ impl Claims {
                 .truncate(false),
         )
         .map_err(|e| shown(&e))?;
-        file.lock().map_err(|e| shown(&e))?;
         if file.metadata().map_err(|e| shown(&e))?.len() > MAX_BYTES {
             return Err(shown(&"too large to be a claims file"));
         }
@@ -197,25 +198,31 @@ impl Claims {
             if !create {
                 return Err(shown(&"a write on a file opened to read"));
             }
-            let fresh = state.text(now);
-            file.seek(SeekFrom::Start(0)).map_err(|e| shown(&e))?;
-            file.set_len(0).map_err(|e| shown(&e))?;
-            file.write_all(fresh.as_bytes()).map_err(|e| shown(&e))?;
-            file.sync_data().map_err(|e| shown(&e))?;
+            crate::files::replace(&self.path, &state.text(now)).map_err(|e| shown(&e))?;
         }
-        // The lock goes with the file.
         Ok(result)
     }
 
     /// Hold `coins` until `until` (unix time) for this process, unless another holds one of them now. A hold this
     /// process has already is never cut short: [`Claims::release`] ends one early.
     pub fn hold_until(&self, coins: &[OutPoint], until: u64) -> Result<bool, String> {
+        Ok(self.hold_to(coins, |_| until)?.is_some())
+    }
+
+    /// [`Claims::hold_until`] the time that `end` makes of the time the file is ours: another process can have it
+    /// for a while first. Returns that end, or `None` when nothing is held.
+    fn hold_to(
+        &self,
+        coins: &[OutPoint],
+        end: impl FnOnce(u64) -> u64,
+    ) -> Result<Option<u64>, String> {
         let holder = self.holder.clone();
         self.with_lock(true, |state, now| {
             let elsewhere = state.held_elsewhere(&holder, now);
             if coins.iter().any(|coin| elsewhere.contains(coin)) {
-                return (false, false);
+                return (None, false);
             }
+            let until = end(now);
             for coin in coins {
                 let own = state
                     .coins
@@ -226,7 +233,7 @@ impl Claims {
                     None => state.coins.push((*coin, holder.clone(), until)),
                 }
             }
-            (true, true)
+            (Some(until), true)
         })
     }
 
@@ -300,8 +307,8 @@ impl WalletClaims for Claims {
         self.held_by_others()
     }
 
-    fn hold(&self, coins: &[OutPoint], seconds: u64) -> Result<bool, String> {
-        self.hold_until(coins, unix_now().saturating_add(seconds))
+    fn hold(&self, coins: &[OutPoint], seconds: u64) -> Result<Option<u64>, String> {
+        self.hold_to(coins, |now| now.saturating_add(seconds))
     }
 
     fn fresh_address(

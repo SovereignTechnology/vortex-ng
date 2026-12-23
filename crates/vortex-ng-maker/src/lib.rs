@@ -106,9 +106,10 @@ pub trait CommitmentKeeper: Send {
 pub trait WalletClaims: Send {
     /// The coins held by someone else now.
     fn held_elsewhere(&self) -> Result<HashSet<OutPoint>, String>;
-    /// Hold `coins` for this maker for `seconds`, or for longer if it holds them for longer already. `Ok(false)`,
-    /// and nothing held, if one of them is held elsewhere already.
-    fn hold(&self, coins: &[OutPoint], seconds: u64) -> Result<bool, String>;
+    /// Hold `coins` for this maker for `seconds`, or for longer if it holds them for longer already. Returns the unix
+    /// time those seconds end at, counted from when the coins are held; `Ok(None)`, and nothing held, if one of them
+    /// is held elsewhere already.
+    fn hold(&self, coins: &[OutPoint], seconds: u64) -> Result<Option<u64>, String>;
     /// The next address of `wallet`'s mixdepth `mixdepth` (its change chain when `change`) that no other user
     /// of the wallet has been given, now taken for good: `wallet` is moved past what others took.
     fn fresh_address(
@@ -868,7 +869,7 @@ impl Maker {
         // Held for the session's lifetime before they are shown: another user of the wallet that holds one
         // meanwhile wins it, and this round is refused.
         let coins: Vec<OutPoint> = selected.iter().map(|u| u.outpoint).collect();
-        self.hold(&coins, SESSION_TTL)?;
+        self.hold(&coins, SESSION_TTL, now)?;
         let cj = self.fresh_address((mixdepth + 1) % MIXDEPTHS, false)?;
         let change = self.fresh_address(mixdepth, true)?;
         let keys = self
@@ -1057,14 +1058,15 @@ impl Maker {
     }
 
     /// Hold `coins` for this maker among the wallet's other users for `seconds`, or fail if one of them has one.
-    fn hold(&self, coins: &[OutPoint], seconds: u64) -> Result<(), MakerError> {
-        let Some(claims) = &self.claims else {
-            return Ok(());
-        };
-        if claims.hold(coins, seconds).map_err(MakerError::Internal)? {
-            Ok(())
-        } else {
-            Err(MakerError::Liquidity)
+    /// Returns when that ends: the claims may have had to wait for those users, so it can be later than `now` and
+    /// `seconds`.
+    fn hold(&self, coins: &[OutPoint], seconds: u64, now: u64) -> Result<u64, MakerError> {
+        match &self.claims {
+            Some(claims) => claims
+                .hold(coins, seconds)
+                .map_err(MakerError::Internal)?
+                .ok_or(MakerError::Liquidity),
+            None => Ok(now.saturating_add(seconds)),
         }
     }
 
@@ -1169,11 +1171,11 @@ impl Maker {
         // Once the signatures are out, the taker can send the transaction, with or without us. So its coins stay
         // held for the wallet's other users too, and for this maker should it start again.
         let coins: Vec<OutPoint> = authed.our_utxos.keys().copied().collect();
-        self.hold(&coins, SIGNED_HOLD)?;
+        let until = self.hold(&coins, SIGNED_HOLD, now)?;
         for coin in coins {
             let round = SignedFor {
                 taker_coin: spends_proved_coin.then_some(authed.taker_coin),
-                until: now.saturating_add(SIGNED_HOLD),
+                until,
             };
             self.signed.insert(coin, round);
         }

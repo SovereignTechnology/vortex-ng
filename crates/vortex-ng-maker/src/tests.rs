@@ -1606,7 +1606,8 @@ fn the_keeper_is_rewritten_from_what_is_remembered_when_it_asks() {
 }
 
 /// Claims in memory, shared with the test: coins held by another user of the wallet, each hold taken for the
-/// maker with its seconds, and the highest address index handed out on each chain (mixdepth, change).
+/// maker with its seconds, how many seconds after `NOW` a hold begins, and the highest address index handed out on
+/// each chain (mixdepth, change).
 #[derive(Clone, Default)]
 struct MemoryClaims(std::sync::Arc<std::sync::Mutex<ClaimsState>>);
 
@@ -1614,6 +1615,7 @@ struct MemoryClaims(std::sync::Arc<std::sync::Mutex<ClaimsState>>);
 struct ClaimsState {
     elsewhere: HashSet<OutPoint>,
     ours: Vec<(OutPoint, u64)>,
+    waited: u64,
     issued: HashMap<(u32, bool), u32>,
 }
 
@@ -1622,13 +1624,13 @@ impl WalletClaims for MemoryClaims {
         Ok(self.0.lock().unwrap().elsewhere.clone())
     }
 
-    fn hold(&self, coins: &[OutPoint], seconds: u64) -> Result<bool, String> {
+    fn hold(&self, coins: &[OutPoint], seconds: u64) -> Result<Option<u64>, String> {
         let mut state = self.0.lock().unwrap();
         if coins.iter().any(|c| state.elsewhere.contains(c)) {
-            return Ok(false);
+            return Ok(None);
         }
         state.ours.extend(coins.iter().map(|coin| (*coin, seconds)));
-        Ok(true)
+        Ok(Some(NOW + state.waited + seconds))
     }
 
     fn fresh_address(
@@ -1700,6 +1702,27 @@ fn a_signed_rounds_coin_is_held_for_the_wallets_other_users_too() {
     assert_eq!(held, vec![(coin, SESSION_TTL), (coin, SIGNED_HOLD)]);
 }
 
+/// The claims had to wait for another user of the wallet, so the hold ends later than the `!tx` alone says. This
+/// maker keeps the coin from other takers for as long as from those users.
+#[test]
+fn a_signed_coin_is_kept_from_other_takers_until_its_hold_ends() {
+    let (one, mut chain) = new_taker();
+    let [two, three] = [2, 3].map(|byte| taker_on(&mut chain, byte));
+    let claims = MemoryClaims::default();
+    let mut maker = funded_maker();
+    maker.share_wallet(Box::new(claims.clone()));
+    let (session, ioauth) =
+        open_round(&mut maker, "J5one", &one, &chain, 400_000, NOW).expect("an !ioauth");
+    let change = 500_000 - 400_000 - 100 + 400;
+    let tx = tx_for(&session, &ioauth, &one, 400_000, change);
+    claims.0.lock().unwrap().waited = 20;
+    assert_eq!(private(&maker.handle("J5one", tx, &chain, NOW)[0]).0, "sig");
+
+    let end = NOW + 20 + SIGNED_HOLD;
+    assert!(open_round(&mut maker, "J5two", &two, &chain, 400_000, end - 1).is_none());
+    assert!(open_round(&mut maker, "J5three", &three, &chain, 400_000, end + 1).is_some());
+}
+
 /// Another user of the wallet has the coin by now, as when the claims file was replaced during the round.
 #[test]
 fn nothing_is_signed_for_a_coin_that_can_no_longer_be_held() {
@@ -1765,8 +1788,8 @@ impl WalletClaims for RaceClaims {
         Ok(HashSet::new())
     }
 
-    fn hold(&self, _coins: &[OutPoint], _seconds: u64) -> Result<bool, String> {
-        Ok(false)
+    fn hold(&self, _coins: &[OutPoint], _seconds: u64) -> Result<Option<u64>, String> {
+        Ok(None)
     }
 
     fn fresh_address(
