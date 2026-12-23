@@ -494,6 +494,79 @@ mod tests {
     }
 
     #[test]
+    fn a_write_that_fails_leaves_every_claim_as_it_was() {
+        let (dir, wallet) = wallet_in_new_dir("fails");
+        let file = dir.join("wallet.json.claims");
+        let (pool, maker) = (
+            Claims::open(&wallet).unwrap(),
+            Claims::open(&wallet).unwrap(),
+        );
+        let until = unix_now() + 600;
+        assert!(pool.hold_until(&[coin(1)], until).unwrap());
+        maker.fresh_address(&mut fresh_wallet(), 0, false).unwrap();
+        let before = std::fs::read_to_string(&file).unwrap();
+        // The new file cannot be made.
+        std::fs::create_dir(dir.join("wallet.json.claims.new")).unwrap();
+        assert!(maker.hold_until(&[coin(2)], until).is_err());
+        assert!(maker.fresh_address(&mut fresh_wallet(), 0, false).is_err());
+        assert!(pool.release(&[coin(1)]).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+        assert_eq!(maker.held_by_others().unwrap(), HashSet::from([coin(1)]));
+        // Once it can, the claims go on from there.
+        std::fs::remove_dir(dir.join("wallet.json.claims.new")).unwrap();
+        assert!(maker.hold_until(&[coin(2)], until).unwrap());
+        assert_eq!(pool.held_by_others().unwrap(), HashSet::from([coin(2)]));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn commands_that_write_at_once_lose_none_of_each_others_claims() {
+        let (dir, wallet) = wallet_in_new_dir("at-once");
+        let until = unix_now() + 600;
+        std::thread::scope(|scope| {
+            for thread in 0..8u8 {
+                let wallet = &wallet;
+                scope.spawn(move || {
+                    let claims = Claims::open(wallet).unwrap();
+                    for i in 0..10 {
+                        assert!(claims.hold_until(&[coin(thread * 10 + i)], until).unwrap());
+                    }
+                });
+            }
+        });
+        let held = Claims::open(&wallet).unwrap().held_by_others().unwrap();
+        assert_eq!(held, (0..80).map(coin).collect());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_hold_lasts_its_seconds_from_when_it_is_written() {
+        let (dir, wallet) = wallet_in_new_dir("waits");
+        let file = dir.join("wallet.json.claims");
+        let maker = Claims::open(&wallet).unwrap();
+        assert!(maker.hold_until(&[coin(1)], unix_now() + 600).unwrap());
+        // Another process has the file while the maker asks.
+        let other = std::fs::File::open(&file).unwrap();
+        other.lock().unwrap();
+        let freed = std::thread::scope(|scope| {
+            let held = scope.spawn(|| WalletClaims::hold(&maker, &[coin(2)], 60));
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            let freed = unix_now();
+            other.unlock().unwrap();
+            held.join().unwrap().unwrap();
+            freed
+        });
+        let text = std::fs::read_to_string(&file).unwrap();
+        let end = text
+            .lines()
+            .find(|line| line.contains(&coin(2).to_string()))
+            .and_then(|line| line.rsplit(' ').next()?.parse::<u64>().ok())
+            .unwrap();
+        assert!(end >= freed + 60, "{end} is less than 60 after {freed}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_command_that_only_reads_creates_nothing() {
         let (dir, wallet) = wallet_in_new_dir("reads");
         let claims = Claims::open(&wallet).unwrap();

@@ -170,6 +170,23 @@ mod tests {
     }
 
     #[test]
+    fn a_replaced_file_stays_its_owners() {
+        let dir = new_dir("owner");
+        let path = dir.join("w.claims");
+        std::fs::write(&path, "old").unwrap();
+        // Only root can give a file away, and only root's commands need this.
+        if std::os::unix::fs::chown(&path, Some(4_321), Some(4_322)).is_ok() {
+            replace(&path, "new").unwrap();
+            let now = std::fs::metadata(&path).unwrap();
+            assert_eq!((now.uid(), now.gid()), (4_321, 4_322));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        } else {
+            eprintln!("not checked: this needs root");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_lock_waits_for_the_file_the_name_ends_up_at() {
         let dir = new_dir("lock");
         let path = dir.join("w.avoid");
