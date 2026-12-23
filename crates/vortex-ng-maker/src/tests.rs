@@ -643,7 +643,7 @@ fn a_fee_that_covers_the_whole_round_still_shows_a_coin() {
 fn a_coin_of_an_open_round_is_not_shown_to_another_taker() {
     let coins: Vec<OutPoint> = maker_coins().into_iter().map(|(coin, _)| coin).collect();
     let (one, mut chain) = new_taker();
-    let [two, three, four, five] = [2, 3, 4, 5].map(|byte| taker_on(&mut chain, byte));
+    let [two, three, four, five, six] = [2, 3, 4, 5, 6].map(|byte| taker_on(&mut chain, byte));
     let mut maker = funded_maker();
     let mut round = |nick: &str, taker: &Taker, now: u64| {
         let opened = open_round(&mut maker, nick, taker, &chain, 200_000, now);
@@ -664,11 +664,55 @@ fn a_coin_of_an_open_round_is_not_shown_to_another_taker() {
     // What is offered does not follow the open rounds: it would tell everyone when one begins.
     assert_eq!(maker.liquidity().unwrap(), 800_000);
 
-    // Both rounds are past their time: the coins are free again.
-    let later = NOW + SESSION_TTL + 1;
-    let (_, ioauth) =
-        open_round(&mut maker, "J5five", &five, &chain, 200_000, later).expect("an !ioauth");
-    assert_eq!(ioauth.utxos, vec![coins[0]]);
+    // Both sessions are over. J5two sent no `!tx`, so its coin is free again. J5one can still send what we
+    // signed: its coin is kept for longer.
+    let mut shown = |nick: &str, taker: &Taker, now: u64| {
+        let opened = open_round(&mut maker, nick, taker, &chain, 200_000, now);
+        opened.map(|(_, ioauth)| ioauth.utxos)
+    };
+    let sessions_over = NOW + SESSION_TTL + 1;
+    assert_eq!(shown("J5five", &five, sessions_over), Some(vec![coins[1]]));
+    let hold_over = NOW + SIGNED_HOLD + 1;
+    assert_eq!(shown("J5six", &six, hold_over), Some(vec![coins[0]]));
+}
+
+/// A `!push` ends the session, but whether the transaction reached the network is not known: the node may have
+/// refused it just now, and its taker can send it again later.
+#[test]
+fn a_pushed_rounds_coin_is_kept_from_other_takers() {
+    let (one, mut chain) = new_taker();
+    let [two, three] = [2, 3].map(|byte| taker_on(&mut chain, byte));
+    let mut maker = funded_maker();
+    let (session, ioauth) =
+        open_round(&mut maker, "J5one", &one, &chain, 400_000, NOW).expect("an !ioauth");
+    let change = 500_000 - 400_000 - 100 + 400;
+    let tx = tx_for(&session, &ioauth, &one, 400_000, change);
+    let Command::Encrypted { ciphertext, .. } = &tx else {
+        unreachable!()
+    };
+    let push = Command::Push(session.decrypt(ciphertext).unwrap());
+    assert_eq!(private(&maker.handle("J5one", tx, &chain, NOW)[0]).0, "sig");
+    let out = maker.handle("J5one", push, &chain, NOW);
+    assert!(matches!(out[..], [Outgoing::Broadcast(_)]));
+
+    // The node still shows the coin unspent, and only that coin covers the next round.
+    assert!(open_round(&mut maker, "J5two", &two, &chain, 400_000, NOW).is_none());
+    let hold_over = NOW + SIGNED_HOLD + 1;
+    assert!(open_round(&mut maker, "J5three", &three, &chain, 400_000, hold_over).is_some());
+}
+
+/// Whoever stops after the `!ioauth` keeps our coins from other takers for as long as we wait for its `!tx`.
+#[test]
+fn a_round_without_its_tx_is_over_sooner() {
+    let (one, mut chain) = new_taker();
+    let [two, three] = [2, 3].map(|byte| taker_on(&mut chain, byte));
+    let mut maker = funded_maker();
+    // The `!auth` comes a second after the `!fill`: the time counts from then.
+    assert!(open_round(&mut maker, "J5one", &one, &chain, 400_000, NOW).is_some());
+    let last = NOW + 1 + AUTHED_TTL;
+    assert_eq!(maker.progress("J5one", last), 2);
+    assert!(open_round(&mut maker, "J5two", &two, &chain, 400_000, last - 1).is_none());
+    assert!(open_round(&mut maker, "J5three", &three, &chain, 400_000, last).is_some());
 }
 
 /// A maker of the taker's earlier round has that round's proof. While the taker's next round is open with us,

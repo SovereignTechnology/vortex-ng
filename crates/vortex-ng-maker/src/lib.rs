@@ -240,10 +240,17 @@ const MAX_FILL_REPEATS: u8 = 3;
 /// Most sessions waiting for their `!auth`. A `!fill` costs its sender nothing, so these have a table of their
 /// own, large enough that a burst of them does not push out a real taker between its `!fill` and its `!auth`.
 pub const MAX_WAITING_SESSIONS: usize = 4_096;
-/// Seconds a session may take from `!fill` to the end, signed rounds waiting for a `!push` included
+/// Seconds a session may take from its `!auth` to the end, a signed round waiting for its `!push` included
 /// (joinmarket-ng's `session_timeout_sec` default). Older sessions are forgotten, so quiet takers and
 /// finished rounds cannot fill the table.
 pub const SESSION_TTL: u64 = 300;
+/// Seconds a session may wait between its `!auth` and a valid `!tx`, as in joinmarket-ng. Other takers are not
+/// shown its coins meanwhile, so whoever stops there must not keep them for long.
+pub const AUTHED_TTL: u64 = 180;
+/// Seconds our coins in a transaction we signed are kept from other takers, whatever becomes of the session. Its
+/// taker can send it at any time: after its session, when it waits for a channel's peer first or asked a maker to
+/// push it that did not. One that never sends it keeps the coins from us for no longer than this.
+pub const SIGNED_HOLD: u64 = 600;
 /// Seconds a session may wait between `!fill` and a valid `!auth`. A `!fill` proves nothing yet, so it must
 /// not hold a place for long, and when their table is full a random such session gives way to a new one.
 pub const FILLED_TTL: u64 = 60;
