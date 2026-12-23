@@ -22,6 +22,7 @@ use vortex_ng_core::bitcoin::{
     Amount, Block, CompactTarget, Network, OutPoint, ScriptBuf, Sequence, TxIn, TxMerkleNode,
     TxOut, Txid, Witness, absolute,
 };
+use vortex_ng_core::bond::BondProof;
 use vortex_ng_core::line::sign_line;
 use vortex_ng_core::offer::Pit;
 use vortex_ng_core::protocol::NOSTR_HOSTID;
@@ -1634,7 +1635,7 @@ fn a_line_of_thousands_of_commands_is_not_read() {
 #[test]
 fn past_the_cap_a_channel_keeps_a_sample_of_who_answered() {
     let mut book: ChannelAnswers<u8> = ChannelAnswers::new();
-    let mut no_bonds = |_: &str, _: &str| false;
+    let mut no_bonds = |_: &str, _: &str| None;
     for i in 0..MAX_ANSWERING_NICKS {
         assert!(
             book.place(&format!("J5first{i}"), &0, i as u64, 0, None, &mut no_bonds)
@@ -1659,52 +1660,129 @@ fn past_the_cap_a_channel_keeps_a_sample_of_who_answered() {
     assert_eq!(book.answers.len(), MAX_ANSWERING_NICKS);
 }
 
+/// Bond number `n`, worth `value`.
+fn numbered_bond(n: usize, value: u64) -> VerifiedBond {
+    let outpoint = OutPoint {
+        txid: Txid::from_byte_array([7; 32]),
+        vout: n as u32,
+    };
+    VerifiedBond { outpoint, value }
+}
+
+/// A claim to bond number `n`, whose proof is just that number.
+fn claim(n: usize) -> Option<Claim> {
+    Some(Claim {
+        proof: n.to_string(),
+        bond: numbered_bond(n, 0).outpoint,
+    })
+}
+
 #[test]
 fn past_the_cap_a_real_bond_keeps_its_place_and_gets_one() {
     let mut book: ChannelAnswers<u8> = ChannelAnswers::new();
     let asked = std::cell::Cell::new(0usize);
-    let mut real = |maker: &str, _: &str| {
+    let mut real = |maker: &str, proof: &str| {
         asked.set(asked.get() + 1);
-        maker.starts_with("J5bond")
+        let real = maker.starts_with("J5bond");
+        real.then(|| numbered_bond(proof.parse().unwrap(), 1))
     };
-    // Every nick shows a proof; only the bonds' stand up.
+    // Every nick claims a bond; only two of the bonds are real.
     for i in 0..MAX_ANSWERING_NICKS {
         let nick = if i == 0 {
             "J5bond0".to_string()
         } else {
             format!("J5first{i}")
         };
-        let answer = book.place(&nick, &0, i as u64, 0, None, &mut real).unwrap();
-        answer.proof = Some("a proof".into());
+        assert!(
+            book.place(&nick, &0, i as u64, 0, claim(i), &mut real)
+                .is_some()
+        );
     }
     // Nothing is asked of the chain while there are places left.
     assert_eq!(asked.get(), 0);
     // Later nicks land inside the table and push others out, but never the bond.
-    for i in 0..5 * MAX_ANSWERING_NICKS as u64 {
-        book.place(
-            &format!("J5later{i}"),
-            &0,
-            0,
-            i * 7_919,
-            Some("a proof"),
-            &mut real,
-        );
+    for i in 0..5 * MAX_ANSWERING_NICKS {
+        let (nick, draw) = (format!("J5later{i}"), i as u64 * 7_919);
+        book.place(&nick, &0, 0, draw, claim(10_000 + i), &mut real);
     }
     assert!(book.answers.contains_key("J5bond0"));
     assert_eq!(book.answers.len(), MAX_ANSWERING_NICKS);
     // A draw past the table turns a newcomer away, unless its bond is real.
     let past = MAX_ANSWERING_NICKS as u64;
     assert!(
-        book.place("J5plain", &0, 0, past, Some("a proof"), &mut real)
+        book.place("J5plain", &0, 0, past, claim(20_000), &mut real)
             .is_none()
     );
     assert!(
-        book.place("J5bond1", &0, 0, past, Some("a proof"), &mut real)
+        book.place("J5bond1", &0, 0, past, claim(20_001), &mut real)
             .is_some()
     );
     assert!(book.answers.contains_key("J5bond0") && book.answers.contains_key("J5bond1"));
     // The proofs held when the places ran out, then one per newcomer.
     assert!(asked.get() > MAX_ANSWERING_NICKS);
+}
+
+#[test]
+fn a_bond_holds_one_place_however_many_nicks_show_it() {
+    let mut book: ChannelAnswers<u8> = ChannelAnswers::new();
+    let asked = std::cell::Cell::new(0usize);
+    let mut real = |_: &str, proof: &str| {
+        asked.set(asked.get() + 1);
+        Some(numbered_bond(proof.parse().unwrap(), 1))
+    };
+    for i in 0..MAX_ANSWERING_NICKS {
+        let nick = format!("J5same{i}");
+        assert!(book.place(&nick, &0, 0, 0, claim(1), &mut real).is_some());
+    }
+    // A maker with a bond of its own gets a place, and keeps it whatever comes after.
+    assert!(
+        book.place("J5other", &0, 0, 0, claim(2), &mut real)
+            .is_some()
+    );
+    for i in 0..5 * MAX_ANSWERING_NICKS {
+        let nick = format!("J5again{i}");
+        book.place(&nick, &0, 0, i as u64 * 7_919, claim(1), &mut real);
+    }
+    // A nick that claims it only once it has a place holds that place without it.
+    book.place("J5slow", &0, 0, 0, None, &mut real).unwrap();
+    let slow = book.placed("J5slow", claim(1), &mut real).unwrap();
+    assert!(slow.claim.is_some() && slow.bond.is_none());
+    assert!(book.answers.contains_key("J5other"));
+    let held = book.answers.values().filter(|a| a.bond.is_some()).count();
+    assert_eq!(held, 2);
+    assert_eq!(asked.get(), 2, "once per bond, not per nick");
+}
+
+#[test]
+fn when_every_place_is_held_by_a_bond_the_more_valuable_ones_stay() {
+    let mut book: ChannelAnswers<u8> = ChannelAnswers::new();
+    // Each bond is worth its number.
+    let mut real = |_: &str, proof: &str| {
+        let n = proof.parse().unwrap();
+        Some(numbered_bond(n, n as u64))
+    };
+    for i in 0..MAX_ANSWERING_NICKS {
+        let nick = format!("J5bond{}", 100 + i);
+        assert!(
+            book.place(&nick, &0, 0, 0, claim(100 + i), &mut real)
+                .is_some()
+        );
+    }
+    // Worth less than the least of them, or nothing: turned away, however lucky the draw.
+    assert!(
+        book.place("J5small", &0, 0, 0, claim(99), &mut real)
+            .is_none()
+    );
+    assert!(book.place("J5plain", &0, 0, 0, None, &mut real).is_none());
+    // Worth more: the least valuable goes, even if the draw is unlucky.
+    let unlucky = MAX_ANSWERING_NICKS as u64;
+    assert!(
+        book.place("J5large", &0, 0, unlucky, claim(50_000), &mut real)
+            .is_some()
+    );
+    assert!(!book.answers.contains_key("J5bond100"));
+    assert!(book.answers.contains_key("J5bond101"));
+    assert_eq!(book.answers.len(), MAX_ANSWERING_NICKS);
 }
 
 #[tokio::test]
@@ -1929,7 +2007,8 @@ async fn a_flood_of_nicks_does_not_push_out_a_real_bond() {
         |maker, _proof, us| {
             asked += 1;
             assert_eq!(us, "J5taker");
-            bonded.iter().any(|nick| nick == maker)
+            let n = bonded.iter().position(|nick| nick == maker)?;
+            Some(numbered_bond(n, 1))
         },
     )
     .await
@@ -1945,6 +2024,51 @@ async fn a_flood_of_nicks_does_not_push_out_a_real_bond() {
         asked > MAX_ANSWERING_NICKS && asked <= MAX_BOND_LOOKUPS,
         "{asked}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_bond_shown_by_many_nicks_does_not_keep_out_another() {
+    use vortex_ng_channel::testing::mock_channel;
+    use vortex_ng_core::bitcoin::secp256k1::{Secp256k1, SecretKey};
+    use vortex_ng_core::bond::BondTemplate;
+    use vortex_ng_core::nick::NickIdentity;
+
+    let secp = Secp256k1::new();
+    let (mut channel, handle) = mock_channel("J5taker", false);
+    let answer = |maker: &NickIdentity, bond: u8| {
+        let key = SecretKey::from_slice(&[bond; 32]).unwrap();
+        let outpoint = numbered_bond(bond.into(), 1).outpoint;
+        let proof = BondTemplate::new(&secp, &key, outpoint, 1_893_456_000, 300)
+            .proof(&secp, "J5taker", maker.nick())
+            .to_base64()
+            .unwrap();
+        let line = format!("0 10000 100000000 0 500!tbond {proof}");
+        handle.deliver_private(maker, "J5taker", "sw0absoffer", &line, "a");
+    };
+    // As many nicks as there are places answer first, all with the same real bond, then a maker with its own.
+    for _ in 0..MAX_ANSWERING_NICKS {
+        answer(&NickIdentity::generate(), 1);
+    }
+    let late = NickIdentity::generate();
+    answer(&late, 2);
+    handle.close();
+    let mut asked = 0usize;
+    let book = fetch_orderbook_with_bonds(
+        &mut channel,
+        "regtest",
+        // The gathering ends with the last line, however long that takes in an unoptimised build.
+        Duration::from_secs(300),
+        |_| Some(0),
+        |_, proof, _| {
+            asked += 1;
+            let outpoint = BondProof::from_base64(proof).unwrap().outpoint;
+            Some(VerifiedBond { outpoint, value: 1 })
+        },
+    )
+    .await
+    .unwrap();
+    assert!(book.proofs.contains_key(late.nick()), "it got no place");
+    assert_eq!(asked, 2, "once per bond, not per nick");
 }
 
 /// A mock channel whose `!fill`s all wait until `parties` of them have been asked for: sent one after
