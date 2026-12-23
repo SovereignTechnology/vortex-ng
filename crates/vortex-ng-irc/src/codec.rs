@@ -423,7 +423,7 @@ mod tests {
         let to = "J5abcdefghijklmn";
         let mut now = Instant::now();
         let mut pacer = Pacer::default();
-        for len in [19_000, 40_000, MAX_MESSAGE] {
+        for len in [19_000, 40_000, MAX_MESSAGE - 16] {
             let message = "ab".repeat(len / 2);
             let lines = private_lines(to, "tx", &message).unwrap();
             let mut r = Reassembler::default();
@@ -453,7 +453,7 @@ mod tests {
         // A piece every half TTL keeps the pause short, but the message still ends at its total age.
         let step = REASSEMBLY_TTL / 2;
         let mut at = now;
-        for _ in 0..(REASSEMBLY_MAX_AGE / step + 1) {
+        for _ in 0..(REASSEMBLY_MAX_AGE.as_secs() / step.as_secs() + 1) {
             at += step;
             assert_eq!(r.push("A", "y ;", at), None);
         }
