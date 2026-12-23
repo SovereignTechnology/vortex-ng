@@ -58,10 +58,14 @@ impl PitWallet {
 
     /// Bring every mixdepth up to the source's tip. A new wallet starts at `birthday` (blocks below it
     /// are not scanned). If the source reorganised, the wallet rewinds to the highest checkpoint the
-    /// source still agrees with and re-applies from there. Returns the synced height. When the source fails
-    /// ([`WalletError::Source`]), the blocks applied so far stay, and another call goes on from them.
+    /// source still agrees with and re-applies from there. A source whose tip is below what the wallet
+    /// has already synced is refused before anything is dropped: it may be a stale or rolled-back node,
+    /// and the wallet must not show orphaned coins as confirmed. Returns the synced height. When the
+    /// source fails ([`WalletError::Source`]), the blocks applied so far stay, and another call goes on
+    /// from them.
     pub fn sync(&mut self, source: &impl BlockSource, birthday: u32) -> Result<u32, WalletError> {
         let tip = source.tip_height().map_err(WalletError::Source)?;
+        let synced = self.synced_height();
         // Find the highest checkpoint the source agrees with (genesis always, on the right network).
         let mut connect = None;
         for cp in self.checkpoints() {
@@ -76,6 +80,11 @@ impl PitWallet {
         let connect = connect.ok_or_else(|| {
             WalletError::CannotConnect("source shares no block with the wallet".into())
         })?;
+        if tip < synced {
+            return Err(WalletError::CannotConnect(format!(
+                "source tip {tip} is below the wallet's synced height {synced}"
+            )));
+        }
         self.bonds.drop_above(connect.height);
         let mut height = if connect.height == 0 {
             birthday.max(1)
@@ -225,6 +234,37 @@ mod tests {
         assert_eq!(w.sync(&chain, 2).unwrap(), 4);
         assert_eq!(w.confirmed_balance(1).unwrap(), Amount::from_sat(71_000));
         assert_eq!(w.sync(&chain, 2).unwrap(), 4, "idempotent at the tip");
+    }
+
+    #[test]
+    fn a_shorter_source_is_refused_and_leaves_the_wallet_alone() {
+        let mut w = wallet();
+        let addr = w.next_receive_address(0).unwrap();
+        let chain = Chain::new();
+        chain.mine(vec![], 0); // 1
+        chain.mine(
+            vec![TxOut {
+                value: Amount::from_sat(40_000),
+                script_pubkey: addr.script_pubkey(),
+            }],
+            0,
+        ); // 2
+        chain.mine(vec![], 0); // 3
+        chain.mine(vec![], 0); // 4
+        assert_eq!(w.sync(&chain, 1).unwrap(), 4);
+        assert_eq!(w.confirmed_balance(0).unwrap(), Amount::from_sat(40_000));
+        // The node is shorter but its blocks 0..=2 are the same: refuse rather than leave 3, 4 in place.
+        chain.truncate(3);
+        let err = w.sync(&chain, 1).unwrap_err();
+        assert!(matches!(err, WalletError::CannotConnect(_)), "{err:?}");
+        assert_eq!(w.synced_height(), 4);
+        assert_eq!(w.confirmed_balance(0).unwrap(), Amount::from_sat(40_000));
+        // A longer branch on top of the rollback then rewinds cleanly and drops the orphaned payment.
+        chain.mine(vec![], 7); // 3'
+        chain.mine(vec![], 7); // 4'
+        chain.mine(vec![], 7); // 5'
+        assert_eq!(w.sync(&chain, 1).unwrap(), 5);
+        assert_eq!(w.confirmed_balance(0).unwrap(), Amount::ZERO);
     }
 
     #[test]
