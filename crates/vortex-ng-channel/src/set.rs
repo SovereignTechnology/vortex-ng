@@ -452,15 +452,16 @@ impl Channel for ChannelSet {
             })
             .await;
             drop(waiting);
-            self.first = (channel + 1) % count;
             let incoming = match next {
                 Next::Closed => {
                     self.closed[channel] = true;
+                    self.first = (channel + 1) % count;
                     continue;
                 }
                 Next::Timeout => return Next::Timeout,
                 Next::Message(incoming) => incoming,
             };
+            self.first = (channel + 1) % count;
             let set_route = |route: AnyRoute| SetRoute { channel, route };
             let message = match incoming {
                 Incoming::Private { msg, route } => {
