@@ -25,6 +25,11 @@ pub(crate) struct RestartingNode {
 
 impl RestartingNode {
     pub(crate) fn start(away: usize, gone: bool) -> RestartingNode {
+        RestartingNode::start_on(away, gone, "regtest")
+    }
+
+    /// One that says it is on `back_on` once it has restarted.
+    pub(crate) fn start_on(away: usize, gone: bool, back_on: &'static str) -> RestartingNode {
         let dir = std::env::temp_dir().join(format!(
             "vortex-ng-mix-node-{}-{:016x}",
             std::process::id(),
@@ -52,7 +57,8 @@ impl RestartingNode {
                     (true, false) => Some(5),
                     (true, true) => None,
                 };
-                match answer(stream, cookie, depth) {
+                let network = if restarted { back_on } else { "regtest" };
+                match answer(stream, cookie, depth, network) {
                     Some(true) if !restarted => {
                         cookie = "__cookie__:second";
                         std::fs::write(&file, cookie).unwrap();
@@ -73,6 +79,12 @@ impl RestartingNode {
         }
     }
 
+    /// A login nobody has checked the network of; `None` when the node's cookie file cannot be read.
+    pub(crate) fn unchecked_login(&self) -> Option<CoreRpc> {
+        let auth = Auth::CookieFile(self.cookie_file.clone());
+        CoreRpc::new(&self.url, &auth, Duration::from_secs(20)).ok()
+    }
+
     pub(crate) fn mix_node(
         &self,
         limit: Duration,
@@ -83,6 +95,7 @@ impl RestartingNode {
             panic!("the first login")
         };
         MixNode {
+            network: Network::Regtest,
             chain,
             connect,
             poll: Duration::from_millis(20),
@@ -99,7 +112,12 @@ impl Drop for RestartingNode {
 
 /// Answer one request, a coin being `depth` deep, or gone: whether it asked for a coin, or `None` when its
 /// login was refused.
-fn answer(stream: std::net::TcpStream, cookie: &str, depth: Option<u32>) -> Option<bool> {
+fn answer(
+    stream: std::net::TcpStream,
+    cookie: &str,
+    depth: Option<u32>,
+    network: &str,
+) -> Option<bool> {
     use std::io::{BufRead, BufReader, Read, Write};
     use vortex_ng_core::bitcoin::base64::Engine;
     use vortex_ng_core::bitcoin::base64::engine::general_purpose::STANDARD;
@@ -138,7 +156,7 @@ fn answer(stream: std::net::TcpStream, cookie: &str, depth: Option<u32>) -> Opti
     } else if request["method"] == "getblockhash" {
         serde_json::json!(genesis_block(Network::Regtest).block_hash())
     } else {
-        serde_json::json!({"chain": "regtest", "blocks": 200})
+        serde_json::json!({"chain": network, "blocks": 200})
     };
     let text =
         serde_json::json!({"result": result, "error": null, "id": request["id"]}).to_string();

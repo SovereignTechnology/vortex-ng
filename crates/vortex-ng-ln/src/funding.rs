@@ -531,6 +531,57 @@ fn read_updates(mut reader: impl Read, to: Sender<Result<Value, StreamEnd>>) {
     )));
 }
 
+impl Lnd {
+    /// Drop the channel that waits at `funding` for its funding transaction, once that transaction can never confirm:
+    /// `false` when none waits there. The caller knows that it cannot: it never went out and nobody is left who could
+    /// send it (the program that opened the channel was stopped first), or another transaction that spends one of its
+    /// inputs is buried deep enough. A channel that is open, or closing, is never dropped: that would lose its coins.
+    pub fn abandon_waiting(&self, funding: OutPoint) -> Result<bool, FundingError> {
+        let pending = self.call("GET", "/v1/channels/pending", None)?;
+        if !waits_to_open(&pending, funding)? {
+            return Ok(false);
+        }
+        self.abandon_at(funding)
+    }
+
+    /// Drop the node's pending channel at `funding`, whose transaction never went out: `false` when the node holds
+    /// none there.
+    fn abandon_at(&self, funding: OutPoint) -> Result<bool, FundingError> {
+        let dropped = self.call(
+            "DELETE",
+            &format!(
+                "/v1/channels/abandon/{}/{}?i_know_what_i_am_doing=true",
+                funding.txid, funding.vout
+            ),
+            None,
+        );
+        match dropped {
+            Ok(_) => Ok(true),
+            Err(e) if e.0.contains(NO_SUCH_CHANNEL) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+/// Whether `pending`, LND's list of pending channels, has one at `funding` that waits for its funding transaction.
+fn waits_to_open(pending: &Value, funding: OutPoint) -> Result<bool, FundingError> {
+    let opening = pending
+        .get("pending_open_channels")
+        .and_then(Value::as_array)
+        .ok_or_else(|| funding_fail("the node's list of pending channels has no list of opens"))?;
+    let funding = funding.to_string();
+    for open in opening {
+        let point = open
+            .pointer("/channel/channel_point")
+            .and_then(Value::as_str)
+            .ok_or_else(|| funding_fail("the node lists a pending channel without its outpoint"))?;
+        if point == funding {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// An open on an LND node, waiting for its funding transaction.
 pub struct LndPending {
     lnd: Lnd,
@@ -575,28 +626,10 @@ impl LndPending {
         STANDARD.encode(self.pending_id)
     }
 
-    /// Drop the node's pending channel at `funding`, whose transaction never went out: `false` when the node holds
-    /// none there.
-    fn abandon_at(&self, funding: OutPoint) -> Result<bool, FundingError> {
-        let dropped = self.lnd.call(
-            "DELETE",
-            &format!(
-                "/v1/channels/abandon/{}/{}?i_know_what_i_am_doing=true",
-                funding.txid, funding.vout
-            ),
-            None,
-        );
-        match dropped {
-            Ok(_) => Ok(true),
-            Err(e) if e.0.contains(NO_SUCH_CHANNEL) => Ok(false),
-            Err(e) => Err(e.into()),
-        }
-    }
-
     /// Drop the channel the node said is pending at `at`, tried again for a while when the node is away for a moment.
     fn abandon_pending(&self, at: OutPoint) -> Result<Option<OutPoint>, FundingError> {
         let by = Instant::now() + SETTLE_WINDOW;
-        drop_if_pending(at, true, by, SETTLE_POLL, |at| self.abandon_at(at))
+        drop_if_pending(at, true, by, SETTLE_POLL, |at| self.lnd.abandon_at(at))
     }
 
     /// The next update, or an error once `until` has passed.
@@ -772,7 +805,7 @@ impl PendingChannel for LndPending {
             || {
                 let _ = shim_cancel();
             },
-            |at| self.abandon_at(at),
+            |at| self.lnd.abandon_at(at),
         )
     }
 
@@ -963,6 +996,30 @@ mod tests {
             );
             assert!(decoder.ended());
         }
+    }
+
+    #[test]
+    fn only_a_channel_that_waits_for_its_funding_is_dropped_after_a_restart() {
+        let at = |byte: u8, vout: u32| OutPoint {
+            txid: Txid::from_byte_array([byte; 32]),
+            vout,
+        };
+        let listed = |point: OutPoint| json!({"channel": {"channel_point": point.to_string()}});
+        let pending = json!({
+            "pending_open_channels": [listed(at(1, 0)), listed(at(2, 3))],
+            "pending_force_closing_channels": [listed(at(4, 0))],
+            "waiting_close_channels": [listed(at(5, 0))],
+        });
+        assert!(waits_to_open(&pending, at(2, 3)).unwrap());
+        // Another output of the same transaction, a channel the node does not list as pending (it is open, say), and
+        // those that are closing.
+        for other in [at(2, 0), at(3, 0), at(4, 0), at(5, 0)] {
+            assert!(!waits_to_open(&pending, other).unwrap(), "{other}");
+        }
+        assert!(!waits_to_open(&json!({"pending_open_channels": []}), at(1, 0)).unwrap());
+        // An answer that cannot be read is no answer: never "there is none".
+        assert!(waits_to_open(&json!({}), at(1, 0)).is_err());
+        assert!(waits_to_open(&json!({"pending_open_channels": [{}]}), at(1, 0)).is_err());
     }
 
     #[test]

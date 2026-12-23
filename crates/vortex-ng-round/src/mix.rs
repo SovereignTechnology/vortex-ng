@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use vortex_ng_chain::CoreRpc;
-use vortex_ng_core::bitcoin::OutPoint;
+use vortex_ng_core::bitcoin::{Network, OutPoint};
 use vortex_ng_core::offer::Pit;
 use vortex_ng_node::UsedMaker;
 use vortex_ng_nostr::client::unix_now;
@@ -15,7 +15,7 @@ use vortex_ng_wallet::{MIXDEPTHS, PitWallet, WalletError};
 
 use crate::avoid::{AVOID_FOR_SECS, AvoidLog};
 use crate::coins::{Pick, open_pit_wallet, spendable_coins};
-use crate::{Failure, failed};
+use crate::{Failure, failed, wrong_network};
 
 /// How often a mix looks at the node while it waits for a round's coin to confirm, or for the node itself.
 const MIX_POLL: Duration = Duration::from_secs(10);
@@ -33,6 +33,8 @@ const MIX_TELL: Duration = Duration::from_secs(30 * 60);
 /// A mix's node, which may be away for a while: a mix runs for hours, and a node is restarted meanwhile. `connect`
 /// logs in to it anew, since a restarted node has a new cookie; `poll` is how often it is asked again.
 pub struct MixNode<C> {
+    /// The network it has to be on, at every login.
+    pub(crate) network: Network,
     pub(crate) chain: CoreRpc,
     pub(crate) connect: C,
     pub(crate) poll: Duration,
@@ -40,10 +42,15 @@ pub struct MixNode<C> {
 }
 
 impl<C: Fn() -> Result<CoreRpc, Failure>> MixNode<C> {
-    /// The node `connect` logs in to, now for the first time.
-    pub fn new(connect: C) -> Result<MixNode<C>, Failure> {
+    /// The node on `network` that `connect` logs in to, now for the first time.
+    pub fn new(network: Network, connect: C) -> Result<MixNode<C>, Failure> {
+        let chain = connect()?;
+        if let Some(why) = wrong_network(&chain, network).map_err(failed)? {
+            return Err(failed(why));
+        }
         Ok(MixNode {
-            chain: connect()?,
+            network,
+            chain,
             connect,
             poll: MIX_POLL,
             limit: MIX_WAIT_LIMIT,
@@ -57,13 +64,17 @@ impl<C: Fn() -> Result<CoreRpc, Failure>> MixNode<C> {
         let mut told: Option<Instant> = None;
         loop {
             let why = match (self.connect)() {
-                Ok(chain) => {
-                    self.chain = chain;
-                    if told.is_some() {
-                        println!("The node answers again.");
+                Ok(chain) => match wrong_network(&chain, self.network) {
+                    Ok(Some(why)) => why,
+                    // One that is gone again already is found out by whoever asks it next.
+                    Ok(None) | Err(_) => {
+                        self.chain = chain;
+                        if told.is_some() {
+                            println!("The node answers again.");
+                        }
+                        return Ok(told.is_some());
                     }
-                    return Ok(told.is_some());
-                }
+                },
                 Err(Failure::Failed(why)) => why,
                 Err(usage) => return Err(usage),
             };
@@ -236,6 +247,9 @@ pub fn mix<C: Fn() -> Result<CoreRpc, Failure>>(
         ..
     } = *plan;
     plan.check()?;
+    if node.network != file.network() {
+        return Err(failed("the mix's node is not for the wallet's network"));
+    }
     // Every maker and bond of this mix stays out of its later rounds, however long it runs: the ledger keeps one
     // for a week from its last record, so the makers of earlier rounds are recorded again before each round, and
     // once more after the last, for the week from there.
@@ -345,6 +359,20 @@ mod tests {
     }
 
     #[test]
+    fn a_mix_goes_on_with_no_node_on_another_network() {
+        let node = RestartingNode::start(0, false);
+        let real = node.mix_node(Duration::from_secs(20)).connect;
+        let refused = MixNode::new(Network::Signet, &real);
+        assert!(matches!(refused, Err(Failure::Failed(why)) if why.contains("not signet")));
+        // One that comes back as another is waited for as if it were away, and the mix gives up in the end.
+        let mut waiting = MixNode::new(Network::Regtest, &real).unwrap();
+        waiting.network = Network::Signet;
+        waiting.poll = Duration::from_millis(5);
+        waiting.limit = Duration::from_millis(100);
+        assert!(matches!(waiting.back(), Err(Failure::Failed(why)) if why.contains("not signet")));
+    }
+
+    #[test]
     fn a_waiting_mix_rides_out_its_nodes_restart() {
         let coin = OutPoint {
             txid: Txid::from_byte_array([7; 32]),
@@ -406,6 +434,7 @@ mod tests {
         let mix = |outages: bool| {
             logins.set(0);
             let mut waiting = MixNode {
+                network: Network::Regtest,
                 chain: gone(),
                 connect: || {
                     logins.set(logins.get() + 1);
