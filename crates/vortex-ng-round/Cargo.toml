@@ -1,0 +1,28 @@
+[package]
+name = "vortex-ng-round"
+description = "A taker's CoinJoin rounds on a wallet file: its coins, its channel, and the files its commands share"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+vortex-ng-core = { workspace = true }
+vortex-ng-wallet = { workspace = true }
+vortex-ng-channel = { workspace = true }
+vortex-ng-chain = { workspace = true }
+vortex-ng-ln = { workspace = true }
+vortex-ng-nostr = { workspace = true }
+vortex-ng-maker = { workspace = true }
+vortex-ng-taker = { workspace = true }
+vortex-ng-node = { workspace = true }
+tokio = { workspace = true }
+rustix = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

@@ -54,6 +54,7 @@ unaudited: mainnet wallets are refused. Do not use it with real funds.**
 | `vortex-ng-chain` | Chain backend over Core-compatible JSON-RPC (Bitcoin Core or rbitcoin) |
 | `vortex-ng-ln` | LND: a node's coins and signatures for CoinJoins from its wallet, and channels opened inside a round |
 | `vortex-ng-maker`, `vortex-ng-taker` | The two roles |
+| `vortex-ng-round` | A taker's rounds on a wallet file: its coins, its channel, and the files the commands on one wallet share |
 | `vortex-ngd`, `vortex-ng-cli` (binary `vortex-ng`) | Daemon (a stub until it becomes bipnip's executor) and command line |
 
 ## The CoinJoin channel cycle

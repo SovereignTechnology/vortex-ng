@@ -23,7 +23,7 @@ use vortex_ng_core::bitcoin::hex::DisplayHex;
 const MAX_BYTES: u64 = 4 * 1024 * 1024;
 
 /// The commitments used so far, and where they are kept.
-pub(crate) struct PodleLog {
+pub struct PodleLog {
     path: PathBuf,
     used: HashSet<String>,
 }
@@ -31,7 +31,7 @@ pub(crate) struct PodleLog {
 impl PodleLog {
     /// The log of the wallet file `wallet`: empty when there is none yet. A file that is not a log is an
     /// error, never an empty log.
-    pub(crate) fn open(wallet: &Path) -> Result<PodleLog, String> {
+    pub fn open(wallet: &Path) -> Result<PodleLog, String> {
         let mut path = wallet.as_os_str().to_owned();
         path.push(".podle");
         let path = PathBuf::from(path);
@@ -53,7 +53,7 @@ impl PodleLog {
     }
 
     /// Whether `commitment` was used before.
-    pub(crate) fn contains(&self, commitment: &[u8; 32]) -> bool {
+    pub fn contains(&self, commitment: &[u8; 32]) -> bool {
         self.used.contains(&commitment.to_lower_hex_string())
     }
 
@@ -62,7 +62,7 @@ impl PodleLog {
     /// read and written under an exclusive lock, so of two commands recording the same commitment one gets
     /// `false`. An older vortex-ng takes no lock, so that holds only while none runs on the wallet. Nothing is written at or after `by` either (waiting for the lock included): an error. A write
     /// that finishes at or after `by` is an error too; the commitment then counts as used all the same.
-    pub(crate) fn record(&mut self, commitment: &[u8; 32], by: Instant) -> Result<bool, String> {
+    pub fn record(&mut self, commitment: &[u8; 32], by: Instant) -> Result<bool, String> {
         let shown = |e: std::io::Error| format!("{}: {e}", self.path.display());
         let line = commitment.to_lower_hex_string();
         let mut file = std::fs::OpenOptions::new()

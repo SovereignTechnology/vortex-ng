@@ -13,13 +13,9 @@
 //! understood.
 
 mod args;
-mod avoid;
 mod bridge;
-mod claims;
-mod files;
 mod lightning;
 mod market;
-mod podle_log;
 mod pool;
 mod relay_check;
 mod secret;
@@ -29,13 +25,7 @@ mod wallet;
 
 use std::process::ExitCode;
 
-/// Why a command did not succeed.
-pub(crate) enum Failure {
-    /// The command line was not understood: the usage is shown.
-    Usage(String),
-    /// The command was understood and failed.
-    Failed(String),
-}
+pub(crate) use vortex_ng_round::Failure;
 
 const USAGE: &str = "\
 vortex-ng: JoinMarket CoinJoins over Nostr (pre-release, unaudited)

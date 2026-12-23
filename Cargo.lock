@@ -5787,6 +5787,7 @@ dependencies = [
  "vortex-ng-node",
  "vortex-ng-nostr",
  "vortex-ng-onion",
+ "vortex-ng-round",
  "vortex-ng-taker",
  "vortex-ng-wallet",
  "zeroize",
@@ -5892,6 +5893,24 @@ dependencies = [
  "tokio",
  "vortex-ng-channel",
  "vortex-ng-core",
+]
+
+[[package]]
+name = "vortex-ng-round"
+version = "0.0.1"
+dependencies = [
+ "rustix",
+ "serde_json",
+ "tokio",
+ "vortex-ng-chain",
+ "vortex-ng-channel",
+ "vortex-ng-core",
+ "vortex-ng-ln",
+ "vortex-ng-maker",
+ "vortex-ng-node",
+ "vortex-ng-nostr",
+ "vortex-ng-taker",
+ "vortex-ng-wallet",
 ]
 
 [[package]]
