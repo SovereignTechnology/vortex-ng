@@ -240,7 +240,8 @@ fn run_and_broadcast(
     coin: (OutPoint, vortex_ng_core::bitcoin::TxOut, SecretKey),
 ) -> Result<(), Failure> {
     let outpoint = coin.0;
-    match round(&mut setup, pool, pool_key, hosting, coin) {
+    let mut registered = false;
+    match round(&mut setup, pool, pool_key, hosting, coin, &mut registered) {
         Ok((txid, outputs)) => {
             println!(
                 "Broadcast {txid}: {outputs} peers, {} sat each",
@@ -249,10 +250,20 @@ fn run_and_broadcast(
             Ok(())
         }
         Err(e) => {
-            let _ = setup.claims.release(&[outpoint]);
+            // Once the peer registered it may have signed and another may hold our transaction or a
+            // conflicting one; keep the hold to lapse at the pool's close instead of releasing early.
+            if release_hold_on_failure(registered) {
+                let _ = setup.claims.release(&[outpoint]);
+            }
             Err(e)
         }
     }
+}
+
+/// Whether a failed round lets go of its coin at once: only before our registration went out. After that
+/// another peer may already have a transaction spending it.
+fn release_hold_on_failure(registered: bool) -> bool {
+    !registered
 }
 
 /// One pool round, from our registration to the broadcast: the txid and the number of outputs.
@@ -262,6 +273,7 @@ fn round(
     pool_key: SecretKey,
     hosting: bool,
     coin: (OutPoint, vortex_ng_core::bitcoin::TxOut, SecretKey),
+    registered: &mut bool,
 ) -> Result<(vortex_ng_core::bitcoin::Txid, usize), Failure> {
     let (outpoint, txout, key) = coin;
     let next = (setup.mixdepth + 1) % MIXDEPTHS;
@@ -290,7 +302,7 @@ fn round(
             key: &pool_key,
             autct: None,
         });
-        let round = run_pool(
+        let result = run_pool(
             &mut peer,
             &mut client,
             host,
@@ -301,8 +313,9 @@ fn round(
         )
         .await
         .map_err(failed);
+        *registered = peer.has_registered();
         client.shutdown().await;
-        round
+        result
     })?;
     // Every peer may broadcast it: another may have done so already, and the node then has it.
     let txid = tx.compute_txid();
@@ -376,7 +389,14 @@ pub(crate) fn join(rest: &[String]) -> Result<(), Failure> {
         "Joining",
     )?;
     let pool_key = runtime()?
-        .block_on(join_pool(&pool, setup.proxy, JOIN_WAIT, None))
+        .block_on(join_pool(
+            &pool,
+            setup.proxy,
+            JOIN_WAIT,
+            None,
+            setup.network,
+            &relays,
+        ))
         .map_err(|e| {
             let _ = setup.claims.release(&[coin.0]);
             failed(e)
@@ -443,4 +463,15 @@ pub(crate) fn create(rest: &[String]) -> Result<(), Failure> {
         peers - 1
     );
     run_and_broadcast(setup, &pool, pool_key, true, coin)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_registered_round_keeps_its_hold_on_failure() {
+        assert!(release_hold_on_failure(false));
+        assert!(!release_hold_on_failure(true));
+    }
 }

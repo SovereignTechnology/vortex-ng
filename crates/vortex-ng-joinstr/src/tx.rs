@@ -208,6 +208,26 @@ pub struct Registration {
     pub outputs: Vec<TxOut>,
 }
 
+impl Registration {
+    /// Whether the signature was verified when it was read: [`read_registration`] can check P2WPKH and P2TR key
+    /// spends, and passes every other coin through.
+    fn is_verified(&self) -> bool {
+        let script = &self.coin.script_pubkey;
+        script.is_p2wpkh() || (p2tr_key(script).is_some() && self.witness.len() == 1)
+    }
+
+    /// Whether it would spoil the transaction it is combined into, with the registrations in `others` and the
+    /// outputs in `template`: its signature could not be checked, its nSequence is a relative lock time (R6.2 has
+    /// another), or its scriptPubKey is spent or paid already, which [`combine`] refuses.
+    fn spoils(&self, others: &[(String, Registration)], template: &[TxOut]) -> bool {
+        let script = &self.coin.script_pubkey;
+        !self.is_verified()
+            || self.sequence.is_relative_lock_time()
+            || others.iter().any(|(_, r)| r.coin.script_pubkey == *script)
+            || template.iter().any(|o| o.script_pubkey == *script)
+    }
+}
+
 /// R6, R7.2: read a registration PSBT (base64). It must be one input with `witness_utxo` and a final
 /// witness, version 2, locktime 0; a final scriptSig may be absent or empty (R6.5). With the pool's
 /// `template` it must sign exactly those outputs in order; without one (inputs seen before the outputs are
@@ -305,6 +325,35 @@ pub fn collect_inputs<'a>(
     template: Option<&[TxOut]>,
     terms: Terms,
 ) -> Vec<(String, Registration)> {
+    collect(plaintexts, template, terms, |_, _| true)
+}
+
+/// The registrations a peer goes on with in a round of its own: those of [`collect_inputs`] for `template`, but
+/// one that would spoil the combined transaction, or that names a coin in `refused` as it is named there, is
+/// skipped like any other message that cannot be used (R4.5), and the next one takes its place.
+pub(crate) fn collect_usable<'a>(
+    plaintexts: impl IntoIterator<Item = &'a str>,
+    template: &[TxOut],
+    terms: Terms,
+    refused: &[(OutPoint, TxOut)],
+) -> Vec<Registration> {
+    collect(plaintexts, Some(template), terms, |accepted, r| {
+        !r.spoils(accepted, template)
+            && !refused
+                .iter()
+                .any(|(outpoint, coin)| *outpoint == r.outpoint && *coin == r.coin)
+    })
+    .into_iter()
+    .map(|(_, r)| r)
+    .collect()
+}
+
+fn collect<'a>(
+    plaintexts: impl IntoIterator<Item = &'a str>,
+    template: Option<&[TxOut]>,
+    terms: Terms,
+    usable: impl Fn(&[(String, Registration)], &Registration) -> bool,
+) -> Vec<(String, Registration)> {
     let mut accepted: Vec<(String, Registration)> = Vec::new();
     for text in plaintexts {
         if accepted.len() >= terms.peers as usize {
@@ -322,6 +371,7 @@ pub fn collect_inputs<'a>(
             || accepted
                 .iter()
                 .any(|(_, r)| r.outpoint == registration.outpoint)
+            || !usable(&accepted, &registration)
         {
             continue;
         }

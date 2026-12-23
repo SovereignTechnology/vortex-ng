@@ -20,7 +20,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -175,7 +175,7 @@ impl Claims {
             Ok(meta) if !meta.is_file() => return Err(shown(&"not a file")),
             Ok(_) => {}
         }
-        let mut file: File = crate::files::open_plain(
+        let mut file: File = crate::files::lock_plain(
             &self.path,
             OpenOptions::new()
                 .read(true)
@@ -184,7 +184,6 @@ impl Claims {
                 .truncate(false),
         )
         .map_err(|e| shown(&e))?;
-        file.lock().map_err(|e| shown(&e))?;
         if file.metadata().map_err(|e| shown(&e))?.len() > MAX_BYTES {
             return Err(shown(&"too large to be a claims file"));
         }
@@ -197,11 +196,10 @@ impl Claims {
             if !create {
                 return Err(shown(&"a write on a file opened to read"));
             }
+            // Written beside the old file and renamed over it, whole or not at all; the lock above is on the
+            // file opened by name, and a failed write leaves the old claims in place.
             let fresh = state.text(now);
-            file.seek(SeekFrom::Start(0)).map_err(|e| shown(&e))?;
-            file.set_len(0).map_err(|e| shown(&e))?;
-            file.write_all(fresh.as_bytes()).map_err(|e| shown(&e))?;
-            file.sync_data().map_err(|e| shown(&e))?;
+            crate::files::replace(&self.path, &fresh).map_err(|e| shown(&e))?;
         }
         // The lock goes with the file.
         Ok(result)
@@ -452,6 +450,31 @@ mod tests {
                 .lines()
                 .count(),
             1
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_rewrite_replaces_the_claims_file_whole() {
+        use std::os::unix::fs::MetadataExt;
+        let (dir, wallet) = wallet_in_new_dir("replace");
+        let file = dir.join("wallet.json.claims");
+        let claims = Claims::open(&wallet).unwrap();
+        let now = unix_now();
+        assert!(claims.hold_until(&[coin(1)], now + 600).unwrap());
+        let before = std::fs::metadata(&file).unwrap();
+        assert!(claims.hold_until(&[coin(2)], now + 600).unwrap());
+        let after = std::fs::metadata(&file).unwrap();
+        assert_ne!(
+            before.ino(),
+            after.ino(),
+            "rewritten in place instead of replaced"
+        );
+        assert!(!dir.join("wallet.json.claims.new").exists());
+        assert_eq!(
+            after.permissions().mode() & 0o777,
+            0o600,
+            "new file keeps owner-only mode"
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }

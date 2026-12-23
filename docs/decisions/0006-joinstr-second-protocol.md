@@ -55,6 +55,17 @@ the trust model and the signatures differ. There is nothing to bridge.
   - There is no change output: a wallet needs a coin of the right size first, and making one is an on-chain
     step of its own.
   - Without aut-ct a pool has no sybil defence at all.
+- An admitted peer can post any input, and one bad input makes the whole transaction invalid. vortex-ng skips a
+  registration it cannot use, as R4.5 has it, and goes on with the others:
+  - one whose coin the node does not have as it was registered (spent, never there, another value or script);
+  - one whose nSequence is a relative lock time (R6.2 names another), or whose script the round already spends or
+    pays;
+  - one whose signature it cannot check. It checks P2WPKH and P2TR key spends. The rules do not limit the coin
+    types, so a round with another kind can finish among the other clients and not here.
+- vortex-ng takes no part in a pool for more than 100 peers, where joinstr sets no maximum (R1.4): the work of a
+  recovery round grows with the square of the peers.
+- As a pool's creator it answers no join request once every output is registered. The pool is full then, and
+  checking an aut-ct proof would hold up the round. R2.2 says whom a creator answers, not until when.
 - vortex-ng follows joinstr's wire rules even where it would choose differently, and reports disagreements
   upstream (after Cameron has read them) instead of diverging.
 - joinstr and its fuzzer are MIT; test vectors derived from them are used under that licence.

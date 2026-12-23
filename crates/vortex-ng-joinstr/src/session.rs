@@ -9,16 +9,29 @@
 //! The happy path is: our `output`; once `peers` outputs are registered, our `input` (a registration
 //! PSBT); once `peers` inputs are registered, the combined transaction. If the inputs do not all arrive,
 //! the transport calls [`Peer::on_timeout`] and the recovery round starts ([`crate::recovery`]).
+//!
+//! Every admitted peer can post what it likes on the channel, and one bad input makes the whole transaction
+//! invalid. So a registration that could never be part of a valid one is skipped as if it had not been sent, and
+//! a registered coin that the chain does not have, which only the transport can find out, is taken out again
+//! with [`Peer::refuse_coins`]: the round goes on with the others.
+
+use std::collections::HashMap;
+use std::mem::{Discriminant, discriminant};
+use std::str::FromStr;
 
 use bitcoin::secp256k1::{PublicKey, SecretKey};
-use bitcoin::{Address, Network, OutPoint, ScriptBuf, Transaction, TxOut, Witness};
+use bitcoin::{Address, Network, OutPoint, Psbt, ScriptBuf, Transaction, TxOut, Witness};
 
-use crate::lsag::LsagError;
+use crate::lsag::{LsagError, Signature};
 use crate::message::PoolMessage;
 use crate::pool::Pool;
 use crate::recovery::{self, Recovery, RingMember};
 use crate::rules::{self, AmountError};
 use crate::tx::{self, Terms, TxError};
+
+/// The most peers a pool may have for us to take part. joinstr sets no maximum (R1.4), but in the recovery round
+/// every member checks a ring signature as long as the ring from every other, and a pool may announce any number.
+pub const MAX_PEERS: u32 = 100;
 
 /// What the transport must do next.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -36,8 +49,12 @@ pub enum SessionError {
     Amount(AmountError),
     /// A transaction rule refused the round.
     Tx(TxError),
-    /// The recovery round could not start or be signed.
+    /// The recovery round could not start, be signed or be used.
     Recovery(&'static str),
+    /// Our own coin is not there any more.
+    OurCoin,
+    /// The pool is for more than [`MAX_PEERS`] peers.
+    TooManyPeers,
     /// The ring signature could not be made.
     Lsag(LsagError),
 }
@@ -48,6 +65,8 @@ impl std::fmt::Display for SessionError {
             SessionError::Amount(e) => write!(f, "{e}"),
             SessionError::Tx(e) => write!(f, "{e}"),
             SessionError::Recovery(why) => write!(f, "recovery round: {why}"),
+            SessionError::OurCoin => f.write_str("our own coin is spent, or was never there"),
+            SessionError::TooManyPeers => write!(f, "the pool is for more than {MAX_PEERS} peers"),
             SessionError::Lsag(e) => write!(f, "{e}"),
         }
     }
@@ -70,7 +89,11 @@ pub struct Peer {
     coin_txout: TxOut,
     key: SecretKey,
     log: Vec<String>,
+    /// How many of the others' messages of each type are in the log.
+    kept: HashMap<Discriminant<PoolMessage>, usize>,
     template: Option<Vec<TxOut>>,
+    /// Coins that are not there as somebody registered them: see [`Peer::refuse_coins`].
+    refused: Vec<(OutPoint, TxOut)>,
     recovery: Option<RecoveryState>,
     done: bool,
 }
@@ -98,12 +121,29 @@ impl Peer {
         coin_txout: TxOut,
         key: SecretKey,
     ) -> Result<Peer, SessionError> {
+        if pool.peers > MAX_PEERS {
+            return Err(SessionError::TooManyPeers);
+        }
         let denom = pool.denom_sats();
         let value = i64::try_from(coin_txout.value.to_sat()).unwrap_or(i64::MAX);
         if value < denom.saturating_add(rules::INPUT_SLACK_MIN)
             || value > denom.saturating_add(rules::INPUT_SLACK_MAX)
         {
             return Err(SessionError::Amount(AmountError::InputWindow));
+        }
+        // At the highest fee rates every combined transaction is refused (R7.4), and that shows only once everybody
+        // has signed. So stay out when even the smallest coins from all the others would pay too much.
+        let peers = i64::from(pool.peers);
+        let least_fee = rules::per_output_fee(pool.fee_rate, pool.peers)
+            .saturating_mul(peers)
+            .saturating_add(value.saturating_sub(denom))
+            .saturating_add(rules::INPUT_SLACK_MIN.saturating_mul(peers - 1));
+        if network != Network::Regtest
+            && !rules::fee_in_bounds(u64::try_from(least_fee).unwrap_or(0), pool.peers as usize)
+        {
+            return Err(SessionError::Tx(TxError::Combine(
+                "fee outside 100 to 10000 sats per input",
+            )));
         }
         if coin_txout.script_pubkey == address.script_pubkey() {
             return Err(SessionError::Tx(TxError::Combine(
@@ -118,15 +158,35 @@ impl Peer {
             coin_txout,
             key,
             log: Vec::new(),
+            kept: HashMap::new(),
             template: None,
+            refused: Vec::new(),
             recovery: None,
             done: false,
         })
     }
 
-    /// The most channel messages a peer keeps: enough for every phase of a full pool several times over.
-    fn log_cap(&self) -> usize {
-        64 * self.pool.peers as usize + 256
+    /// The most messages of one type a peer keeps: enough for a full pool several times over. Everybody in the
+    /// pool posts with its key, so there is no telling who sent one too many.
+    fn type_cap(&self) -> usize {
+        16 * self.pool.peers as usize + 64
+    }
+
+    /// Whether some step of the round could use this message. The others are not kept, so they take no room from
+    /// those that count.
+    fn is_usable(&self, message: &PoolMessage) -> bool {
+        let address = |a: &str| rules::output_address(a, self.network).is_some();
+        match message {
+            PoolMessage::Output { address: a } => address(a),
+            PoolMessage::Input { psbt } | PoolMessage::Resign { psbt } => {
+                Psbt::from_str(psbt.trim()).is_ok()
+            }
+            // Not its `pool_id`: what counts is the one the signature is over.
+            PoolMessage::Reregister {
+                address: a, sig, ..
+            } => address(a) && Signature::from_field(sig).is_some(),
+            PoolMessage::JoinPool { .. } | PoolMessage::Reject { .. } => false,
+        }
     }
 
     fn terms(&self) -> Terms {
@@ -158,6 +218,61 @@ impl Peer {
         self.template.is_some()
     }
 
+    /// The registrations that count so far, in arrival order.
+    fn registrations(&self, template: &[TxOut]) -> Vec<tx::Registration> {
+        tx::collect_usable(
+            self.log.iter().map(String::as_str),
+            template,
+            self.terms(),
+            &self.refused,
+        )
+    }
+
+    /// The coins the round spends as it stands, each as its registration describes it: what the transport holds
+    /// against the chain before it uses the transaction or starts the recovery round.
+    pub fn registered_coins(&self) -> Vec<(OutPoint, TxOut)> {
+        if let Some(recovery) = &self.recovery {
+            return recovery
+                .members
+                .iter()
+                .map(|m| (m.outpoint, m.coin.clone()))
+                .collect();
+        }
+        self.template
+            .as_deref()
+            .map(|template| self.registrations(template))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| (r.outpoint, r.coin))
+            .collect()
+    }
+
+    /// The chain does not have `coins` as they were registered: spent, never there, or of another value or
+    /// scriptPubKey. A transaction with one of them is invalid, so those registrations stop counting, and a round
+    /// that was done is open again: for a registration that came too late to be among the first `peers`, or for
+    /// the recovery round. Fails when our own coin is one of them, and once the recovery round runs: its ring is
+    /// fixed.
+    pub fn refuse_coins(
+        &mut self,
+        coins: &[(OutPoint, TxOut)],
+    ) -> Result<Vec<Action>, SessionError> {
+        if coins
+            .iter()
+            .any(|(outpoint, coin)| *outpoint == self.coin && *coin == self.coin_txout)
+        {
+            return Err(SessionError::OurCoin);
+        }
+        if coins.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self.recovery.is_some() {
+            return Err(SessionError::Recovery("one of its coins is not there"));
+        }
+        self.refused.extend_from_slice(coins);
+        self.done = false;
+        self.step()
+    }
+
     /// Begin: register our output.
     pub fn start(&mut self) -> Result<Vec<Action>, SessionError> {
         let output = PoolMessage::Output {
@@ -170,10 +285,18 @@ impl Peer {
 
     /// A decrypted message of the pool's channel arrived (ours included, if the relay echoes them).
     pub fn on_message(&mut self, plaintext: &str) -> Result<Vec<Action>, SessionError> {
-        if self.done || self.log.len() >= self.log_cap() || self.log.iter().any(|m| m == plaintext)
-        {
+        if self.done || self.log.iter().any(|m| m == plaintext) {
             return Ok(Vec::new());
         }
+        let Some(message) = PoolMessage::parse(plaintext).filter(|m| self.is_usable(m)) else {
+            return Ok(Vec::new());
+        };
+        let cap = self.type_cap();
+        let kept = self.kept.entry(discriminant(&message)).or_default();
+        if *kept >= cap {
+            return Ok(Vec::new());
+        }
+        *kept += 1;
         self.log.push(plaintext.to_string());
         self.step()
     }
@@ -187,18 +310,10 @@ impl Peer {
         if self.done || self.recovery.is_some() {
             return Ok(Vec::new());
         }
-        let registrations: Vec<tx::Registration> = tx::collect_inputs(
-            self.log.iter().map(String::as_str),
-            Some(&template),
-            self.terms(),
-        )
-        .into_iter()
-        .map(|(_, r)| r)
-        .collect();
-        let members = recovery::ring_members(&registrations);
+        let members = recovery::ring_members(&self.registrations(&template));
         if members.len() < 2 {
             return Err(SessionError::Recovery(
-                "fewer than two inputs were registered",
+                "fewer than two usable inputs were registered",
             ));
         }
         if !members.iter().any(|m| m.outpoint == self.coin) {
@@ -268,14 +383,7 @@ impl Peer {
                 template
             }
         };
-        let registrations: Vec<tx::Registration> = tx::collect_inputs(
-            self.log.iter().map(String::as_str),
-            Some(&template),
-            self.terms(),
-        )
-        .into_iter()
-        .map(|(_, r)| r)
-        .collect();
+        let registrations = self.registrations(&template);
         if registrations.len() >= self.pool.peers as usize {
             let transaction = tx::combine(&registrations, &template, self.fee_bounds())
                 .map_err(SessionError::Tx)?;
@@ -357,8 +465,9 @@ impl Peer {
 #[cfg(test)]
 mod tests {
     use bitcoin::hashes::Hash;
-    use bitcoin::secp256k1::Secp256k1;
-    use bitcoin::{Amount, CompressedPublicKey, Txid};
+    use bitcoin::secp256k1::{Message, Secp256k1};
+    use bitcoin::sighash::SighashCache;
+    use bitcoin::{Amount, CompressedPublicKey, EcdsaSighashType, Psbt, Sequence, Txid, ecdsa};
 
     use super::*;
 
@@ -456,6 +565,57 @@ mod tests {
     }
 
     #[test]
+    fn junk_takes_no_room_from_the_messages_that_count() {
+        let mut peers: Vec<Peer> = (1..=3).map(|i| peer(i, 3)).collect();
+        let cap = peers[0].type_cap();
+        let mut queue = Vec::new();
+        // Nothing here can be used, whatever its type.
+        for i in 0..5 * cap {
+            queue.push(format!("junk {i}"));
+            queue.push(format!(r#"{{"type": "reject", "reason": "{i}"}}"#));
+            queue.push(format!(r#"{{"type": "output", "address": "nowhere {i}"}}"#));
+            queue.push(format!(r#"{{"type": "input", "psbt": "none {i}"}}"#));
+            queue.push(format!(r#"{{"type": "resign", "psbt": "none {i}"}}"#));
+        }
+        for p in &mut peers {
+            assert!(queue.iter().all(|m| p.on_message(m).unwrap().is_empty()));
+            assert!(p.log.is_empty());
+        }
+        // One type kept to its limit: an output that is there already, said again and again in other words.
+        let mut queue: Vec<String> = Vec::new();
+        for p in &mut peers {
+            queue.extend(sends(p.start().unwrap()));
+        }
+        let first = queue[0].trim_end_matches('}').to_string();
+        queue.extend((0..5 * cap).map(|i| format!(r#"{first}, "n": {i}}}"#)));
+        let txs = run(&mut peers, queue);
+        assert!(txs[0].is_some());
+        assert!(txs.iter().all(|t| t == &txs[0]));
+        assert!(peers.iter().all(|p| p.log.len() <= cap + 2 * 3 + 1));
+    }
+
+    #[test]
+    fn a_pool_for_too_many_peers_is_not_entered() {
+        let coin = |peers| {
+            Peer::new(
+                pool(peers),
+                Network::Regtest,
+                address(&key(101)),
+                OutPoint::null(),
+                TxOut {
+                    value: Amount::from_sat(101_000),
+                    script_pubkey: address(&key(1)).script_pubkey(),
+                },
+                key(1),
+            )
+        };
+        assert!(coin(MAX_PEERS).is_ok());
+        for peers in [MAX_PEERS + 1, u32::MAX] {
+            assert_eq!(coin(peers).err(), Some(SessionError::TooManyPeers));
+        }
+    }
+
+    #[test]
     fn a_withheld_input_is_recovered_from_by_the_others() {
         // Four slots: three honest peers and one that registers an output and never an input.
         let mut peers: Vec<Peer> = (1..=3).map(|i| peer(i, 4)).collect();
@@ -496,6 +656,229 @@ mod tests {
                 .all(|o| o.value.to_sat() == 100_000 - 503)
         );
         assert!(first.input.iter().all(|i| i.witness.len() == 2));
+    }
+
+    /// A coin worth `sats` at the address of `key(k)`, named by `i`.
+    fn coin(i: u8, sats: u64, k: u8) -> (OutPoint, TxOut) {
+        let outpoint = OutPoint {
+            txid: Txid::from_byte_array([i; 32]),
+            vout: u32::from(i),
+        };
+        let txout = TxOut {
+            value: Amount::from_sat(sats),
+            script_pubkey: address(&key(k)).script_pubkey(),
+        };
+        (outpoint, txout)
+    }
+
+    /// The registration of `coin`, signed by `key(k)` for `template` with any nSequence.
+    fn registration(
+        coin: &(OutPoint, TxOut),
+        k: u8,
+        template: &[TxOut],
+        sequence: Sequence,
+    ) -> Psbt {
+        let mut tx = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![bitcoin::TxIn {
+                previous_output: coin.0,
+                sequence,
+                ..Default::default()
+            }],
+            output: template.to_vec(),
+        };
+        let sighash_type = EcdsaSighashType::AllPlusAnyoneCanPay;
+        let digest = SighashCache::new(&mut tx)
+            .p2wpkh_signature_hash(0, &coin.1.script_pubkey, coin.1.value, sighash_type)
+            .unwrap();
+        let secp = Secp256k1::new();
+        let signature = ecdsa::Signature {
+            signature: secp.sign_ecdsa(&Message::from_digest(digest.to_byte_array()), &key(k)),
+            sighash_type,
+        };
+        let witness = Witness::p2wpkh(&signature, &key(k).public_key(&secp));
+        let mut psbt = Psbt::from_unsigned_tx(tx).unwrap();
+        psbt.inputs[0].witness_utxo = Some(coin.1.clone());
+        psbt.inputs[0].final_script_witness = Some(witness);
+        psbt
+    }
+
+    fn input(psbt: &Psbt) -> String {
+        PoolMessage::Input {
+            psbt: psbt.to_string(),
+        }
+        .to_plaintext()
+    }
+
+    /// Two honest peers in a pool of three whose third peer pays `address(&key(150))` and sends the inputs
+    /// `spoil` makes for the template, before theirs. Returns the two and what they broadcast.
+    fn spoiled(spoil: impl Fn(&[TxOut]) -> Vec<Psbt>) -> (Vec<Peer>, Vec<Option<Transaction>>) {
+        let scripts: Vec<ScriptBuf> = [101, 102, 150]
+            .map(|k| address(&key(k)).script_pubkey())
+            .to_vec();
+        let template = tx::template(&scripts, 99_750);
+        let mut peers: Vec<Peer> = (1..=2).map(|i| peer(i, 3)).collect();
+        let mut queue: Vec<String> = spoil(&template).iter().map(input).collect();
+        for p in &mut peers {
+            queue.extend(sends(p.start().unwrap()));
+        }
+        queue.push(
+            PoolMessage::Output {
+                address: address(&key(150)).to_string(),
+            }
+            .to_plaintext(),
+        );
+        let txs = run(&mut peers, queue);
+        (peers, txs)
+    }
+
+    /// The transaction both peers reach in the recovery round, which spends their two coins only.
+    fn recover(mut peers: Vec<Peer>) {
+        let mut queue = Vec::new();
+        for p in &mut peers {
+            queue.extend(sends(p.on_timeout().unwrap()));
+        }
+        let txs = run(&mut peers, queue);
+        let first = txs[0].clone().expect("a recovery transaction");
+        assert_eq!(txs[1].as_ref(), Some(&first));
+        let spent: Vec<OutPoint> = first.input.iter().map(|i| i.previous_output).collect();
+        assert_eq!(spent, [peers[0].coin, peers[1].coin]);
+        assert_eq!(first.output.len(), 2);
+    }
+
+    #[test]
+    fn a_registration_that_would_spoil_the_transaction_is_skipped() {
+        let honest = tx::REGISTRATION_SEQUENCE;
+        // Sound, it completes the round: the cases below differ from it in one thing each.
+        let sound = coin(3, 101_000, 3);
+        let (peers, txs) = spoiled(|t| vec![registration(&sound, 3, t, honest)]);
+        assert!(txs.iter().all(Option::is_some) && peers.iter().all(Peer::is_done));
+
+        // A coin whose signature cannot be checked here.
+        let unchecked = |t: &[TxOut]| {
+            let mut psbt = registration(&sound, 3, t, honest);
+            let script = ScriptBuf::from_bytes(vec![0x51]).to_p2wsh();
+            psbt.inputs[0].witness_utxo.as_mut().unwrap().script_pubkey = script;
+            psbt.inputs[0].final_script_witness = Some(Witness::from_slice(&[[7u8; 3]]));
+            vec![psbt]
+        };
+        // Its nSequence keeps the whole transaction out of the chain for 65,535 blocks.
+        let locked = |t: &[TxOut]| vec![registration(&sound, 3, t, Sequence(0xffff))];
+        // It spends the address that the same peer has itself paid at.
+        let reused = coin(3, 101_000, 150);
+        let paid = |t: &[TxOut]| vec![registration(&reused, 150, t, honest)];
+        let cases = [
+            ("unchecked", spoiled(unchecked)),
+            ("locked", spoiled(locked)),
+            ("paid", spoiled(paid)),
+        ];
+        for (case, (peers, txs)) in cases {
+            assert!(txs.iter().all(Option::is_none), "{case}");
+            recover(peers);
+        }
+        // Of two coins at one address the first counts, and the second leaves its place to somebody else.
+        let twin = coin(4, 102_000, 3);
+        let mut peers: Vec<Peer> = (1..=2).map(|i| peer(i, 4)).collect();
+        let scripts: Vec<ScriptBuf> = [101, 102, 150, 151]
+            .map(|k| address(&key(k)).script_pubkey())
+            .to_vec();
+        let template = tx::template(&scripts, 99_750);
+        let mut queue: Vec<String> = [150, 151]
+            .map(|k| {
+                PoolMessage::Output {
+                    address: address(&key(k)).to_string(),
+                }
+                .to_plaintext()
+            })
+            .to_vec();
+        for (coin, k) in [(&sound, 3), (&twin, 3), (&coin(5, 101_500, 5), 5)] {
+            queue.push(input(&registration(coin, k, &template, honest)));
+        }
+        for p in &mut peers {
+            queue.extend(sends(p.start().unwrap()));
+        }
+        let txs = run(&mut peers, queue);
+        let first = txs[0].clone().expect("a transaction");
+        assert_eq!(txs[1].as_ref(), Some(&first));
+        assert!(first.input.iter().all(|i| i.previous_output != twin.0));
+    }
+
+    #[test]
+    fn a_refused_coin_opens_the_round_again() {
+        // The third peer says its coin is worth more than it is, and signs that.
+        let false_coin = coin(3, 104_000, 3);
+        let lie = |t: &[TxOut]| vec![registration(&false_coin, 3, t, tx::REGISTRATION_SEQUENCE)];
+        let (mut peers, txs) = spoiled(lie);
+        assert!(txs.iter().all(Option::is_some));
+        for p in &mut peers {
+            assert!(p.registered_coins().contains(&false_coin));
+            // Nothing to refuse changes nothing.
+            assert!(p.refuse_coins(&[]).unwrap().is_empty() && p.is_done());
+            let after = p.refuse_coins(std::slice::from_ref(&false_coin)).unwrap();
+            assert!(after.is_empty() && !p.is_done());
+            assert_eq!(p.registered_coins().len(), 2);
+        }
+        recover(peers);
+
+        // The coin as it is, sent later, still counts, and so does one the lie had named as its own.
+        let (mut peers, _) = spoiled(lie);
+        let sound = coin(3, 101_000, 3);
+        let template = peers[0].template.clone().unwrap();
+        let late = input(&registration(
+            &sound,
+            3,
+            &template,
+            tx::REGISTRATION_SEQUENCE,
+        ));
+        for p in &mut peers {
+            p.refuse_coins(std::slice::from_ref(&false_coin)).unwrap();
+            let actions = p.on_message(&late).unwrap();
+            assert!(matches!(actions.as_slice(), [Action::Broadcast(_)]));
+            assert!(p.registered_coins().contains(&sound));
+        }
+    }
+
+    #[test]
+    fn a_peer_stops_when_its_own_coin_or_the_recovery_rounds_is_gone() {
+        let (mut peers, _) = spoiled(|_| Vec::new());
+        let ours = (peers[0].coin, peers[0].coin_txout.clone());
+        assert_eq!(peers[0].refuse_coins(&[ours]), Err(SessionError::OurCoin));
+        // Somebody else's false claim to our coin is not our coin.
+        let claimed = (peers[0].coin, coin(1, 104_000, 9).1);
+        assert_eq!(peers[0].refuse_coins(&[claimed]), Ok(Vec::new()));
+
+        peers[0].on_timeout().unwrap();
+        let coins = peers[0].registered_coins();
+        assert_eq!(coins.len(), 2);
+        let theirs = coins.iter().find(|c| c.0 != peers[0].coin).unwrap().clone();
+        assert!(matches!(
+            peers[0].refuse_coins(&[theirs]),
+            Err(SessionError::Recovery(_))
+        ));
+    }
+
+    #[test]
+    fn a_pool_whose_fee_can_never_be_accepted_is_not_entered() {
+        let enter = |fee_rate: f64, network: Network, sats: u64| {
+            let relay = "wss://relay.example";
+            let pool = Pool::create(&key(200), "p", 0.001, 3, 2_000_000_000, relay, fee_rate);
+            let mine = Address::p2wpkh(
+                &CompressedPublicKey(key(101).public_key(&Secp256k1::new())),
+                network,
+            );
+            let (outpoint, txout) = coin(1, sats, 1);
+            Peer::new(pool.unwrap(), network, mine, outpoint, txout, key(1)).map(|_| ())
+        };
+        // 9,500 sats an output and 500 over the denomination: 10,000 per input, the most there may be.
+        assert_eq!(enter(95.0, Network::Signet, 100_500), Ok(()));
+        let refused = Err(SessionError::Tx(TxError::Combine(
+            "fee outside 100 to 10000 sats per input",
+        )));
+        assert_eq!(enter(95.0, Network::Signet, 100_501), refused);
+        assert_eq!(enter(96.0, Network::Signet, 100_500), refused);
+        // Regtest pools have no such bound (R7.4).
+        assert_eq!(enter(96.0, Network::Regtest, 100_500), Ok(()));
     }
 
     #[test]
@@ -562,7 +945,7 @@ mod tests {
         run(std::slice::from_mut(&mut alone), queue);
         assert_eq!(
             alone.on_timeout().unwrap_err(),
-            SessionError::Recovery("fewer than two inputs were registered")
+            SessionError::Recovery("fewer than two usable inputs were registered")
         );
     }
 

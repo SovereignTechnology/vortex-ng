@@ -123,6 +123,78 @@ fn funded(
     wallet
 }
 
+/// A maker wallet funded with several coins in one block (plus an optional bond output).
+fn funded_with_coins(
+    pit: Pit,
+    who: &str,
+    values: &[u64],
+    bond: Option<u64>,
+    salt: u8,
+    utxos: &mut HashMap<OutPoint, Utxo>,
+) -> PitWallet {
+    let mut wallet = PitWallet::new(
+        &Seed::from_mnemonic(WORDS, who, Network::Regtest).unwrap(),
+        pit,
+    )
+    .unwrap();
+    let address = wallet.next_receive_address(0).unwrap();
+    let mut outputs: Vec<(u64, ScriptBuf)> = values
+        .iter()
+        .map(|v| (*v, address.script_pubkey()))
+        .collect();
+    if let Some(b) = bond {
+        outputs.push((b, wallet.bond_address(120).unwrap().script_pubkey()));
+    }
+    let funding = Transaction {
+        version: Version::TWO,
+        lock_time: absolute::LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint {
+                txid: Txid::from_byte_array([salt; 32]),
+                vout: 0,
+            },
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::MAX,
+            witness: Witness::new(),
+        }],
+        output: outputs
+            .into_iter()
+            .map(|(v, spk)| TxOut {
+                value: Amount::from_sat(v),
+                script_pubkey: spk,
+            })
+            .collect(),
+    };
+    let genesis = genesis_block(Network::Regtest);
+    let block = Block {
+        header: Header {
+            version: BlockVersion::TWO,
+            prev_blockhash: genesis.block_hash(),
+            merkle_root: TxMerkleNode::all_zeros(),
+            time: genesis.header.time + 600,
+            bits: CompactTarget::from_consensus(0x207f_ffff),
+            nonce: u32::from(salt),
+        },
+        txdata: vec![funding.clone()],
+    };
+    wallet.apply_block(&block, 1).unwrap();
+    for (vout, out) in funding.output.iter().enumerate() {
+        utxos.insert(
+            OutPoint {
+                txid: funding.compute_txid(),
+                vout: vout as u32,
+            },
+            Utxo {
+                value: out.value,
+                script_pubkey: out.script_pubkey.clone(),
+                confirmations: 10,
+                coinbase: false,
+            },
+        );
+    }
+    wallet
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_whole_coinjoin_over_a_nostr_relay() {
     let relay = MockRelay::run().await.unwrap();
@@ -1001,10 +1073,10 @@ async fn one_maker_on_three_channels_serves_a_taker_on_each() {
     };
     let pit = Pit::Sw0;
     let mut utxos = HashMap::new();
-    let maker_wallet = funded(
+    let maker_wallet = funded_with_coins(
         pit,
         "three-maker",
-        2_000_000,
+        &[1_000_000, 1_000_000, 1_000_000],
         Some(1_000_000),
         70,
         &mut utxos,
@@ -2409,29 +2481,18 @@ async fn the_taker_signs_only_after_the_step_before_signing_has_passed() {
     let url = relay.url().await.to_string();
     let pit = Pit::Tr0;
     let mut utxos = HashMap::new();
-    let maker_wallets: Vec<PitWallet> = (0..2)
-        .map(|i| {
-            let bond = Some(1_000_000 + u64::from(i));
-            funded(pit, &format!("maker{i}"), 500_000, bond, 10 + i, &mut utxos)
-        })
-        .collect();
+    for i in 0..2u8 {
+        let bond = Some(1_000_000 + u64::from(i));
+        let _ = funded(pit, &format!("maker{i}"), 500_000, bond, 10 + i, &mut utxos);
+    }
     let mut taker_wallet = funded(pit, "taker", 600_000, None, 20, &mut utxos);
     let chain = SharedChain(Arc::new(utxos));
     let until = Instant::now() + Duration::from_secs(120);
-    let mut handles = Vec::new();
-    for (i, wallet) in maker_wallets.into_iter().enumerate() {
-        let (chain, url) = (chain.clone(), url.clone());
-        let keys = NickKeys::generate();
-        handles.push(tokio::spawn(async move {
-            let offer =
-                Offer::parse("tr0absoffer", &format!("{i} 10000 10000000 100 500")).unwrap();
-            let mut maker = Maker::new(MakerConfig::new(vec![offer]), wallet).unwrap();
-            let mut client = NickClient::connect(keys, "regtest", &[url], None, CONNECT_TIMEOUT)
-                .await
-                .unwrap();
-            run_maker(&mut maker, &mut client, &chain, "regtest", until).await
-        }));
-    }
+    // Fresh makers for each round: the failing round leaves their coins in a signed session, and the maker
+    // does not show a coin again while that round is open (L-vx-eng-09).
+    let identities: Vec<vortex_ng_core::nick::NickIdentity> = (0..2)
+        .map(|_| vortex_ng_core::nick::NickIdentity::generate())
+        .collect();
     let cfg = TakerConfig {
         pit,
         network: Network::Regtest,
@@ -2451,6 +2512,31 @@ async fn the_taker_signs_only_after_the_step_before_signing_has_passed() {
         .script_pubkey();
     let change = taker_wallet.next_change_address(0).unwrap().script_pubkey();
     for (round, podle_index) in [("failing", 0u8), ("passing", 1)] {
+        let mut handles = Vec::new();
+        for (i, identity) in identities.iter().enumerate() {
+            let (chain, url) = (chain.clone(), url.clone());
+            let keys = NickKeys::from_identity(identity.clone()).unwrap();
+            let bond = Some(1_000_000 + u64::from(i as u8));
+            let wallet = funded(
+                pit,
+                &format!("maker{i}"),
+                500_000,
+                bond,
+                10 + i as u8,
+                &mut HashMap::new(),
+            );
+            handles.push(tokio::spawn(async move {
+                let offer =
+                    Offer::parse("tr0absoffer", &format!("{i} 10000 10000000 100 500")).unwrap();
+                let mut maker = Maker::new(MakerConfig::new(vec![offer]), wallet).unwrap();
+                let mut client =
+                    NickClient::connect(keys, "regtest", &[url], None, CONNECT_TIMEOUT)
+                        .await
+                        .unwrap();
+                run_maker(&mut maker, &mut client, &chain, "regtest", until).await
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
         let podle = podle_for(&taker_wallet, 0, &utxo, podle_index).unwrap();
         let mut taker = Taker::new(
             cfg.clone(),
@@ -2514,8 +2600,8 @@ async fn the_taker_signs_only_after_the_step_before_signing_has_passed() {
                 );
             }
         }
-    }
-    for handle in handles {
-        handle.abort();
+        for handle in handles {
+            handle.abort();
+        }
     }
 }

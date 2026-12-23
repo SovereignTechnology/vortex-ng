@@ -27,8 +27,11 @@ pub const LINE_INTERVAL: Duration = Duration::from_millis(1_300);
 pub const PIT: &str = "#joinmarket-pit";
 /// The longest private message reassembled (joinmarket-clientserver's onion limit is 40,000 bytes).
 pub const MAX_MESSAGE: usize = 64 * 1024;
-/// How long the pieces of one message may take.
+/// How long the pieces of one message may pause between two pieces.
 pub const REASSEMBLY_TTL: Duration = Duration::from_secs(60);
+/// How long one message may take from its first piece to its last, however steadily the pieces come.
+/// A paced 64 KiB line is ~154 pieces one [`LINE_INTERVAL`] apart (~200 s), so this covers it with room.
+pub const REASSEMBLY_MAX_AGE: Duration = Duration::from_secs(300);
 /// Most senders with a message half received.
 pub const MAX_PENDING: usize = 256;
 
@@ -181,7 +184,8 @@ pub fn offer_lines(channel: &str, offers: &[String]) -> Vec<String> {
 /// Private messages put back together from their pieces, per sender, with bounded memory.
 #[derive(Debug, Default)]
 pub struct Reassembler {
-    pending: HashMap<String, (String, Instant)>,
+    /// sender -> (gathered, first piece at, last piece at)
+    pending: HashMap<String, (String, Instant, Instant)>,
 }
 
 impl Reassembler {
@@ -189,8 +193,13 @@ impl Reassembler {
     /// piece has come. A piece that does not fit (no trailer, a first piece without `!`, too long, too late)
     /// throws away what was gathered from that sender.
     pub fn push(&mut self, from: &str, text: &str, now: Instant) -> Option<String> {
-        self.pending
-            .retain(|_, (_, at)| now.duration_since(*at) < REASSEMBLY_TTL);
+        // The pause counts from the last piece (a paced line has one every 1.3 s, however long it is); the
+        // whole message still has a ceiling, so a sender cannot keep one half-open forever with one piece a
+        // minute.
+        self.pending.retain(|_, (_, first, last)| {
+            now.duration_since(*last) < REASSEMBLY_TTL
+                && now.duration_since(*first) < REASSEMBLY_MAX_AGE
+        });
         let (piece, last) = if let Some(piece) = text.strip_suffix(" ~") {
             (piece, true)
         } else if let Some(piece) = text.strip_suffix(" ;") {
@@ -200,9 +209,9 @@ impl Reassembler {
             return None;
         };
         let gathered = match self.pending.remove(from) {
-            Some((mut gathered, at)) => {
+            Some((mut gathered, first, _)) => {
                 gathered.push_str(piece);
-                (gathered, at)
+                (gathered, first, now)
             }
             None => {
                 if !piece.starts_with('!') {
@@ -219,7 +228,7 @@ impl Reassembler {
                 {
                     self.pending.remove(&nick);
                 }
-                (piece.to_string(), now)
+                (piece.to_string(), now, now)
             }
         };
         if gathered.0.len() > MAX_MESSAGE {
@@ -407,6 +416,49 @@ mod tests {
         }
         assert_eq!(private_lines(to, "tx", "ünicode"), None);
         assert_eq!(private_lines(&"J".repeat(460), "tx", "x"), None);
+    }
+
+    #[test]
+    fn paced_long_lines_reassemble_to_the_full_size() {
+        let to = "J5abcdefghijklmn";
+        let mut now = Instant::now();
+        let mut pacer = Pacer::default();
+        for len in [19_000, 40_000, MAX_MESSAGE - 16] {
+            let message = "ab".repeat(len / 2);
+            let lines = private_lines(to, "tx", &message).unwrap();
+            let mut r = Reassembler::default();
+            let mut out = None;
+            for line in &lines {
+                let text = &parse(line).unwrap().params[1];
+                now += pacer.slot(now).saturating_duration_since(now);
+                let whole = r.push("J5sender", text, now);
+                if out.is_none() {
+                    assert!(r.pending() <= 1);
+                }
+                out = whole.or(out);
+            }
+            assert_eq!(
+                out.as_deref(),
+                Some(format!("!tx {message}").as_str()),
+                "{len}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_message_has_a_total_lifetime_even_kept_awake() {
+        let now = Instant::now();
+        let mut r = Reassembler::default();
+        assert_eq!(r.push("A", "!auth x ;", now), None);
+        // A piece every half TTL keeps the pause short, but the message still ends at its total age.
+        let step = REASSEMBLY_TTL / 2;
+        let mut at = now;
+        for _ in 0..(REASSEMBLY_MAX_AGE.as_secs() / step.as_secs() + 1) {
+            at += step;
+            assert_eq!(r.push("A", "y ;", at), None);
+        }
+        assert_eq!(r.pending(), 0);
+        assert_eq!(r.push("A", "z ~", at), None);
     }
 
     #[test]

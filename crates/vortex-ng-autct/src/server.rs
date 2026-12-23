@@ -6,6 +6,9 @@
 //! server keeps its key images on disk, which is what stops a UTXO proving twice across a restart; they are
 //! never cleared here.
 
+#[cfg(test)]
+use std::net::TcpListener;
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
@@ -85,7 +88,15 @@ impl Server {
         ready: Duration,
     ) -> Result<Server, AutctError> {
         let args = serve_args(pairs, port, network)?;
-        let child = Command::new(binary)
+        // A listener already on the port is a squatter, not our server: our child would die on EADDRINUSE and we
+        // would send it the key file path and password.
+        let address = SocketAddr::from(([127, 0, 0, 1], port));
+        if TcpStream::connect_timeout(&address, Duration::from_millis(200)).is_ok() {
+            return Err(AutctError::Transport(format!(
+                "something else is already listening on 127.0.0.1:{port}"
+            )));
+        }
+        let mut child = Command::new(binary)
             .args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -94,17 +105,40 @@ impl Server {
             .map_err(|e| {
                 AutctError::Transport(format!("cannot start {}: {e}", binary.display()))
             })?;
-        let server = Server {
-            child,
-            client: Client::new("127.0.0.1", port)?,
-        };
+        let client = Client::new("127.0.0.1", port)?;
         let deadline = tokio::time::Instant::now() + ready;
         while tokio::time::Instant::now() < deadline {
-            if server.client.is_up().await {
-                return Ok(server);
+            // Something else may already listen on the port (a stale server, or a local squatter): a
+            // server that has exited is never the one answering, and its password must not go to it.
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    let _ = child.wait();
+                    return Err(AutctError::Transport(format!(
+                        "the autct server exited before it was ready ({status})"
+                    )));
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(AutctError::Transport(format!(
+                        "cannot check the autct server: {e}"
+                    )));
+                }
+            }
+            if client.is_up().await {
+                if let Ok(Some(status)) = child.try_wait() {
+                    let _ = child.wait();
+                    return Err(AutctError::Transport(format!(
+                        "the autct server exited before it was ready ({status})"
+                    )));
+                }
+                return Ok(Server { child, client });
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
+        let _ = child.kill();
+        let _ = child.wait();
         Err(AutctError::Transport(
             "the server did not become ready".into(),
         ))
@@ -175,5 +209,40 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, AutctError::Transport(_)));
+    }
+
+    #[tokio::test]
+    async fn a_port_already_listening_is_refused_as_a_squatter() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let pairs = [pair("aa", "/k/autct-1-2-3-4-5.aks")];
+        let err = Server::start(
+            Path::new("/bin/false"),
+            &pairs,
+            port,
+            "regtest",
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("already listening"), "{err}");
+        drop(listener);
+    }
+
+    #[tokio::test]
+    async fn a_child_that_exits_is_not_mistaken_for_a_server() {
+        let pairs = [pair("aa", "/k/autct-1-2-3-4-5.aks")];
+        let started = tokio::time::Instant::now();
+        let err = Server::start(
+            Path::new("/bin/false"),
+            &pairs,
+            1,
+            "regtest",
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("exited"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 }
