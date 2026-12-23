@@ -112,13 +112,14 @@ impl RelativeFee {
             digits.parse().ok()?
         };
         let mut scale = i64::try_from(frac_part.len()).ok()? - i64::from(exponent);
-        // Zero stays zero under any exponent. Only a non-zero mantissa overflows and so ends the loop below.
         if mantissa == 0 {
+            // Zero stays zero under any exponent.
             scale = scale.max(0);
-        }
-        while scale < 0 {
-            mantissa = mantissa.checked_mul(10)?;
-            scale += 1;
+        } else if scale < 0 {
+            // Computed, not counted up to: the text can name an exponent of two billion.
+            let shift = u32::try_from(-scale).ok()?;
+            mantissa = mantissa.checked_mul(10u128.checked_pow(shift)?)?;
+            scale = 0;
         }
         let scale = u32::try_from(scale).ok().filter(|s| *s <= MAX_SCALE)?;
         Some(RelativeFee {
@@ -273,6 +274,8 @@ mod tests {
         }
     }
 
+    /// Zero is zero under any exponent, and anything else too large is refused. Neither may take longer for a
+    /// larger exponent.
     #[test]
     fn relative_fee_parsing_with_extreme_exponents() {
         for zero in ["0e2147483647", "0.0E2147483647", "0e5", "0E-8", "0"] {
