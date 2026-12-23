@@ -15,7 +15,7 @@ use vortex_ng_wallet::{MIXDEPTHS, PitWallet, WalletError};
 
 use crate::avoid::{AVOID_FOR_SECS, AvoidLog};
 use crate::coins::{Pick, open_pit_wallet, spendable_coins};
-use crate::{Failure, failed, wrong_network};
+use crate::{Failure, failed};
 
 /// How often a mix looks at the node while it waits for a round's coin to confirm, or for the node itself.
 const MIX_POLL: Duration = Duration::from_secs(10);
@@ -31,7 +31,7 @@ const MIX_SYNCS: u32 = 3;
 const MIX_TELL: Duration = Duration::from_secs(30 * 60);
 
 /// A mix's node, which may be away for a while: a mix runs for hours, and a node is restarted meanwhile. `connect`
-/// logs in to it anew, since a restarted node has a new cookie; `poll` is how often it is asked again.
+/// logs in to it anew, since Bitcoin Core has a new cookie after a restart; `poll` is how often it is asked again.
 pub struct MixNode<C> {
     /// The network it has to be on, at every login.
     pub(crate) network: Network,
@@ -45,9 +45,7 @@ impl<C: Fn() -> Result<CoreRpc, Failure>> MixNode<C> {
     /// The node on `network` that `connect` logs in to, now for the first time.
     pub fn new(network: Network, connect: C) -> Result<MixNode<C>, Failure> {
         let chain = connect()?;
-        if let Some(why) = wrong_network(&chain, network).map_err(failed)? {
-            return Err(failed(why));
-        }
+        chain.require(network).map_err(failed)?;
         Ok(MixNode {
             network,
             chain,
@@ -64,16 +62,15 @@ impl<C: Fn() -> Result<CoreRpc, Failure>> MixNode<C> {
         let mut told: Option<Instant> = None;
         loop {
             let why = match (self.connect)() {
-                Ok(chain) => match wrong_network(&chain, self.network) {
-                    Ok(None) => {
+                Ok(chain) => match chain.require(self.network) {
+                    Ok(()) => {
                         self.chain = chain;
                         if told.is_some() {
                             println!("The node answers again.");
                         }
                         return Ok(told.is_some());
                     }
-                    Ok(Some(why)) => why,
-                    // It has not said which network it is on, so nothing it says next would count.
+                    // It is on another network, or has not said which: nothing it says next would count.
                     Err(e) => e.to_string(),
                 },
                 Err(Failure::Failed(why)) => why,
@@ -330,12 +327,11 @@ mod tests {
     use std::cell::Cell;
     use std::sync::atomic::Ordering;
 
-    use vortex_ng_chain::Auth;
     use vortex_ng_core::bitcoin::hashes::Hash;
     use vortex_ng_core::bitcoin::{Network, Txid};
 
     use super::*;
-    use crate::testing::{RestartingNode, gone_after_login};
+    use crate::testing::{RestartingNode, a_login, gone_after_login};
 
     #[test]
     fn a_mix_plan_whose_numbers_cannot_be_is_refused() {
@@ -371,7 +367,13 @@ mod tests {
         waiting.network = Network::Signet;
         waiting.poll = Duration::from_millis(5);
         waiting.limit = Duration::from_millis(100);
-        assert!(matches!(waiting.back(), Err(Failure::Failed(why)) if why.contains("not signet")));
+        let Err(Failure::Failed(why)) = waiting.back() else {
+            panic!("a node on another network was gone on with")
+        };
+        assert!(
+            why.contains("the mix stops here") && why.contains("not signet"),
+            "{why}"
+        );
     }
 
     #[test]
@@ -380,7 +382,7 @@ mod tests {
             txid: Txid::from_byte_array([7; 32]),
             vout: 0,
         };
-        // Each failed call opens two connections (the client tries a second one): a few polls find nobody.
+        // A few polls find nobody.
         let node = RestartingNode::start(8, false);
         let mut waiting = node.mix_node(Duration::from_secs(20));
         if let Err(Failure::Failed(why) | Failure::Usage(why)) = waiting.wait_deep(&[coin], false) {
@@ -421,8 +423,7 @@ mod tests {
     /// A login, which asks a node nothing, where there is none.
     fn nobody() -> CoreRpc {
         // Nothing listens on port 1.
-        let auth = Auth::UserPass("user".into(), "password".into());
-        CoreRpc::new("http://127.0.0.1:1", &auth, Duration::from_secs(5)).unwrap()
+        CoreRpc::new("http://127.0.0.1:1", &a_login().0, Duration::from_secs(5)).unwrap()
     }
 
     #[test]

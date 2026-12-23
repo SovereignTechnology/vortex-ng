@@ -26,7 +26,8 @@ mod testing;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use vortex_ng_chain::{Auth, ChainError, CoreRpc};
+pub use vortex_ng_chain::network_name;
+use vortex_ng_chain::{Auth, CoreRpc};
 use vortex_ng_channel::set::ChannelSet;
 use vortex_ng_core::bitcoin::address::NetworkUnchecked;
 use vortex_ng_core::bitcoin::{Address, Network, OutPoint, Transaction};
@@ -49,35 +50,12 @@ pub fn failed(why: impl std::fmt::Display) -> Failure {
     Failure::Failed(why.to_string())
 }
 
-/// The network as people name it.
-pub fn network_name(network: Network) -> &'static str {
-    match network.to_core_arg() {
-        "main" => "mainnet",
-        "test" => "testnet",
-        other => other,
-    }
-}
-
-/// The node at `url`, checked to be on `network`.
+/// The node at `url`, which has to be on `network` ([`CoreRpc::require`]).
 pub fn log_in(url: &str, auth: &Auth, network: Network) -> Result<CoreRpc, Failure> {
     let rpc = CoreRpc::new(url, auth, Duration::from_secs(60)).map_err(failed)?;
-    match wrong_network(&rpc, network) {
-        Ok(None) => Ok(rpc),
-        Ok(Some(why)) => Err(failed(format!("{url}: {why}"))),
-        Err(e) => Err(failed(format!("{url}: {e}"))),
-    }
-}
-
-/// What is wrong with the Bitcoin node `rpc` if it says that it is on another network than `network`.
-pub(crate) fn wrong_network(rpc: &CoreRpc, network: Network) -> Result<Option<String>, ChainError> {
-    let on = rpc.network()?;
-    Ok((on != network).then(|| {
-        format!(
-            "the Bitcoin node is on {}, not {}",
-            network_name(on),
-            network_name(network)
-        )
-    }))
+    rpc.require(network)
+        .map_err(|e| failed(format!("{url}: {e}")))?;
+    Ok(rpc)
 }
 
 /// The most makers a round asks for.
@@ -259,8 +237,9 @@ pub trait Host: Sync {
     /// it returns; with an error, the round does not go on ([`Stage`] says what becomes of it).
     ///
     /// The round's own error does not say whether the LND node did let a channel go: the node may have been away for
-    /// longer than the round tries. A program that has to know asks the node, until it answers:
-    /// [`Lnd::abandon_waiting`].
+    /// longer than the round tries. A program that has to know asks the node: [`Lnd::abandon_waiting`]. That also says
+    /// for how long it has to go on asking when the round stopped after [`Stage::AskingPeer`] and before
+    /// [`Stage::PeerSigned`], where an answer of "none waits there" is not the last word, and which macaroon it takes.
     fn reached(&self, _stage: Stage<'_>) -> Result<(), String> {
         Ok(())
     }

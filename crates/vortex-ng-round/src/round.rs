@@ -27,7 +27,7 @@ use vortex_ng_wallet::file::WalletFile;
 use crate::avoid::{AVOID_FOR_SECS, AvoidLog};
 use crate::coins::{Pick, open_pit_wallet, spendable_coins, taker_failed, wallet_coins};
 use crate::podle_log::PodleLog;
-use crate::{Failure, Host, Pays, Plan, Source, Stage, failed, lnd, network_name, wrong_network};
+use crate::{Failure, Host, Pays, Plan, Source, Stage, failed, lnd, network_name};
 
 /// How long a coinjoin's coins stay held past its round's deadline. The deadline is checked between messages, so
 /// the round may still be answering, signing or checking its last one when the deadline passes.
@@ -145,54 +145,66 @@ fn warn(text: impl std::fmt::Display) {
 }
 
 /// Ask the node something at a round's end, through a restart of it: one that does not answer, or is still starting,
-/// is logged in to again (a restarted node has a new cookie) and asked once more, until `ran_out`. Any answer it
-/// gives is final. `log_in` is `None` when it cannot be reached yet: then the old login is tried on. Whichever login
-/// it is, a node that was away has to say that it is on `network` before it is asked again: one on another network is
-/// waited for as if it were still away. Nothing is asked again once `ran_out` says so: what is asked may be a
-/// broadcast, and the coins are only held until then.
+/// is logged in to again (Bitcoin Core has a new cookie after a restart) and asked once more, until `ran_out`. Any
+/// answer it gives is final. `log_in` is `None` when it cannot be reached yet: then the old login is tried on.
+/// Whichever login it is, the node has to say that it is on `network` each time before it is asked. One that does not
+/// say, or is on another, is waited for as if it were away. Nothing is asked once `ran_out` says so: what is asked may
+/// be a broadcast, and the coins are only held until then.
+///
+/// `None` when the node surely did nothing with the question. [`ChainError::Transport`] when a try may have got there
+/// and no answer settles it. Any other error is the node's answer, and no earlier try was lost.
 fn ask_through_restart<T>(
     chain: &mut CoreRpc,
     network: Network,
     log_in: impl Fn() -> Option<CoreRpc>,
     ran_out: impl Fn() -> bool,
     ask: impl Fn(&CoreRpc) -> Result<T, ChainError>,
-) -> Result<T, ChainError> {
-    let mut answer = ask(chain);
-    let mut told = false;
+) -> Option<Result<T, ChainError>> {
+    let mut unanswered = None;
+    let mut told = None;
     loop {
-        let away = match answer {
-            Err(
-                e @ (ChainError::Transport(_)
-                | ChainError::Rpc {
-                    code: RPC_IN_WARMUP,
-                    ..
-                }),
-            ) => e,
-            answer => return answer,
+        let there = chain.require(network);
+        // Looked at only now, when the node has just answered: the question then goes out at once, on that connection,
+        // and it goes out once (`CoreRpc`). A node that closes each connection after one answer, as neither Bitcoin
+        // Core nor rbitcoin does, is connected to and asked for its network once more before it.
+        let over = ran_out();
+        let away = match there {
+            Err(e) => e,
+            Ok(()) if over => return unanswered.map(Err),
+            Ok(()) => match ask(chain) {
+                Err(e @ ChainError::Transport(_)) => {
+                    unanswered = Some(e.clone());
+                    e
+                }
+                // It does nothing yet when it is still starting, and has not been asked when it is on another network.
+                Err(
+                    e @ (ChainError::OtherNetwork { .. }
+                    | ChainError::Rpc {
+                        code: RPC_IN_WARMUP,
+                        ..
+                    }),
+                ) => e,
+                // A no does not settle what became of a try before it: a node that was killed after it had passed a
+                // transaction on may know nothing of it any more.
+                Err(e) if unanswered.is_some() => {
+                    return Some(Err(ChainError::Transport(format!(
+                        "no answer at first, and then {e}"
+                    ))));
+                }
+                answer => return Some(answer),
+            },
         };
-        if ran_out() {
-            return Err(away);
+        if told.as_ref() != Some(&away) {
+            warn(format_args!("the node is not ready ({away})."));
+            told = Some(away);
         }
-        if !told {
-            warn(format_args!(
-                "the node does not answer ({away}): waiting for it."
-            ));
-            told = true;
+        if over || ran_out() {
+            return unanswered.map(Err);
         }
         std::thread::sleep(ASK_AGAIN);
         if let Some(fresh) = log_in() {
             *chain = fresh;
         }
-        let back = match wrong_network(chain, network) {
-            Ok(None) => Ok(()),
-            Ok(Some(why)) => Err(ChainError::Transport(why)),
-            Err(e) => Err(e),
-        };
-        // Asked right before the next attempt: the wait, the login and the check have taken their time.
-        if ran_out() {
-            return Err(away);
-        }
-        answer = back.and_then(|()| ask(chain));
     }
 }
 
@@ -378,19 +390,26 @@ impl Drop for Opening {
     }
 }
 
-/// The first `broadcast` of a round, unless `ran_out`: keeping a copy of the transaction and saying so may have taken
-/// until the coins' hold or the node's lease was over, and another command may have picked the coins by then.
-fn broadcast_in_time(
-    ran_out: impl Fn() -> bool,
-    broadcast: impl FnOnce() -> Result<Txid, ChainError>,
+/// How the broadcast of `tx` ended, which is `sent` as [`ask_through_restart`] tells it.
+fn broadcast_end(
+    sent: Option<Result<Txid, ChainError>>,
+    tx: &Transaction,
 ) -> Result<Txid, Failure> {
-    if ran_out() {
-        return Err(failed(
+    match sent {
+        Some(Ok(txid)) => Ok(txid),
+        // The node says no, and no try before was lost.
+        Some(Err(e @ ChainError::Rpc { .. })) => Err(failed(e)),
+        Some(Err(e)) => Err(failed(format!(
+            "{e}: the transaction {} may be out all the same",
+            tx.compute_txid()
+        ))),
+        // The node was away until then, or keeping the copy and saying so took that long. Another command may have
+        // picked the coins since.
+        None => Err(failed(
             "the coins' hold, the node's lease or the round's own time ran out just before the broadcast: this \
              command did not broadcast the transaction",
-        ));
+        )),
     }
-    broadcast().map_err(failed)
 }
 
 /// The longest a round that opens a channel may gather offers, in seconds. The peer gives an open up
@@ -494,9 +513,7 @@ pub fn coinjoin(
     let wallet_path = plan.wallet.as_path();
     let network = file.network();
     time_left(plan.broadcast_by, wait, unix_now())?;
-    if let Some(why) = wrong_network(&chain, network).map_err(failed)? {
-        return Err(failed(why));
-    }
+    chain.require(network).map_err(failed)?;
     let own_lnd = || lnd::on_network(host.lnd()?, network);
     let (mut pit_wallet, claims) = open_pit_wallet(wallet_path, file, pit)?;
     let height = pit_wallet.sync(&chain, file.birthday()).map_err(failed)?;
@@ -913,17 +930,24 @@ pub fn coinjoin(
                 .as_ref()
                 .is_some_and(|lease| Instant::now() >= lease.expires())
     };
+    let too_late = || {
+        failed(
+            "the coins' hold, the node's lease or the round's own time ran out before the broadcast: nothing was \
+             broadcast",
+        )
+    };
     let log_in_again = || host.log_in_again();
     // Nothing is broadcast yet: a refusal, or a failed call, lets the coins go too.
     let accepted = ask_through_restart(&mut chain, network, log_in_again, ran_out, |chain| {
         chain.test_accept(&tx)
     });
     let refused = match accepted {
-        Ok(Ok(())) => None,
-        Ok(Err(why)) => Some(failed(format!(
+        Some(Ok(Ok(()))) => None,
+        Some(Ok(Err(why))) => Some(failed(format!(
             "the node refuses the transaction ({why}): nothing was broadcast"
         ))),
-        Err(e) => Some(failed(format!("{e}: nothing was broadcast"))),
+        Some(Err(e)) => Some(failed(format!("{e}: nothing was broadcast"))),
+        None => Some(too_late()),
     };
     if let Some(e) = refused {
         let _ = claims.release(&claimed);
@@ -944,10 +968,7 @@ pub fn coinjoin(
     // lease ended could meet another spend of them. Nothing is broadcast yet, so they can still go back.
     if ran_out() {
         let _ = claims.release(&claimed);
-        return Err(failed(
-            "the coins' hold, the node's lease or the round's own time ran out before the broadcast: nothing was \
-             broadcast",
-        ));
+        return Err(too_late());
     }
     // A failed call does not prove the transaction did not get out, so the coins are never simply given
     // back from here: the node could pick one and conflict with it. The hold in `<wallet>.claims` runs out
@@ -962,11 +983,12 @@ pub fn coinjoin(
             .map_err(|e| format!("{e}: this command did not broadcast the transaction"))
     });
     let broadcast = match sending {
-        Ok(()) => broadcast_in_time(ran_out, || {
-            ask_through_restart(&mut chain, network, log_in_again, ran_out, |chain| {
+        Ok(()) => {
+            let sent = ask_through_restart(&mut chain, network, log_in_again, ran_out, |chain| {
                 chain.broadcast(&tx)
-            })
-        }),
+            });
+            broadcast_end(sent, &tx)
+        }
         Err(e) => Err(failed(e)),
     };
     if let Some(lease) = lease {
@@ -1044,7 +1066,7 @@ mod tests {
 
     use super::*;
     use crate::mix::MixNode;
-    use crate::testing::RestartingNode;
+    use crate::testing::{RestartingNode, silent};
 
     #[test]
     fn a_round_leaves_regtest_only_on_channels_that_may() {
@@ -1161,12 +1183,10 @@ mod tests {
                 chain.utxo(&coin)
             },
         );
-        let Err(ChainError::Transport(why)) = kept_away else {
-            panic!("a node on another network was asked")
-        };
-        assert_eq!(why, "the Bitcoin node is on signet, not regtest");
-        // Only the first time, before it went away.
-        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        // It was waited for all the time, and logged in to anew, and never asked.
+        assert!(kept_away.is_none(), "{kept_away:?}");
+        assert!(Instant::now() >= until);
+        assert_eq!(asked.load(Ordering::SeqCst), 0);
         assert!(logins.load(Ordering::SeqCst) >= 1);
     }
 
@@ -1475,10 +1495,120 @@ mod tests {
 
     #[test]
     fn a_round_is_not_broadcast_once_its_coins_hold_is_over() {
-        let late = broadcast_in_time(|| true, || panic!("broadcast after the coins' hold"));
-        assert!(matches!(late, Err(Failure::Failed(why)) if why.contains("ran out")));
+        let node = RestartingNode::start(0, false);
+        let mut chain = node.mix_node(Duration::from_secs(20)).chain;
         let txid = Txid::from_byte_array([7; 32]);
-        assert!(broadcast_in_time(|| false, || Ok(txid)).is_ok_and(|sent| sent == txid));
+        let mut broadcast = |late: bool| {
+            let send = |_: &CoreRpc| {
+                assert!(!late, "broadcast after the coins' hold");
+                Ok(txid)
+            };
+            ask_through_restart(&mut chain, Network::Regtest, || None, || late, send)
+        };
+        assert!(broadcast(true).is_none());
+        assert!(matches!(broadcast(false), Some(Ok(sent)) if sent == txid));
+        // It is over by the time the node has let the question down. Only a lost answer leaves open whether it got it.
+        let starting = ChainError::Rpc {
+            code: RPC_IN_WARMUP,
+            message: "Loading block index".into(),
+        };
+        let elsewhere = ChainError::OtherNetwork {
+            on: Network::Signet,
+            wanted: Network::Regtest,
+        };
+        let lost = ChainError::Transport("no answer in time".into());
+        // A lost answer is not forgotten, whatever the next try comes to.
+        let refused = ChainError::Rpc {
+            code: -25,
+            message: "bad-txns-inputs-missingorspent".into(),
+        };
+        for next in [&starting, &refused] {
+            let asked = AtomicUsize::new(0);
+            let sent = ask_through_restart(
+                &mut chain,
+                Network::Regtest,
+                || None,
+                || asked.load(Ordering::SeqCst) > 1,
+                |_| {
+                    let first = asked.fetch_add(1, Ordering::SeqCst) == 0;
+                    Err::<Txid, _>(if first { &lost } else { next }.clone())
+                },
+            );
+            assert!(
+                matches!(sent, Some(Err(ChainError::Transport(_)))),
+                "{sent:?}"
+            );
+            assert_eq!(asked.load(Ordering::SeqCst), 2);
+        }
+        for (why, known) in [(starting, true), (elsewhere, true), (lost, false)] {
+            let asked = AtomicUsize::new(0);
+            let sent = ask_through_restart(
+                &mut chain,
+                Network::Regtest,
+                || None,
+                || asked.load(Ordering::SeqCst) > 0,
+                |_| {
+                    asked.fetch_add(1, Ordering::SeqCst);
+                    Err::<Txid, _>(why.clone())
+                },
+            );
+            assert_eq!(sent, (!known).then_some(Err(why)));
+        }
+    }
+
+    fn an_empty_transaction() -> Transaction {
+        Transaction {
+            version: vortex_ng_core::bitcoin::transaction::Version::TWO,
+            lock_time: vortex_ng_core::bitcoin::absolute::LockTime::ZERO,
+            input: Vec::new(),
+            output: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_failed_broadcast_says_whether_the_transaction_may_be_out() {
+        let tx = an_empty_transaction();
+        let txid = tx.compute_txid();
+        assert!(broadcast_end(Some(Ok(txid)), &tx).is_ok_and(|sent| sent == txid));
+        let end = |sent| match broadcast_end(sent, &tx) {
+            Err(Failure::Failed(why)) => why,
+            _ => panic!("not told as a failure"),
+        };
+        let may_be_out = format!("the transaction {txid} may be out");
+        for lost in [
+            ChainError::Transport("no answer in time".into()),
+            ChainError::Parse("txid"),
+        ] {
+            assert!(end(Some(Err(lost))).contains(&may_be_out));
+        }
+        let refused = end(Some(Err(ChainError::Rpc {
+            code: -26,
+            message: "txn-mempool-conflict".into(),
+        })));
+        assert!(refused.contains("txn-mempool-conflict") && !refused.contains("may be out"));
+        assert!(end(None).contains("did not broadcast"));
+    }
+
+    #[test]
+    fn a_broadcast_without_an_answer_is_not_sent_again_past_its_time() {
+        let tx = an_empty_transaction();
+        let broadcast = |chain: &CoreRpc| chain.broadcast(&tx);
+        // The node takes it and hangs up without a word, and its time is over by then.
+        let (mut chain, calls) = silent();
+        let ran_out = || calls.taken.load(Ordering::SeqCst) > 0;
+        let sent = ask_through_restart(&mut chain, Network::Regtest, || None, ran_out, broadcast);
+        // It may be out, so this is not "it was never asked".
+        assert!(
+            matches!(sent, Some(Err(ChainError::Transport(_)))),
+            "{sent:?}"
+        );
+        assert_eq!(calls.taken.load(Ordering::SeqCst), 1);
+        // Its time is over when the node has said which network it is on: it is not sent at all.
+        let (mut chain, calls) = silent();
+        let ran_out = || calls.named.load(Ordering::SeqCst) > 0;
+        let sent = ask_through_restart(&mut chain, Network::Regtest, || None, ran_out, broadcast);
+        assert!(sent.is_none(), "{sent:?}");
+        assert_eq!(calls.taken.load(Ordering::SeqCst), 0);
     }
 
     #[test]
@@ -1561,7 +1691,7 @@ mod tests {
             ran_out,
             |chain| chain.utxo(&coin),
         );
-        assert_eq!(found.unwrap().unwrap().confirmations, 5);
+        assert_eq!(found.unwrap().unwrap().unwrap().confirmations, 5);
         // An answer is final, also one that makes no sense: it is not asked for again.
         let asked = AtomicUsize::new(0);
         let odd = ask_through_restart(
@@ -1574,7 +1704,7 @@ mod tests {
                 chain.block(&BlockHash::all_zeros())
             },
         );
-        assert!(matches!(odd, Err(ChainError::Parse(_))), "{odd:?}");
+        assert!(matches!(odd, Some(Err(ChainError::Parse(_)))), "{odd:?}");
         assert_eq!(asked.load(Ordering::SeqCst), 1);
         // A node that stays away is given up once the coins' hold is over.
         let node = RestartingNode::start(usize::MAX, false);
@@ -1589,9 +1719,9 @@ mod tests {
             || true,
             |chain| chain.utxo(&coin),
         );
-        assert!(matches!(gone, Err(ChainError::Transport(_))), "{gone:?}");
-        // Nor is it asked again when the login took until then, though that is when it came back: what is asked may
-        // be a broadcast.
+        assert!(gone.is_none(), "{gone:?}");
+        // Nor is it asked when the login took until then, though that is when it came back: what is asked may be a
+        // broadcast.
         let node = RestartingNode::start(1, false);
         let MixNode {
             mut chain, connect, ..
@@ -1612,8 +1742,8 @@ mod tests {
                 chain.utxo(&coin)
             },
         );
-        assert!(matches!(late, Err(ChainError::Transport(_))), "{late:?}");
-        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        assert!(late.is_none(), "{late:?}");
+        assert_eq!(asked.load(Ordering::SeqCst), 0);
     }
 
     #[test]

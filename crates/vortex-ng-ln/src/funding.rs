@@ -51,8 +51,8 @@ use vortex_ng_core::tx::random_bytes;
 
 use crate::lnd::{Lnd, LndError, error_text, parse_http};
 
-/// From the peer's `accept_channel` to its `funding_signed`: the draft's bound (LND drops a stalled open at
-/// 10 minutes).
+/// From the peer's `accept_channel` to its `funding_signed`: the draft's bound (a peer that runs LND drops a stalled
+/// open at 10 minutes).
 pub const FUNDING_WINDOW: Duration = Duration::from_secs(8 * 60);
 /// How long the node has to answer the open with the funding output to pay.
 const OPEN_ANSWER: Duration = Duration::from_secs(60);
@@ -536,6 +536,15 @@ impl Lnd {
     /// `false` when none waits there. The caller knows that it cannot: it never went out and nobody is left who could
     /// send it (the program that opened the channel was stopped first), or another transaction that spends one of its
     /// inputs is buried deep enough. A channel that is open, or closing, is never dropped: that would lose its coins.
+    ///
+    /// LND lists a channel only once its peer has signed. So `false` is not the last word on an open whose peer was
+    /// asked and not seen to sign: the channel can still turn up. LND does not give such an open up by itself. It ends
+    /// when the peer signs or refuses, when the connection to the peer is lost, or when LND restarts. A peer that signs
+    /// at all does so within seconds: go on asking, and keep what that takes, until [`FUNDING_WINDOW`] after it was
+    /// asked. A channel that turns up even later holds no coins, and can be dropped the same way.
+    ///
+    /// The macaroon has to allow `uri:/lnrpc.Lightning/PendingChannels` besides `AbandonChannel`. The one the README
+    /// bakes for `coinjoin --open-channel` does not, as that command never calls this.
     pub fn abandon_waiting(&self, funding: OutPoint) -> Result<bool, FundingError> {
         let pending = self.call("GET", "/v1/channels/pending", None)?;
         if !waits_to_open(&pending, funding)? {
