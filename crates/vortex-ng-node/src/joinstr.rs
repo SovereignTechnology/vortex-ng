@@ -18,12 +18,15 @@ use vortex_ng_autct::rpc::Client as AutctClient;
 
 use vortex_ng_chain::ChainLookup;
 use vortex_ng_core::bitcoin::secp256k1::SecretKey;
-use vortex_ng_core::bitcoin::{OutPoint, Transaction, TxOut};
+use vortex_ng_core::bitcoin::{Network, OutPoint, Transaction, TxOut};
 use vortex_ng_joinstr::message::{PoolMessage, admit_join};
 use vortex_ng_joinstr::pool::{Pool, Transport, accept_credentials};
 use vortex_ng_joinstr::session::{Action, MAX_PEERS, Peer};
 use vortex_ng_nostr::client::unix_now;
+use vortex_ng_nostr::is_local_relay;
+use vortex_ng_nostr::nostr::types::RelayUrl;
 use vortex_ng_nostr::pool::{PoolClient, PoolIncoming, keys_from_secret};
+use vortex_ng_nostr::valid_relay_url;
 use vortex_ng_taker::COINBASE_MATURITY;
 
 use crate::{CONNECT_TIMEOUT, NodeError, blocking};
@@ -51,7 +54,8 @@ pub async fn pool_client(
 
 /// The pools announced on `relay` since `since` that we could join now: well-formed, signed by their own
 /// key, still open and over Tor; those with an aut-ct requirement only with `with_autct` (we have a server
-/// to prove with). Listens for `wait`.
+/// to prove with). A pool on a relay of our own machine or network counts only when that is `relay` itself:
+/// anybody can announce one, and joining it would make us knock there. Listens for `wait`.
 pub async fn list_pools(
     relay: &str,
     proxy: Option<SocketAddr>,
@@ -78,6 +82,14 @@ pub async fn list_pools(
         let Ok(pool) = Pool::from_announcement(&author, &content) else {
             continue;
         };
+        if !valid_relay_url(&pool.relay) {
+            continue;
+        }
+        let strange = is_local_relay(&pool.relay)
+            && RelayUrl::parse(&pool.relay).ok() != RelayUrl::parse(relay).ok();
+        if strange {
+            continue;
+        }
         let joinable = pool.open_at(now())
             && pool.peers <= MAX_PEERS
             && pool.transport == Transport::Tor
@@ -136,13 +148,34 @@ fn autct_error(e: vortex_ng_autct::AutctError) -> NodeError {
 /// Ask to join `pool` from a fresh key and wait up to `wait` for its credentials. Anyone reading the relay
 /// can answer a join request; only an answer carrying the announced pool's private key and unchanged terms
 /// is accepted, and only a refusal the pool key signed. Returns that key. A pool with an aut-ct requirement
-/// needs `prover`.
+/// needs `prover`. A relay on this machine or our own network is refused unless `network` is regtest or the
+/// user named it in `named_relays` (the relays they asked to find the pool on).
 pub async fn join_pool(
     pool: &Pool,
     proxy: Option<SocketAddr>,
     wait: Duration,
     prover: Option<AutctProver<'_>>,
+    network: Network,
+    named_relays: &[String],
 ) -> Result<SecretKey, NodeError> {
+    if !valid_relay_url(&pool.relay) {
+        return Err(NodeError::Pool(
+            "the pool relay is not a ws:// or wss:// URL of at most 256 bytes".into(),
+        ));
+    }
+    let local_ok = network == Network::Regtest
+        || named_relays.iter().any(|r| {
+            matches!(
+                (RelayUrl::parse(r), RelayUrl::parse(&pool.relay)),
+                (Ok(named), Ok(pool_relay)) if named == pool_relay
+            )
+        });
+    if !local_ok && is_local_relay(&pool.relay) {
+        return Err(NodeError::Pool(
+            "the pool relay is on this machine or our own network; name it in --relays to use it"
+                .into(),
+        ));
+    }
     let join = match (&pool.autct, prover) {
         (None, _) => PoolMessage::JoinPool {
             autct_proof: None,
@@ -494,7 +527,7 @@ mod tests {
     ) -> Result<Transaction, NodeError> {
         let pools = list_pools(&url, None, since, Duration::from_secs(2), false).await?;
         let pool = pools.first().expect("the pool is listed").clone();
-        let pool_key = join_pool(&pool, None, WAIT, None).await?;
+        let pool_key = join_pool(&pool, None, WAIT, None, Network::Regtest, &[]).await?;
         let mut client = pool_client(&pool_key, &pool.relay, None).await?;
         let mut peer = peer(i, &pool);
         run_pool(
@@ -553,6 +586,75 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_pool_on_another_relay_of_our_own_network_is_not_listed() {
+        let relay = mock_relay().await;
+        let url = relay.url().await.to_string();
+        let since = unix_now() - 60;
+        let pools = [
+            (210, "here", url.as_str()),
+            (211, "there", "ws://192.168.1.10:7777"),
+            (212, "elsewhere", "wss://relay.example"),
+        ];
+        for (byte, id, on) in pools {
+            let pool = Pool::create(&key(byte), id, 0.001, 3, now() + 3600, on, 2.5).unwrap();
+            let client = pool_client(&key(byte), &url, None).await.unwrap();
+            client.announce(&pool.announcement()).await.unwrap();
+        }
+        let listed = list_pools(&url, None, since, Duration::from_secs(2), false)
+            .await
+            .unwrap();
+        let mut ids: Vec<&str> = listed.iter().map(|p| p.id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["elsewhere", "here"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn joining_refuses_a_local_relay_unless_regtest_or_named() {
+        let pool = Pool::create(
+            &key(230),
+            "local",
+            0.001,
+            3,
+            now() + 3600,
+            "ws://127.0.0.1:9",
+            2.5,
+        )
+        .unwrap();
+        let err = join_pool(
+            &pool,
+            None,
+            Duration::from_millis(100),
+            None,
+            Network::Bitcoin,
+            &[],
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("own network"), "{err}");
+        let bad = Pool::create(
+            &key(231),
+            "bad",
+            0.001,
+            3,
+            now() + 3600,
+            &format!("ws://relay.example/{}", "a".repeat(300)),
+            2.5,
+        )
+        .unwrap();
+        let err = join_pool(
+            &bad,
+            None,
+            Duration::from_millis(100),
+            None,
+            Network::Bitcoin,
+            &[],
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("relay"), "{err}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_pool_is_created_joined_and_completed_over_a_relay() {
         let relay = mock_relay().await;
         let url = relay.url().await.to_string();
@@ -586,7 +688,9 @@ mod tests {
         let creator = tokio::spawn(host(pool.clone(), pool_key, since, input_wait));
         let joiner = tokio::spawn(join_and_run(2, url.clone(), since, input_wait));
         // The third peer joins, registers an output, and goes silent.
-        let ghost_key = join_pool(&pool, None, WAIT, None).await.unwrap();
+        let ghost_key = join_pool(&pool, None, WAIT, None, Network::Regtest, &[])
+            .await
+            .unwrap();
         let ghost = pool_client(&ghost_key, &url, None).await.unwrap();
         let output = PoolMessage::Output {
             address: address(&key(150)).to_string(),
@@ -671,7 +775,9 @@ mod tests {
         let creator = tokio::spawn(host(pool.clone(), pool_key, since, input_wait));
         let joiner = tokio::spawn(join_and_run(2, url.clone(), since, input_wait));
         // The third peer signs for a coin worth 1,000 sats more than the chain says, and leaves.
-        let false_key = join_pool(&pool, None, WAIT, None).await.unwrap();
+        let false_key = join_pool(&pool, None, WAIT, None, Network::Regtest, &[])
+            .await
+            .unwrap();
         let mut client = pool_client(&false_key, &url, None).await.unwrap();
         let (outpoint, mut txout) = coin(3);
         txout.value += Amount::from_sat(1_000);
@@ -720,7 +826,9 @@ mod tests {
         let stranger = pool_client(&key(207), &url, None).await.unwrap();
         for by_the_pool in [false, true] {
             let asked = pool.clone();
-            let join = tokio::spawn(async move { join_pool(&asked, None, WAIT, None).await });
+            let join = tokio::spawn(async move {
+                join_pool(&asked, None, WAIT, None, Network::Regtest, &[]).await
+            });
             let Some(PoolIncoming::Direct { sender: joiner, .. }) = creator.next(WAIT).await else {
                 panic!("no join request")
             };
@@ -1077,7 +1185,7 @@ mod tests {
 
         // Without a prover we do not even ask; asking without a proof is refused by the creator.
         assert!(matches!(
-            join_pool(&pool, None, WAIT, None).await,
+            join_pool(&pool, None, WAIT, None, Network::Regtest, &[]).await,
             Err(NodeError::Pool(_))
         ));
         let plain = PoolMessage::JoinPool {
@@ -1109,13 +1217,28 @@ mod tests {
             network: "regtest",
         };
         assert_eq!(
-            join_pool(&pool, None, WAIT, Some(prover("coin-a")))
-                .await
-                .unwrap(),
+            join_pool(
+                &pool,
+                None,
+                WAIT,
+                Some(prover("coin-a")),
+                Network::Regtest,
+                &[]
+            )
+            .await
+            .unwrap(),
             pool_key
         );
         // The same coin again, from another key and claiming another token: one coin, one slot.
-        let again = join_pool(&pool, None, WAIT, Some(prover("coin-a"))).await;
+        let again = join_pool(
+            &pool,
+            None,
+            WAIT,
+            Some(prover("coin-a")),
+            Network::Regtest,
+            &[],
+        )
+        .await;
         assert_eq!(
             again,
             Err(NodeError::Pool(
@@ -1132,9 +1255,16 @@ mod tests {
         );
         // Another coin is fine.
         assert_eq!(
-            join_pool(&pool, None, WAIT, Some(prover("coin-b")))
-                .await
-                .unwrap(),
+            join_pool(
+                &pool,
+                None,
+                WAIT,
+                Some(prover("coin-b")),
+                Network::Regtest,
+                &[]
+            )
+            .await
+            .unwrap(),
             pool_key
         );
         creator.abort();

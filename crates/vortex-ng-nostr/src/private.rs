@@ -319,8 +319,15 @@ impl Reassembler {
                 .keys()
                 .filter(|(s, _)| *s == received.sender)
                 .count();
-            if from_sender >= MAX_PENDING_PER_SENDER || self.pending.len() >= self.global_cap {
+            if from_sender >= MAX_PENDING_PER_SENDER {
                 return None;
+            }
+            // Senders cost nothing, so a full table must not refuse the next one. Not the oldest goes: a burst of
+            // first parts could then always push out a real message. The map's order is one no sender can predict.
+            if self.pending.len() >= self.global_cap
+                && let Some(other) = self.pending.keys().next().cloned()
+            {
+                self.pending.remove(&other);
             }
             self.pending.insert(
                 key.clone(),
@@ -556,6 +563,28 @@ mod tests {
         assert_eq!(r.push(part(0, 2), NOW).unwrap().line, "xx");
         // Stale parts expire.
         assert!(r.push(part(1, 2), NOW + REASSEMBLY_WINDOW + 1).is_none());
+    }
+
+    #[test]
+    fn a_full_table_still_takes_a_new_sender() {
+        let part = |from: u8, index: usize| Received {
+            sender: keys(from).nostr().public_key(),
+            content: "x".into(),
+            part: Some(Part {
+                index,
+                total: 2,
+                id: format!("{from:032x}"),
+            }),
+            relays: relays(),
+        };
+        let mut r = Reassembler::new(8);
+        for from in 1..=20 {
+            assert!(r.push(part(from, 1), NOW).is_none());
+            assert!(r.pending.len() <= 8);
+        }
+        assert!(r.push(part(30, 1), NOW).is_none());
+        assert_eq!(r.push(part(30, 2), NOW).unwrap().line, "xx");
+        assert_eq!(r.pending.len(), 7);
     }
 
     #[test]

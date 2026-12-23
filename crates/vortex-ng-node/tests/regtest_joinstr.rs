@@ -169,9 +169,16 @@ async fn pool_round(node: &Node, label: &str, pits: &[Pit], ghost: bool) {
                     .into_iter()
                     .find(|p| p.public_key == pool.public_key)
                     .expect("pool listed");
-                let key = join_pool(&found, None, Duration::from_secs(30), None)
-                    .await
-                    .unwrap();
+                let key = join_pool(
+                    &found,
+                    None,
+                    Duration::from_secs(30),
+                    None,
+                    Network::Regtest,
+                    &[],
+                )
+                .await
+                .unwrap();
                 (found, key)
             };
             let mut client = pool_client(&pool_key, &pool.relay, None).await.unwrap();
@@ -206,9 +213,16 @@ async fn pool_round(node: &Node, label: &str, pits: &[Pit], ghost: bool) {
     }
     if ghost {
         tokio::time::sleep(Duration::from_secs(1)).await;
-        let key = join_pool(&pool, None, Duration::from_secs(30), None)
-            .await
-            .unwrap();
+        let key = join_pool(
+            &pool,
+            None,
+            Duration::from_secs(30),
+            None,
+            Network::Regtest,
+            &[],
+        )
+        .await
+        .unwrap();
         let client = pool_client(&key, &url, None).await.unwrap();
         let address = wallet(Pit::Sw0, &format!("{label}-ghost"))
             .next_receive_address(0)
