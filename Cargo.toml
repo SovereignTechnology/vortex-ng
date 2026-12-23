@@ -78,7 +78,7 @@ rustix = { version = "1.1.6", default-features = false, features = ["std", "term
 # nostr-sdk's websockets already bring in: no new crate.
 rustls = { version = "=0.23.46", default-features = false, features = ["std", "ring"] }
 aes-gcm-siv = { version = "=0.11.1", default-features = false, features = ["aes", "alloc"] }
-# Tor in-process (feature `tor` of vortex-ng-nostr). 0.47.0 (2026-10-01): newest release at least 7 days old.
+# Tor in-process (feature `tor` of vortex-ng-nostr). 0.49.0 (2026-12-01): newest release at least 7 days old.
 arti-client = { version = "=0.49.0", default-features = false, features = ["tokio", "rustls"] }
 tor-rtcompat = { version = "=0.49.0", default-features = false, features = ["tokio", "rustls"] }
 # TLS to IRC servers: the versions nostr-sdk's websockets already bring in, on ring, so no new crate.
