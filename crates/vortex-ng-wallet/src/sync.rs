@@ -242,14 +242,14 @@ mod tests {
         let addr = w.next_receive_address(0).unwrap();
         let chain = Chain::new();
         chain.mine(vec![], 0); // 1
+        chain.mine(vec![], 0); // 2
         chain.mine(
             vec![TxOut {
                 value: Amount::from_sat(40_000),
                 script_pubkey: addr.script_pubkey(),
             }],
             0,
-        ); // 2
-        chain.mine(vec![], 0); // 3
+        ); // 3
         chain.mine(vec![], 0); // 4
         assert_eq!(w.sync(&chain, 1).unwrap(), 4);
         assert_eq!(w.confirmed_balance(0).unwrap(), Amount::from_sat(40_000));
