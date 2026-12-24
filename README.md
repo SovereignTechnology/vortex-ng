@@ -55,7 +55,8 @@ unaudited: mainnet wallets are refused. Do not use it with real funds.**
 | `vortex-ng-ln` | LND: a node's coins and signatures for CoinJoins from its wallet, and channels opened inside a round |
 | `vortex-ng-maker`, `vortex-ng-taker` | The two roles |
 | `vortex-ng-round` | A taker's rounds on a wallet file: its coins, its channel, and the files the commands on one wallet share |
-| `vortex-ngd`, `vortex-ng-cli` (binary `vortex-ng`) | Daemon (a stub until it becomes bipnip's executor) and command line |
+| `vortexd` | The daemon: channels opened inside rounds for a program that asks over a local socket (bipnip's executor) |
+| `vortex-ng-cli` (binary `vortex-ng`) | The command line |
 
 ## The CoinJoin channel cycle
 
@@ -68,7 +69,7 @@ channel is funded as the taker's own equal output of a round, one round per chan
 --open-channel`). The trade is to run over those channels on a Mostro instance (phase 3): between LND v0.21.8 nodes
 in a lab, a payout by hop hint crossed a private taproot channel, and one by blinded path failed. Each channel's
 cooperative close is to pay a fresh vortex-ng address, and that coin to be mixed again (phase 4). bipnip's ADR 0012
-has the decisions and options; the work left here is `vortex-ngd` as bipnip's executor.
+has the decisions and options; `vortexd` opens the channels for it (see "The daemon"), and the mixes are next.
 
 ## Roadmap
 
@@ -227,8 +228,8 @@ one round the makers can link them, since every one of them sees the round's com
 
 `node` is `--rpc-url http://<host>:<port>` with `--rpc-cookie-file <file>` (or `--rpc-user <name>` and
 `--rpc-password-file <file>`): a Bitcoin Core compatible node on the wallet's network. It is asked over plain HTTP
-only, and its login does not go into the URL. A proxy in front of it has to say how long each answer is, and to leave
-the connection open after it.
+only, and its login does not go into the URL. A proxy in front of it has to say how long each answer is, to leave the
+connection open after it, and to pass every call on that connection to the same node.
 
 - The wallet file holds the seed words encrypted under a password (Argon2id, AES-256-GCM-SIV; the format is
   in `crates/vortex-ng-wallet/src/file.rs`). It is created with mode 0600 and never overwritten.
@@ -300,7 +301,8 @@ the connection open after it.
   - **The signed transaction is kept in `<wallet>.funding-<txid>.hex` before it is broadcast**, whole or not at
     all; the channel can open only with this one. Send it by hand (`bitcoin-cli sendrawtransaction`) if your node
     never took it, and delete the file once the channel is open. A transaction that cannot be kept (a full disk,
-    say) is not broadcast: the channel stays pending then, and is safe to abandon unless you send it yourself.
+    say) is not broadcast. The channel stays pending then: abandon it by hand only if there is no such file, and none
+    ending in `.hex.new`, since whoever finds the transaction there can send it.
   - **If the broadcast call fails, or the coins' hold ends just before it, the channel stays pending, and the
     command says so.** The transaction may be out all the same, or be sent by hand. Do not abandon such a channel
     while its transaction could still confirm: its coins would be lost. It is safe once another transaction that
@@ -378,7 +380,8 @@ the connection open after it.
 - The commands that spend coins share `<wallet>.claims` beside the wallet file: every coin a maker's round, a
   `coinjoin` or a pool holds, until when, and the highest address index handed out on each chain, read and
   written under a file lock. A coin one of them holds is never put into another's transaction and no address
-  is handed out twice, so a `maker` and `pool` commands can run on one wallet at the same time (issue #51).
+  is handed out twice, so a `maker` and `pool` commands can run on one wallet at the same time (issue #51). They must
+  come from the same build: an older one writes this file in place, and a hold can get lost between the two.
 - **Tor by default.** `orderbook`, `maker`, `coinjoin` and the pool commands go through a Tor daemon's SOCKS
   port: `127.0.0.1:9050`, or the one `--proxy <address>` names. If none answers there, the command stops
   rather than connect without Tor. Every nick reaches its channels under SOCKS credentials of its own, so Tor
@@ -389,6 +392,81 @@ the connection open after it.
   local, commands connect directly unless given `--proxy`. `pools` names no network, so on a local setup without
   Tor it needs `--direct`. A proxy given with `--proxy` must answer too, before anything is held or committed. In-process Tor (arti, feature `tor` of
   `vortex-ng-nostr`) is not wired into the commands yet.
+
+## The daemon
+
+`vortexd` opens channels as `coinjoin --open-channel` does, for a program on the same machine that asks over a unix
+socket. bipnip's [`docs/executor-api.md`](https://github.com/SovereignTechnology/bipnip/blob/main/docs/executor-api.md)
+describes the requests, of which `open_intent` is built; ADR 0009 has the reasons for what follows. Regtest, signet
+and testnet only.
+
+```
+vortexd --socket <path> --wallet <file> where node lnd
+        --max-capacity <sats> --max-fee <sats> --opens-per-day <n>
+        [--makers <n>] [--min-makers <n>] [--wait <seconds>] [--fee-rate <sat/vB>] [--max-maker-fee <sats>]
+        [--allow-bondless-fees] [--strict-routes] [--avoid-used] [--proxy <address> | --direct]
+```
+
+- `where`, `node`, `lnd` and the options of a round are `coinjoin`'s, with everything "Command line" says about them.
+  Above all, **the Bitcoin node must be your own, over loopback or a tunnel.** It must also still have every block since
+  the wallet's birthday: the daemon reads from them whether a channel's transaction has confirmed.
+- **Whoever can open the socket can spend the wallet's coins on channels to any node**, up to the three limits, which
+  have no default. `--opens-per-day` counts any 24 hours, without the requests that failed before the channel's peer was
+  asked. After a start with lower limits, a request that still waits is not run if its channel or its fee is over them,
+  or if the number a day is 0 now. The socket has mode 600, its directory must be yours and closed to everyone else
+  (mode 700), and the program that asks must run as the same user as the daemon.
+- The wallet's password is asked for at the start, or read from `--password-file`. The wallet file itself is only read.
+  Name it by its own name, not by a symbolic link, here and in every other command on it: what they share goes by that
+  name. If a link was used until now, first stop those commands, and move what they keep beside the link (`.claims`,
+  `.podle`, `.commitments`, `.avoid`) beside the file. Its directory must be writable: the daemon and its rounds keep
+  `<wallet>.intents/`, `.claims`, `.podle`, `.funding-<txid>.hex` and, with `--avoid-used`, `.avoid` beside it.
+- Coins that another command on the same wallet holds are left alone; a round that cannot do without them fails before
+  anything is sent.
+- A request is sent as one line of JSON, and answered with a line for each state it comes to. To see it again after a
+  lost connection, send the same line again: nothing is started twice. Once its deadline has passed, do that before
+  going another way: only an answer given after the deadline says for sure whether the transaction can still go out. A
+  line with `error` and no `state` is no such answer. At most 16 requests can be open at once; their rounds run one
+  after another.
+- `failed` can take eight minutes if the round ended after the channel's peer was asked. A peer that had signed by then
+  may refuse another channel from your node for up to two weeks (2016 blocks), as after a `coinjoin --open-channel` that
+  failed there.
+- **It can be stopped or killed at any moment.** What it has been asked to do is in `<wallet>.intents/`, one file each,
+  and the next start goes by them: it lets go of every channel whose transaction never went out, and sends every
+  transaction that may be out, until it confirms or another one has taken one of its inputs for good. A
+  `<wallet>.funding-<txid>.hex` may go once its channel is open.
+- **Never delete one of the files in `<wallet>.intents/`, nor put back an older one.** If the log says that a request's
+  file is older than what happened, there was a transaction that the file does not have. Nobody is told a state of that
+  request then, and no round starts. Stop the daemon and put the newest file back. If there is none, write the
+  transaction into the file: `"broadcast"` as its `state`, and as `tx` in its `round` the content of the
+  `<wallet>.funding-<txid>.hex`, or what `bitcoin-cli getrawtransaction <txid>` answers.
+- **Never abandon one of its channels by hand unless the request's file says `failed` or `conflicted`, with or without a
+  `.hex`.** Until then the daemon lets go of the channel itself, or its transaction goes out as soon as it can. After
+  `failed` one can be left: a peer that signs more than eight minutes after it was asked leaves it pending.
+- **While it is down with a request open, run no other command that spends from the wallet**: that request's coins are
+  held for ten minutes at most, and its channel stays pending. The daemon ends if Tor, the Bitcoin node or the LND node
+  does not answer at its start, so let something start it again. As a systemd user service, with `--password-file`:
+
+  ```
+  [Unit]
+  StartLimitIntervalSec=0
+
+  [Service]
+  ExecStart=/path/to/vortexd --socket …
+  Restart=on-failure
+  RestartSec=30
+  ```
+- It writes to standard error which request has come to which state, and what goes wrong. That can name a channel's
+  outpoint, or the coin or the maker that a round failed on. How a round goes otherwise is not written.
+- The macaroon is `--open-channel`'s with one call more, and as good as the node's money, as that one is:
+
+  ```
+  lncli bakemacaroon --save_to vortexd.macaroon \
+    uri:/lnrpc.Lightning/GetInfo uri:/lnrpc.Lightning/OpenChannel \
+    uri:/lnrpc.Lightning/FundingStateStep uri:/lnrpc.Lightning/AbandonChannel \
+    uri:/lnrpc.Lightning/ConnectPeer uri:/lnrpc.Lightning/WalletBalance \
+    uri:/lnrpc.Lightning/PendingChannels
+  chmod 600 vortexd.macaroon
+  ```
 
 ## Building
 

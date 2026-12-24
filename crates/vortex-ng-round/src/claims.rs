@@ -14,13 +14,14 @@
 //!   past what is recorded here, whichever command handed it out.
 //!
 //! Every read and write happens under an exclusive lock on the file, so commands in different processes see
-//! each other's claims at once. Expired coin claims are dropped whenever the file is rewritten. A line that is
-//! not a claim is an error: read as empty, the file would let a coin into two rounds and an address into two
-//! transactions. Indices and outpoints only: nothing here could spend.
+//! each other's claims at once. The file is replaced whole, never cut and written again: a write that fails (a
+//! full disk, say) or a crash leaves every claim that was there. Expired coin claims are dropped whenever it is
+//! rewritten. A line that is not a claim is an error: read as empty, the file would let a coin into two rounds
+//! and an address into two transactions. Indices and outpoints only: nothing here could spend.
 
 use std::collections::{HashMap, HashSet};
-use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::fs::OpenOptions;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -175,7 +176,8 @@ impl Claims {
             Ok(meta) if !meta.is_file() => return Err(shown(&"not a file")),
             Ok(_) => {}
         }
-        let mut file: File = crate::files::open_plain(
+        // Held until this returns: the lock goes with the file, also when another has taken its name.
+        let mut file = crate::files::lock_plain(
             &self.path,
             OpenOptions::new()
                 .read(true)
@@ -184,7 +186,6 @@ impl Claims {
                 .truncate(false),
         )
         .map_err(|e| shown(&e))?;
-        file.lock().map_err(|e| shown(&e))?;
         if file.metadata().map_err(|e| shown(&e))?.len() > MAX_BYTES {
             return Err(shown(&"too large to be a claims file"));
         }
@@ -197,13 +198,8 @@ impl Claims {
             if !create {
                 return Err(shown(&"a write on a file opened to read"));
             }
-            let fresh = state.text(now);
-            file.seek(SeekFrom::Start(0)).map_err(|e| shown(&e))?;
-            file.set_len(0).map_err(|e| shown(&e))?;
-            file.write_all(fresh.as_bytes()).map_err(|e| shown(&e))?;
-            file.sync_data().map_err(|e| shown(&e))?;
+            crate::files::replace(&self.path, &state.text(now)).map_err(|e| shown(&e))?;
         }
-        // The lock goes with the file.
         Ok(result)
     }
 
@@ -223,6 +219,37 @@ impl Claims {
                 .extend(coins.iter().map(|coin| (*coin, holder.clone(), until)));
             (true, true)
         })
+    }
+
+    /// Hold `coins` for `seconds`, for whoever asks again and again: a hold that has half of that left stays as it is, so
+    /// the file is written only now and then. A coin that another process holds is held beside it, so that nobody can
+    /// take it when that hold ends.
+    pub fn keep_holding(&self, coins: &[OutPoint], seconds: u64) -> Result<(), String> {
+        let holder = self.holder.clone();
+        self.with_lock(true, |state, now| {
+            let enough = now.saturating_add(seconds / 2);
+            let until = now.saturating_add(seconds);
+            let mut changed = false;
+            for coin in coins {
+                let ours = state
+                    .coins
+                    .iter_mut()
+                    .find(|(held, who, _)| held == coin && *who == holder);
+                match ours {
+                    Some((_, _, ends)) if *ends >= enough => continue,
+                    Some((_, _, ends)) => *ends = until,
+                    None => state.coins.push((*coin, holder.clone(), until)),
+                }
+                changed = true;
+            }
+            ((), changed)
+        })
+    }
+
+    /// Make sure that claims can be written. A maker asks before it offers anything: it would find out in the middle
+    /// of its first round otherwise, and refuse that taker and every one after it.
+    pub fn check_writable(&self) -> Result<(), String> {
+        self.with_lock(true, |_, _| ((), true))
     }
 
     /// Let go of this process's hold on `coins`.
@@ -388,6 +415,48 @@ mod tests {
     }
 
     #[test]
+    fn a_hold_asked_for_again_and_again_is_renewed_and_stands_beside_anothers() {
+        let (dir, wallet) = wallet_in_new_dir("keep");
+        let (maker, daemon) = (
+            Claims::open(&wallet).unwrap(),
+            Claims::open(&wallet).unwrap(),
+        );
+        let now = unix_now();
+        assert!(maker.hold_until(&[coin(1)], now + 600).unwrap());
+        // One of them is the maker's, and stays so. It is not free for a moment once the maker lets it go.
+        daemon.keep_holding(&[coin(1), coin(2)], 1_000).unwrap();
+        let both = HashSet::from([coin(1), coin(2)]);
+        assert_eq!(maker.held_by_others().unwrap(), both);
+        assert_eq!(daemon.held_by_others().unwrap(), HashSet::from([coin(1)]));
+        maker.release(&[coin(1)]).unwrap();
+        assert_eq!(maker.held_by_others().unwrap(), both);
+        assert!(daemon.held_by_others().unwrap().is_empty());
+        // With half of it left nothing is written; with less it starts again, and a longer one is never cut short.
+        let file = dir.join("wallet.json.claims");
+        let ends = |coin: OutPoint| -> u64 {
+            let text = std::fs::read_to_string(&file).unwrap();
+            let line = text
+                .lines()
+                .find(|l| l.contains(&coin.to_string()))
+                .unwrap();
+            line.rsplit(' ').next().unwrap().parse().unwrap()
+        };
+        let hold_anew = |coin: OutPoint, until: u64| {
+            daemon.release(&[coin]).unwrap();
+            assert!(daemon.hold_until(&[coin], until).unwrap());
+        };
+        hold_anew(coin(1), now + 700);
+        hold_anew(coin(2), now + 5_000);
+        daemon.keep_holding(&[coin(1), coin(2)], 1_000).unwrap();
+        assert_eq!((ends(coin(1)), ends(coin(2))), (now + 700, now + 5_000));
+        hold_anew(coin(1), now + 300);
+        daemon.keep_holding(&[coin(1), coin(2)], 1_000).unwrap();
+        assert!(ends(coin(1)) >= now + 1_000);
+        assert_eq!(ends(coin(2)), now + 5_000);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn an_address_is_handed_out_once_across_commands_and_runs() {
         let (dir, wallet) = wallet_in_new_dir("addresses");
         // Each process derives the wallet anew, so both would start at the same index.
@@ -453,6 +522,55 @@ mod tests {
                 .count(),
             1
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_write_that_fails_leaves_every_claim_as_it_was() {
+        let (dir, wallet) = wallet_in_new_dir("fails");
+        let file = dir.join("wallet.json.claims");
+        let (pool, maker) = (
+            Claims::open(&wallet).unwrap(),
+            Claims::open(&wallet).unwrap(),
+        );
+        let until = unix_now() + 600;
+        assert!(pool.hold_until(&[coin(1)], until).unwrap());
+        maker.fresh_address(&mut fresh_wallet(), 0, false).unwrap();
+        let before = std::fs::read_to_string(&file).unwrap();
+        // The new file cannot be made.
+        std::fs::create_dir(dir.join("wallet.json.claims.new")).unwrap();
+        assert!(maker.check_writable().is_err());
+        assert!(maker.hold_until(&[coin(2)], until).is_err());
+        assert!(maker.fresh_address(&mut fresh_wallet(), 0, false).is_err());
+        assert!(pool.release(&[coin(1)]).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+        assert_eq!(maker.held_by_others().unwrap(), HashSet::from([coin(1)]));
+        // Once it can, the claims go on from there.
+        std::fs::remove_dir(dir.join("wallet.json.claims.new")).unwrap();
+        maker.check_writable().unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+        assert!(maker.hold_until(&[coin(2)], until).unwrap());
+        assert_eq!(pool.held_by_others().unwrap(), HashSet::from([coin(2)]));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn commands_that_write_at_once_lose_none_of_each_others_claims() {
+        let (dir, wallet) = wallet_in_new_dir("at-once");
+        let until = unix_now() + 600;
+        std::thread::scope(|scope| {
+            for thread in 0..8u8 {
+                let wallet = &wallet;
+                scope.spawn(move || {
+                    let claims = Claims::open(wallet).unwrap();
+                    for i in 0..10 {
+                        assert!(claims.hold_until(&[coin(thread * 10 + i)], until).unwrap());
+                    }
+                });
+            }
+        });
+        let held = Claims::open(&wallet).unwrap().held_by_others().unwrap();
+        assert_eq!(held, (0..80).map(coin).collect());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

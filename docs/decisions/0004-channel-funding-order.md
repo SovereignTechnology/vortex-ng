@@ -63,5 +63,5 @@ JoinMarket implementation has the `wsh0` pit, so such a round's makers are vorte
 
 **bipnip's CoinJoin channel cycle** (bipnip ADR 0012; diagram in `docs/img/coinjoin-cycle.svg`) is what this is
 for: a mix plan before the open (`mix --rounds N`, leaving out makers already used), the open as decided above,
-and the close paid to a fresh vortex-ng address and mixed again (ADR 0008). `vortex-ngd` serves those steps to
-bipnip over the executor contract in bipnip's `docs/executor-api.md`.
+and the close paid to a fresh vortex-ng address and mixed again (ADR 0008). `vortexd` serves the open to bipnip
+over the executor contract in bipnip's `docs/executor-api.md`, and is to serve the other steps (ADR 0009).

@@ -34,7 +34,7 @@ use vortex_ng_round::avoid::AvoidLog;
 use vortex_ng_round::coins::{confirmed_coins, open_pit_wallet};
 use vortex_ng_round::mix::{self, MAX_GAP, MixNode, MixPlan};
 use vortex_ng_round::round::{self, MAX_CHANNEL_WAIT, channel_kind_name, runtime};
-use vortex_ng_round::{Host, MAX_MAKERS, Pays, Plan, Source, funding_pit, log_in};
+use vortex_ng_round::{Host, MAX_MAKERS, Pays, Plan, Source, funding_pit, log_in, warn};
 use vortex_ng_taker::{BondError, PODLE_MIN_CONFIRMATIONS, verify_bond};
 use vortex_ng_wallet::MIXDEPTHS;
 
@@ -46,7 +46,7 @@ use crate::wallet::{failed, network_name, parse};
 use crate::{Failure, lightning, secret, wallet};
 
 /// The options that say how to reach the node.
-const RPC_OPTIONS: [&str; 4] = [
+pub(crate) const RPC_OPTIONS: [&str; 4] = [
     "rpc-url",
     "rpc-cookie-file",
     "rpc-user",
@@ -107,11 +107,11 @@ async fn usable_relays(
         ));
     }
     if operators < 3 {
-        eprintln!(
-            "vortex-ng: {} usable relay(s) from {operators} operator(s): use at least three relays run by \
-             different operators, so that no one of them sees every message or can stop the channel.",
+        warn(format_args!(
+            "{} usable relay(s) from {operators} operator(s): use at least three relays run by different operators, \
+             so that no one of them sees every message or can stop the channel.",
             usable.len()
-        );
+        ));
     }
     Ok(usable)
 }
@@ -136,7 +136,7 @@ fn pick_relays(
                     None => unnamed += 1,
                 }
             }
-            Err(why) => eprintln!("vortex-ng: not using {relay}: {why}"),
+            Err(why) => warn(format_args!("not using {relay}: {why}")),
         }
     }
     (usable, keys.len() + unnamed)
@@ -147,7 +147,7 @@ pub(crate) const MAX_DIRECTORIES: usize = 16;
 
 /// Where a command meets other peers: Nostr relays, JoinMarket's onion directory nodes (directly, or through
 /// bridges over Nostr), IRC servers.
-struct Meeting {
+pub(crate) struct Meeting {
     relays: Vec<String>,
     directories: Vec<Directory>,
     bridges: Vec<BridgeAddress>,
@@ -213,7 +213,7 @@ pub(crate) fn directories(given: &str) -> Result<Vec<Directory>, Failure> {
 }
 
 /// `--relays`, `--directories` and `--irc`: at least one of them.
-fn meeting(args: &Args) -> Result<Meeting, Failure> {
+pub(crate) fn meeting(args: &Args) -> Result<Meeting, Failure> {
     let relays = relays(args)?;
     let directories = match args.get("directories") {
         None => Vec::new(),
@@ -253,7 +253,7 @@ impl Meeting {
     /// JoinMarket's onion directories and IRC are for regtest only in this pre-release (ADR 0007): nothing
     /// here has been tried on a live network. Outside regtest they also need Tor; that is checked first,
     /// so the rule is already in force on the day the regtest limit goes.
-    fn allowed_on(&self, network: Network, proxied: bool) -> Result<(), Failure> {
+    pub(crate) fn allowed_on(&self, network: Network, proxied: bool) -> Result<(), Failure> {
         let legacy =
             !self.directories.is_empty() || !self.bridges.is_empty() || !self.irc.is_empty();
         if !legacy || network == Network::Regtest {
@@ -929,11 +929,11 @@ pub(crate) fn coinjoin(rest: &[String]) -> Result<(), Failure> {
 }
 
 /// The command that runs a round, as the round asks it for things.
-struct Command<'a> {
-    args: &'a Args,
-    network: Network,
-    meeting: &'a Meeting,
-    outbound: &'a Outbound,
+pub(crate) struct Command<'a> {
+    pub(crate) args: &'a Args,
+    pub(crate) network: Network,
+    pub(crate) meeting: &'a Meeting,
+    pub(crate) outbound: &'a Outbound,
 }
 
 impl Host for Command<'_> {

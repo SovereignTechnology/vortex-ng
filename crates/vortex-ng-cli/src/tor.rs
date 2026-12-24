@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use vortex_ng_core::bitcoin::Network;
 use vortex_ng_nostr::socks::Outbound;
+use vortex_ng_round::warn;
 
 use crate::Failure;
 use crate::args::Args;
@@ -72,10 +73,10 @@ impl Way {
     pub(crate) fn proxy(self) -> Result<Option<SocketAddr>, Failure> {
         match self {
             Way::Direct => {
-                eprintln!(
-                    "vortex-ng: connecting directly (`--direct`): every relay, directory node and IRC server \
-                     named sees this machine's address."
-                );
+                warn(format_args!(
+                    "connecting directly (`--direct`): every relay, directory node and IRC server named sees this \
+                     machine's address."
+                ));
                 Ok(None)
             }
             Way::Local => Ok(None),
