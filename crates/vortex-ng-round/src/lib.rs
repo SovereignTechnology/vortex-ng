@@ -141,7 +141,9 @@ pub struct Plan {
     /// A coin the round must spend, or not run: the one the round before it in a mix paid.
     pub spends: Option<OutPoint>,
     /// The Unix second after which the round broadcasts nothing. It does not start with less than a round's time left
-    /// before it.
+    /// before it. The clock is looked at right before the call that sends the transaction, and that call may take a
+    /// minute: a deadline that others go by has to be later by that much. Before [`Stage::Broadcasting`] nothing is
+    /// sent, whatever the clock says.
     pub broadcast_by: Option<u64>,
     /// The name the round's coins are held under in `<wallet>.claims` ([`claims::Claims::held_as`]), so that a program
     /// can hold a coin for a round that comes later. A name nobody else has, made for the round, when not given.

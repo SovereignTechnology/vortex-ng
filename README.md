@@ -229,8 +229,8 @@ one round the makers can link them, since every one of them sees the round's com
 
 `node` is `--rpc-url http://<host>:<port>` with `--rpc-cookie-file <file>` (or `--rpc-user <name>` and
 `--rpc-password-file <file>`): a Bitcoin Core compatible node on the wallet's network. It is asked over plain HTTP
-only, and its login does not go into the URL. A proxy in front of it has to say how long each answer is, and to leave
-the connection open after it.
+only, and its login does not go into the URL. A proxy in front of it has to say how long each answer is, to leave the
+connection open after it, and to pass every call on that connection to the same node.
 
 - The wallet file holds the seed words encrypted under a password (Argon2id, AES-256-GCM-SIV; the format is
   in `crates/vortex-ng-wallet/src/file.rs`). It is created with mode 0600 and never overwritten.
