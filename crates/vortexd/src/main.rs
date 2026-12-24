@@ -53,6 +53,8 @@ waiting for its funding transaction. With `--rpc-user`, the node's password come
 wallet's password is asked for once, at the start, unless `--password-file` names a file with it. The rounds of mixes
 always leave out the makers of a week's earlier ones, as `--avoid-used` has every round do.
 
+It hands out addresses of the wallet as well, to close channels to: at most 20 new ones in any 24 hours.
+
 Each request is kept in <wallet>.intents/. Never delete a file there, nor put back an older one: vortexd goes by them.
 When it starts, it lets go of every channel whose transaction never went out, and sends every transaction that may be
 out, until it confirms or another one has taken one of its inputs for good. Never abandon one of its channels by hand
