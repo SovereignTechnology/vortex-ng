@@ -24,6 +24,7 @@ history.
 ## What CI checks
 
 Every pull request and every push to `main` runs `.github/workflows/security.yml` (`cargo fmt`,
-`clippy -D warnings`, workspace tests, gitleaks over every file and commit, `cargo deny check` with
-and without Tor, semgrep `p/security-audit`, zizmor) and `.github/workflows/codeql.yml`.
-Dependencies are proposed weekly by Dependabot (`.github/dependabot.yml`).
+`clippy -D warnings`, workspace tests, gitleaks, `cargo deny check` with and without Tor, semgrep
+`p/security-audit`, zizmor) and `.github/workflows/codeql.yml`. gitleaks reads every file, and the
+commits of the pull request or, on `main`, the whole history. Dependencies are proposed weekly by
+Dependabot (`.github/dependabot.yml`).
