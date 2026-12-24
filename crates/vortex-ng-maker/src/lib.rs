@@ -1173,9 +1173,11 @@ impl Maker {
         let coins: Vec<OutPoint> = authed.our_utxos.keys().copied().collect();
         let until = self.hold(&coins, SIGNED_HOLD, now)?;
         for coin in coins {
+            // An earlier round of this taker keeps the coin for longer if the clock was set back since.
+            let earlier = self.signed.get(&coin).map_or(0, |round| round.until);
             let round = SignedFor {
                 taker_coin: spends_proved_coin.then_some(authed.taker_coin),
-                until,
+                until: until.max(earlier),
             };
             self.signed.insert(coin, round);
         }
