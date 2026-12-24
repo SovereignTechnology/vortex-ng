@@ -26,10 +26,11 @@ mod testing;
 use std::path::PathBuf;
 use std::time::Duration;
 
+pub use vortex_ng_chain::network_name;
 use vortex_ng_chain::{Auth, CoreRpc};
 use vortex_ng_channel::set::ChannelSet;
 use vortex_ng_core::bitcoin::address::NetworkUnchecked;
-use vortex_ng_core::bitcoin::{Address, Network, OutPoint};
+use vortex_ng_core::bitcoin::{Address, Network, OutPoint, Transaction};
 use vortex_ng_core::offer::Pit;
 use vortex_ng_ln::funding::{ChannelKind, OpenRequest};
 use vortex_ng_ln::lnd::Lnd;
@@ -49,26 +50,11 @@ pub fn failed(why: impl std::fmt::Display) -> Failure {
     Failure::Failed(why.to_string())
 }
 
-/// The network as people name it.
-pub fn network_name(network: Network) -> &'static str {
-    match network.to_core_arg() {
-        "main" => "mainnet",
-        "test" => "testnet",
-        other => other,
-    }
-}
-
-/// The node at `url`, checked to be on `network`.
+/// The node at `url`, which has to be on `network` ([`CoreRpc::require`]).
 pub fn log_in(url: &str, auth: &Auth, network: Network) -> Result<CoreRpc, Failure> {
     let rpc = CoreRpc::new(url, auth, Duration::from_secs(60)).map_err(failed)?;
-    let on = rpc.network().map_err(|e| failed(format!("{url}: {e}")))?;
-    if on != network {
-        return Err(failed(format!(
-            "the node at {url} is on {}, not {}",
-            network_name(on),
-            network_name(network)
-        )));
-    }
+    rpc.require(network)
+        .map_err(|e| failed(format!("{url}: {e}")))?;
     Ok(rpc)
 }
 
@@ -132,6 +118,9 @@ pub struct Plan {
     pub fee_rate: Option<u32>,
     /// The most one maker may charge, in sat: 0.1 % of the amount, and at least 2,000, when not given.
     pub max_maker_fee: Option<u64>,
+    /// The most the round may cost in all, makers' fees and mining fee together, in sat. The makers are chosen to
+    /// leave room for the mining fee, and what the round really costs is checked before anything is signed.
+    pub max_cost: Option<u64>,
     /// Whether a maker without a fidelity bond may charge a fee.
     pub allow_bondless_fees: bool,
     /// Whether only what a maker sent itself counts, on every channel.
@@ -146,6 +135,35 @@ pub struct Plan {
     pub pays: Pays,
     /// A coin the round must spend, or not run: the one the round before it in a mix paid.
     pub spends: Option<OutPoint>,
+    /// The Unix second after which the round broadcasts nothing. It does not start with less than a round's time left
+    /// before it.
+    pub broadcast_by: Option<u64>,
+}
+
+/// How far a round has come, for the program that runs it ([`Host::reached`]).
+#[derive(Clone, Copy, Debug)]
+pub enum Stage<'a> {
+    /// The channel's peer is about to be asked to sign for the funding output `funding`. If the program dies from here
+    /// on, the node may be left holding the channel pending there. An error ends the round: the peer is not asked, and
+    /// the node is told to cancel the open.
+    AskingPeer {
+        /// The channel's funding output.
+        funding: OutPoint,
+    },
+    /// The peer has signed, and the node holds the channel pending at `funding`. An error ends the round: nothing is
+    /// signed, and the node is told to abandon the channel.
+    PeerSigned {
+        /// The channel's funding output.
+        funding: OutPoint,
+    },
+    /// `tx` is signed and about to be broadcast; a channel's is kept in [`round::funding_copy`] by now. With an error
+    /// it is not broadcast, but a channel stays pending all the same: whoever finds the copy may send it.
+    Broadcasting {
+        /// The signed transaction.
+        tx: &'a Transaction,
+        /// The funding output of the channel the round opens, if it opens one.
+        funding: Option<OutPoint>,
+    },
 }
 
 impl Plan {
@@ -200,20 +218,31 @@ pub fn funding_pit(kind: ChannelKind) -> Pit {
 }
 
 /// What a round asks of the program that runs it.
-pub trait Host {
-    /// The LND node, checked to be on the round's network. Asked for only by a round that spends its coins or opens
-    /// a channel on it, before anything is held.
+pub trait Host: Sync {
+    /// The LND node. Asked for only by a round that spends its coins or opens a channel on it, before anything is
+    /// held. The round checks that it is on the wallet's network.
     fn lnd(&self) -> Result<Lnd, Failure>;
     /// Whether to go on, once the round has said what it will do. With an error, nothing is sent.
     fn confirm(&self) -> Result<(), Failure>;
     /// The channels to the makers, connected on `runtime`. This comes before the coins are held or a commitment is
     /// used: channels that cannot be reached cost neither. Outside regtest, connect to none that may not be used there
     /// ([`Channel::beyond_regtest`](vortex_ng_channel::Channel::beyond_regtest)): the round refuses such a set and
-    /// sends nothing on it, but its servers would have seen the connection.
+    /// sends nothing on it, but its servers would have seen the connection. There, also connect through Tor unless the
+    /// user chose otherwise: a relay sees which address a connection comes from, and the round cannot tell.
     fn channels(&self, runtime: &tokio::runtime::Runtime) -> Result<ChannelSet, Failure>;
     /// The Bitcoin node, logged in to again after a restart; `None` when it cannot be reached yet, or not without
-    /// asking for its password again.
+    /// asking for its password again. The round checks its network before it asks it for anything.
     fn log_in_again(&self) -> Option<CoreRpc>;
+    /// The round has come this far. A program that has to pick a round up after it was stopped writes this down before
+    /// it returns; with an error, the round does not go on ([`Stage`] says what becomes of it).
+    ///
+    /// The round's own error does not say whether the LND node did let a channel go: the node may have been away for
+    /// longer than the round tries. A program that has to know asks the node: [`Lnd::abandon_waiting`]. That also says
+    /// for how long it has to go on asking when the round stopped after [`Stage::AskingPeer`] and before
+    /// [`Stage::PeerSigned`], where an answer of "none waits there" is not the last word, and which macaroon it takes.
+    fn reached(&self, _stage: Stage<'_>) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -233,6 +262,7 @@ mod tests {
             wait: 15,
             fee_rate: None,
             max_maker_fee: None,
+            max_cost: None,
             allow_bondless_fees: false,
             strict_routes: false,
             avoid_used: false,
@@ -240,6 +270,7 @@ mod tests {
             source: Source::Wallet,
             pays: Pays::Wallet,
             spends: None,
+            broadcast_by: None,
         }
     }
 
