@@ -1723,6 +1723,27 @@ fn a_signed_coin_is_kept_from_other_takers_until_its_hold_ends() {
     assert!(open_round(&mut maker, "J5three", &three, &chain, 400_000, end + 1).is_some());
 }
 
+/// The computer's clock is set back between two rounds of one taker. What we signed first can still be sent, so the
+/// second round does not end the coin's time early.
+#[test]
+fn a_clock_set_back_does_not_shorten_the_hold_of_a_signed_coin() {
+    let (one, mut chain) = new_taker();
+    let [two, three] = [2, 3].map(|byte| taker_on(&mut chain, byte));
+    let mut maker = funded_maker();
+    let change = 500_000 - 400_000 - 100 + 400;
+    for (index, nick, now) in [(0, "J5one", NOW), (1, "J5again", NOW - 100)] {
+        let podle = podle_at(&one, index);
+        let (session, ioauth) =
+            open_round_with(podle, &mut maker, nick, &one, &chain, 400_000, now).expect(nick);
+        let tx = tx_for(&session, &ioauth, &one, 400_000, change);
+        assert_eq!(private(&maker.handle(nick, tx, &chain, now)[0]).0, "sig");
+    }
+
+    let end = NOW + SIGNED_HOLD;
+    assert!(open_round(&mut maker, "J5two", &two, &chain, 400_000, end - 1).is_none());
+    assert!(open_round(&mut maker, "J5three", &three, &chain, 400_000, end + 1).is_some());
+}
+
 /// Another user of the wallet has the coin by now, as when the claims file was replaced during the round.
 #[test]
 fn nothing_is_signed_for_a_coin_that_can_no_longer_be_held() {
