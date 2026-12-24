@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 
-use vortex_ng_core::bitcoin::{OutPoint, Script, TxOut};
+use vortex_ng_core::bitcoin::{Network, OutPoint, Script, TxOut};
 use vortex_ng_core::offer::Pit;
 use vortex_ng_core::podle::Podle;
 use vortex_ng_ln::lnd::{Lnd, keeps_reserve};
@@ -12,7 +12,19 @@ use vortex_ng_wallet::PitWallet;
 
 use crate::coins::{confirmed_coins, taker_failed};
 use crate::podle_log::PodleLog;
-use crate::{Failure, failed};
+use crate::{Failure, failed, network_name};
+
+/// `lnd`, which has to say that it is on `network`.
+pub fn on_network(lnd: Lnd, network: Network) -> Result<Lnd, Failure> {
+    let on = lnd.network().map_err(failed)?;
+    if on != network_name(network) {
+        return Err(failed(format!(
+            "the LND node is on {on}, not {}",
+            network_name(network)
+        )));
+    }
+    Ok(lnd)
+}
 
 /// The pit a coin of this script can be spent in, if any: an LND wallet holds P2WPKH and P2TR coins.
 pub fn pit_of(script: &Script) -> Option<(Pit, &'static str)> {

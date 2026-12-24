@@ -1932,13 +1932,14 @@ async fn a_flood_of_nicks_does_not_push_out_a_real_bond() {
             "a",
         );
     }
+    // The gathering ends with the last line, however long a busy machine takes to check them all.
+    handle.close();
     let bonded = [early.nick().to_string(), late.nick().to_string()];
     let mut asked = 0usize;
     let book = fetch_orderbook_with_bonds(
         &mut channel,
         "regtest",
-        // Room to check every line's signatures in an unoptimised build.
-        Duration::from_secs(15),
+        Duration::from_secs(300),
         |_| Some(0),
         |maker, _proof, us| {
             asked += 1;
@@ -1948,6 +1949,9 @@ async fn a_flood_of_nicks_does_not_push_out_a_real_bond() {
     )
     .await
     .unwrap();
+    // It did: had its time run out instead, some of the flood would still be there to read.
+    let left = channel.receive(Duration::from_millis(100)).await;
+    assert!(matches!(left, Next::Timeout), "{left:?} was not read");
     for nick in &bonded {
         assert!(book.proofs.contains_key(nick), "{nick} kept its place");
     }
