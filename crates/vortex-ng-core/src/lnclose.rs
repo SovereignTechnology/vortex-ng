@@ -459,6 +459,21 @@ mod tests {
     }
 
     #[test]
+    fn a_lone_witness_item_is_a_taproot_close_only_at_a_signature_length() {
+        // A Schnorr signature is 64 bytes, or 65 with a sighash type.
+        for (len, want) in [
+            (63, None),
+            (64, Some((CloseKind::Unilateral, true))),
+            (65, Some((CloseKind::Unilateral, true))),
+            (66, None),
+        ] {
+            let item = vec![0x42u8; len];
+            let force = tx(vec![(witness(&[&item]), 0x8000_0001)], 3, 0x2000_0002);
+            assert_eq!(kind(&force), want, "{len} bytes");
+        }
+    }
+
+    #[test]
     fn evidence_reads_as_a_sentence() {
         let force = CloseEvidence {
             kind: CloseKind::Unilateral,
