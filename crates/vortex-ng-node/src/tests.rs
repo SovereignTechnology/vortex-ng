@@ -63,6 +63,19 @@ fn funded(
     salt: u8,
     utxos: &mut HashMap<OutPoint, Utxo>,
 ) -> PitWallet {
+    funded_with(pit, who, &[value], bond, salt, utxos)
+}
+
+/// [`funded`], with a UTXO of each of `values`. A maker does not show a UTXO of an open round to another
+/// taker, and nothing spends or confirms here, so it needs one for every taker it is to serve.
+fn funded_with(
+    pit: Pit,
+    who: &str,
+    values: &[u64],
+    bond: Option<u64>,
+    salt: u8,
+    utxos: &mut HashMap<OutPoint, Utxo>,
+) -> PitWallet {
     let mut wallet = PitWallet::new(
         &Seed::from_mnemonic(WORDS, who, Network::Regtest).unwrap(),
         pit,
@@ -81,8 +94,9 @@ fn funded(
             sequence: Sequence::MAX,
             witness: Witness::new(),
         }],
-        output: [(value, address.script_pubkey())]
-            .into_iter()
+        output: values
+            .iter()
+            .map(|value| (*value, address.script_pubkey()))
             .chain(bond.map(|b| (b, wallet.bond_address(120).unwrap().script_pubkey())))
             .map(|(v, spk)| TxOut {
                 value: Amount::from_sat(v),
@@ -1001,10 +1015,10 @@ async fn one_maker_on_three_channels_serves_a_taker_on_each() {
     };
     let pit = Pit::Sw0;
     let mut utxos = HashMap::new();
-    let maker_wallet = funded(
+    let maker_wallet = funded_with(
         pit,
         "three-maker",
-        2_000_000,
+        &[500_000; 3],
         Some(1_000_000),
         70,
         &mut utxos,

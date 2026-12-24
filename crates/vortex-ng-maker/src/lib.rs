@@ -106,9 +106,10 @@ pub trait CommitmentKeeper: Send {
 pub trait WalletClaims: Send {
     /// The coins held by someone else now.
     fn held_elsewhere(&self) -> Result<HashSet<OutPoint>, String>;
-    /// Hold `coins` for this maker for `seconds`. `Ok(false)`, and nothing held, if one of them is held
-    /// elsewhere already.
-    fn hold(&self, coins: &[OutPoint], seconds: u64) -> Result<bool, String>;
+    /// Hold `coins` for this maker for `seconds`, counted from when they are held, or for longer if it holds them for
+    /// longer already. Returns the unix time the longest of these holds ends at; `Ok(None)`, and nothing held, if one
+    /// of the coins is held elsewhere already.
+    fn hold(&self, coins: &[OutPoint], seconds: u64) -> Result<Option<u64>, String>;
     /// The next address of `wallet`'s mixdepth `mixdepth` (its change chain when `change`) that no other user
     /// of the wallet has been given, now taken for good: `wallet` is moved past what others took.
     fn fresh_address(
@@ -164,6 +165,11 @@ struct Filled {
 
 struct Authed {
     filled: Filled,
+    /// The coin the taker's commitment proved.
+    taker_coin: OutPoint,
+    /// The index of that proof. A taker uses the proofs of a coin in ascending order, so of two sessions on one
+    /// coin the one with the higher index is from the later round.
+    proof_index: u8,
     mixdepth: u32,
     our_utxos: BTreeMap<OutPoint, TxOut>,
     cj_script: ScriptBuf,
@@ -174,17 +180,29 @@ struct Authed {
 enum Stage {
     Filled(Filled),
     Authed(Box<Authed>),
+    /// The transaction we signed.
     Signed(Txid),
 }
 
 impl Stage {
-    /// Seconds a session at this stage may be open, counted from its `!fill`.
+    /// Seconds a session at this stage may be open, counted from its `!fill`, or from its `!auth` once that is
+    /// answered.
     fn time_limit(&self) -> u64 {
         match self {
             Stage::Filled(_) => FILLED_TTL,
-            _ => SESSION_TTL,
+            Stage::Authed(_) => AUTHED_TTL,
+            Stage::Signed(_) => SESSION_TTL,
         }
     }
+}
+
+/// The round we signed one of our coins for.
+struct SignedFor {
+    /// The coin its taker proved, if the transaction spends it. A transaction that does not may be from anyone
+    /// who has the proof, so then our coin is shown to nobody.
+    taker_coin: Option<OutPoint>,
+    /// The last second our coin is kept from other takers.
+    until: u64,
 }
 
 /// A maker for one pit.
@@ -192,8 +210,10 @@ pub struct Maker {
     config: MakerConfig,
     wallet: PitWallet,
     sessions: HashMap<String, Stage>,
-    /// When each session's `!fill` arrived.
+    /// When each session's `!fill` arrived, or its `!auth` once that is answered.
     started: HashMap<String, u64>,
+    /// Our coins in the transactions we signed within the last [`SIGNED_HOLD`] seconds.
+    signed: HashMap<OutPoint, SignedFor>,
     /// The second sessions past their time were last forgotten: within one second there is nothing new to
     /// forget, and a flood of commands must not pay for a walk over the whole table each.
     pruned_at: Option<u64>,
@@ -224,13 +244,22 @@ const MAX_FILL_REPEATS: u8 = 3;
 /// Most sessions waiting for their `!auth`. A `!fill` costs its sender nothing, so these have a table of their
 /// own, large enough that a burst of them does not push out a real taker between its `!fill` and its `!auth`.
 pub const MAX_WAITING_SESSIONS: usize = 4_096;
-/// Seconds a session may take from `!fill` to the end, signed rounds waiting for a `!push` included
+/// Seconds a session may take from its `!auth` to the end, a signed round waiting for its `!push` included
 /// (joinmarket-ng's `session_timeout_sec` default). Older sessions are forgotten, so quiet takers and
 /// finished rounds cannot fill the table.
 pub const SESSION_TTL: u64 = 300;
-/// Seconds a session may wait between `!fill` and a valid `!auth`. A `!fill` proves nothing yet, so it must
-/// not hold a place for long, and when their table is full a random such session gives way to a new one.
-pub const FILLED_TTL: u64 = 60;
+/// Seconds a session may wait between its `!auth` and a valid `!tx`, as in joinmarket-ng. Other takers are not
+/// shown its coins meanwhile, so whoever stops there must not keep them for long.
+pub const AUTHED_TTL: u64 = 180;
+/// Seconds our coins in a transaction we signed are kept from other takers, whatever becomes of the session. Its
+/// taker can send it at any time: after its session, when it waits for a channel's peer first or asked a maker to
+/// push it that did not. One that never sends it keeps the coins from us for this long after each signature, and
+/// has as many rounds with one coin as the coin has proofs (three by default).
+pub const SIGNED_HOLD: u64 = 600;
+/// Seconds a session may wait between `!fill` and a valid `!auth`, as in joinmarket-ng. A taker may give silent
+/// makers a minute, and then others in their place, before it sends any `!auth`. A `!fill` proves nothing yet and
+/// holds none of our coins, only a place: when their table is full, a random such session gives way to a new one.
+pub const FILLED_TTL: u64 = 300;
 
 /// Most PoDLE commitments remembered as used, of each kind (see [`Commitments`]); the oldest are forgotten
 /// first. Anyone can announce commitments, so the list must not grow without end.
@@ -356,6 +385,7 @@ impl Maker {
             wallet,
             sessions: HashMap::new(),
             started: HashMap::new(),
+            signed: HashMap::new(),
             pruned_at: None,
             used_commitments: Commitments::default(),
             keeper: None,
@@ -586,6 +616,7 @@ impl Maker {
                     .is_some_and(|at| now.saturating_sub(*at) <= stage.time_limit())
             });
             started.retain(|nick, _| sessions.contains_key(nick));
+            self.signed.retain(|_, round| now <= round.until);
         }
         let result = match command {
             // `!orderbook` is a public command (JMP-0001); the transport answers it with `on_orderbook`.
@@ -599,7 +630,7 @@ impl Maker {
                 commitment,
             } => self.on_fill(from, oid, amount, &nacl_pubkey, commitment, now),
             Command::Encrypted { name, ciphertext } if name == "auth" => {
-                self.on_auth(from, &ciphertext, chain)
+                self.on_auth(from, &ciphertext, chain, now)
             }
             Command::Encrypted { name, ciphertext } if name == "tx" => {
                 self.on_tx(from, &ciphertext, chain, now)
@@ -761,6 +792,7 @@ impl Maker {
         from: &str,
         ciphertext: &str,
         chain: &impl Chain,
+        now: u64,
     ) -> Result<Vec<Outgoing>, MakerError> {
         // Only a line encrypted for this session counts; anything else leaves the session as it is.
         let revelation = match self.sessions.get(from) {
@@ -796,7 +828,7 @@ impl Maker {
             return Err(MakerError::Podle("commitment already used".into()));
         }
         let secp = Secp256k1::new();
-        podle
+        let proof_index = podle
             .verify(&secp, &filled.commitment, &self.config.podle_indices)
             .map_err(|e| MakerError::Podle(e.to_string()))?;
         let outpoint = podle
@@ -833,18 +865,11 @@ impl Maker {
             .ok_or(MakerError::Offer("amount out of range"))?;
         let needed =
             (filled.amount + filled.offer.txfee + MAKER_CHANGE_THRESHOLD_SAT).saturating_sub(cjfee);
-        let (mixdepth, selected) = self.select(needed, chain)?;
+        let (mixdepth, selected) = self.select(needed, &outpoint, chain)?;
         // Held for the session's lifetime before they are shown: another user of the wallet that holds one
         // meanwhile wins it, and this round is refused.
-        if let Some(claims) = &self.claims {
-            let coins: Vec<OutPoint> = selected.iter().map(|u| u.outpoint).collect();
-            if !claims
-                .hold(&coins, SESSION_TTL)
-                .map_err(MakerError::Internal)?
-            {
-                return Err(MakerError::Liquidity);
-            }
-        }
+        let coins: Vec<OutPoint> = selected.iter().map(|u| u.outpoint).collect();
+        self.hold(&coins, SESSION_TTL, now)?;
         let cj = self.fresh_address((mixdepth + 1) % MIXDEPTHS, false)?;
         let change = self.fresh_address(mixdepth, true)?;
         let keys = self
@@ -872,10 +897,13 @@ impl Maker {
             .iter()
             .map(|u| (u.outpoint, u.txout.clone()))
             .collect();
+        self.started.insert(from.to_string(), now);
         self.sessions.insert(
             from.to_string(),
             Stage::Authed(Box::new(Authed {
                 filled,
+                taker_coin: outpoint,
+                proof_index,
                 mixdepth,
                 our_utxos,
                 cj_script: cj.script_pubkey(),
@@ -893,10 +921,50 @@ impl Maker {
         ])
     }
 
-    /// Confirmed UTXOs per mixdepth that no other user of the wallet holds, largest first, with each
-    /// mixdepth's total.
+    /// Our coins in the rounds of other takers than the one who proved `taker_coin`: those shown in a round still
+    /// waiting for its `!tx`, and those we signed for not long ago, whose transaction can still be sent.
+    ///
+    /// A taker that is back under a new nick, usually because its last round failed, is as a rule shown the same
+    /// coins again, not more of them. Its earlier round stays open all the same: the proof may be an old one of
+    /// that taker, replayed by a maker it was shown to, while the round open here is the live one. Which of the two
+    /// gets our signatures is decided at the `!tx` (see [`Maker::in_a_later_round`]).
+    fn in_rounds_of_others(&self, taker_coin: &OutPoint) -> HashSet<OutPoint> {
+        let shown = self.sessions.values().filter_map(|stage| match stage {
+            Stage::Authed(round) if round.taker_coin != *taker_coin => Some(round.our_utxos.keys()),
+            _ => None,
+        });
+        let signed = self
+            .signed
+            .iter()
+            .filter(|(_, round)| round.taker_coin != Some(*taker_coin))
+            .map(|(coin, _)| coin);
+        shown.flatten().chain(signed).copied().collect()
+    }
+
+    /// Whether we signed for one of `round`'s coins already, or showed it again on a later proof of the same coin.
+    ///
+    /// It matters for a transaction that does not spend the coin its round proved. One that does is its owner's:
+    /// nobody else can complete it. The other kind may be from a maker of that taker's last round, which has the
+    /// proof of that round, and would take our coins from the taker's own transaction.
+    fn in_a_later_round(&self, round: &Authed) -> bool {
+        let shown = self.sessions.values().filter_map(|stage| match stage {
+            Stage::Authed(other)
+                if other.taker_coin == round.taker_coin
+                    && other.proof_index > round.proof_index =>
+            {
+                Some(other.our_utxos.keys())
+            }
+            _ => None,
+        });
+        let mut later = shown.flatten().chain(self.signed.keys());
+        later.any(|coin| round.our_utxos.contains_key(coin))
+    }
+
+    /// Confirmed UTXOs per mixdepth that no other user of the wallet holds and that are not in `taken`,
+    /// largest first, with each mixdepth's total.
     fn confirmed(
         &self,
+        taken: &HashSet<OutPoint>,
     ) -> Result<Vec<(u64, u32, Vec<vortex_ng_wallet::bdk_wallet::LocalOutput>)>, MakerError> {
         let held = self.held_elsewhere()?;
         let mut all = Vec::new();
@@ -906,7 +974,11 @@ impl Maker {
                 .utxos(m)
                 .map_err(|e| MakerError::Internal(e.to_string()))?
                 .into_iter()
-                .filter(|u| u.chain_position.is_confirmed() && !held.contains(&u.outpoint))
+                .filter(|u| {
+                    u.chain_position.is_confirmed()
+                        && !held.contains(&u.outpoint)
+                        && !taken.contains(&u.outpoint)
+                })
                 .collect();
             utxos.sort_by_key(|u| std::cmp::Reverse(u.txout.value));
             let total = utxos.iter().map(|u| u.txout.value.to_sat()).sum();
@@ -917,10 +989,11 @@ impl Maker {
 
     /// The most one round can draw on: the largest confirmed total of any one mixdepth (a round spends
     /// from a single mixdepth), less coins another user of the wallet holds. What the wallet knows, without
-    /// asking the node.
+    /// asking the node. Coins of our own open rounds count: offers that follow this must not show everyone
+    /// when a round begins.
     pub fn liquidity(&self) -> Result<u64, MakerError> {
         Ok(self
-            .confirmed()?
+            .confirmed(&HashSet::new())?
             .into_iter()
             .map(|(total, _, _)| total)
             .max()
@@ -938,7 +1011,12 @@ impl Maker {
     }
 
     /// Pick confirmed UTXOs that cover `needed` from one mixdepth: the mixdepth with the most confirmed
-    /// value first, its largest UTXOs first.
+    /// value first, its largest UTXOs first. Always at least one, also when the fee pays for the whole round:
+    /// its key signs the `!ioauth`.
+    ///
+    /// The coins in the round of another taker are left out, as in joinmarket-ng: only one of the two
+    /// transactions could confirm. The price, there too: each proof can show all the coins a round needs, and keep
+    /// them from other takers for [`AUTHED_TTL`] seconds, or [`SIGNED_HOLD`] with a transaction that is never sent.
     ///
     /// A UTXO the node no longer has unspent (mempool included) is passed over. The wallet learns of a
     /// spend only when its block arrives, so a maker that has just signed a round would otherwise put the
@@ -947,10 +1025,12 @@ impl Maker {
     fn select(
         &self,
         needed: u64,
+        taker_coin: &OutPoint,
         chain: &impl Chain,
     ) -> Result<(u32, Vec<vortex_ng_wallet::bdk_wallet::LocalOutput>), MakerError> {
+        let needed = needed.max(1);
         let mut ranked: Vec<_> = self
-            .confirmed()?
+            .confirmed(&self.in_rounds_of_others(taker_coin))?
             .into_iter()
             .filter(|(total, _, _)| *total >= needed)
             .collect();
@@ -975,6 +1055,19 @@ impl Maker {
             }
         }
         Err(MakerError::Liquidity)
+    }
+
+    /// Hold `coins` for this maker among the wallet's other users for `seconds`, or fail if one of them has one.
+    /// Returns when that ends: the claims may have had to wait for those users, so it can be later than `now` and
+    /// `seconds`.
+    fn hold(&self, coins: &[OutPoint], seconds: u64, now: u64) -> Result<u64, MakerError> {
+        match &self.claims {
+            Some(claims) => claims
+                .hold(coins, seconds)
+                .map_err(MakerError::Internal)?
+                .ok_or(MakerError::Liquidity),
+            None => Ok(now.saturating_add(seconds)),
+        }
     }
 
     fn on_tx(
@@ -1002,6 +1095,13 @@ impl Maker {
         let Some(Stage::Authed(authed)) = self.sessions.remove(from) else {
             return Err(MakerError::Stray("tx out of place"));
         };
+        let spends_proved_coin = tx
+            .input
+            .iter()
+            .any(|input| input.previous_output == authed.taker_coin);
+        if !spends_proved_coin && self.in_a_later_round(&authed) {
+            return Err(MakerError::Tx("our coins are in a later round".into()));
+        }
 
         let mut prevouts = Vec::with_capacity(tx.input.len());
         let mut known = BTreeMap::new();
@@ -1067,6 +1167,19 @@ impl Maker {
                 command: "sig".into(),
                 body,
             });
+        }
+        // Once the signatures are out, the taker can send the transaction, with or without us. So its coins stay
+        // held for the wallet's other users too, and for this maker should it start again.
+        let coins: Vec<OutPoint> = authed.our_utxos.keys().copied().collect();
+        let until = self.hold(&coins, SIGNED_HOLD, now)?;
+        for coin in coins {
+            // An earlier round of this taker keeps the coin for longer if the clock was set back since.
+            let earlier = self.signed.get(&coin).map_or(0, |round| round.until);
+            let round = SignedFor {
+                taker_coin: spends_proved_coin.then_some(authed.taker_coin),
+                until: until.max(earlier),
+            };
+            self.signed.insert(coin, round);
         }
         self.sessions
             .insert(from.to_string(), Stage::Signed(tx.compute_txid()));
