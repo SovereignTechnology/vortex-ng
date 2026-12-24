@@ -1,5 +1,5 @@
 //! `vortexd` against a regtest node and two LND nodes: asked over its socket for private taproot channels from A to B,
-//! each funded by its own output of a `tr0` round, and killed where it matters.
+//! each funded by its own output of a `tr0` round, and for rounds that open nothing; and killed where it matters.
 //!
 //! - A macaroon without the one call that the daemon needs beyond the command's: it does not start.
 //! - A whole open: the status lines in order, until the funding transaction is in a block. The request cannot be
@@ -16,10 +16,13 @@
 //! - Killed there again, and one of the round's coins is spent by another transaction: `conflicted`, only once that is
 //!   as deep as the request says, and the channel is gone.
 //! - One request more than the day's limit: `failed`.
+//! - The first channel is closed to an address the daemon gave. That coin, and none beside it, goes through one more
+//!   round, the daemon killed before it sent that. The next two rounds are one request: the first takes all that lies in
+//!   the mixdepth, and the second only what the first paid. The daemon is killed between them.
 //!
-//! The daemon reaches its Bitcoin node through a proxy of the test, which can hold one kind of call back, or do something
-//! before it passes one on: so the daemon is killed, or meets a disk that fails, at a known step, and nothing in it is
-//! there for the test.
+//! The daemon reaches its Bitcoin node through a proxy of the test, which can hold one kind of call back, or do
+//! something before it passes one on: so the daemon is killed, or meets a disk that fails, at a known step, and nothing
+//! in it is there for the test.
 //!
 //! A's macaroon has only the calls the README names for `vortexd`. Skipped unless tools/lnd-itest/open.py set the
 //! environment; it runs this with Bitcoin Core and LND from pinned tarballs.
@@ -42,8 +45,8 @@ use vortex_ng_core::bitcoin::consensus::encode::{deserialize_hex, serialize_hex}
 use vortex_ng_core::bitcoin::hex::DisplayHex;
 use vortex_ng_core::bitcoin::secp256k1::Secp256k1;
 use vortex_ng_core::bitcoin::{
-    Address, Amount, Network, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness,
-    absolute, transaction,
+    Address, Amount, Network, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid,
+    Witness, absolute, transaction,
 };
 use vortex_ng_core::offer::Pit;
 use vortex_ng_core::sig::verify_sig;
@@ -54,6 +57,9 @@ use vortex_ng_wallet::{PitWallet, WalletError};
 
 const CAPACITY: u64 = 1_000_000;
 const MAX_FEE: u64 = 20_000;
+/// The coins that lie in mixdepths 1 and 2 before a mix gets there, in sat.
+const IN_1: u64 = 2_000_000;
+const IN_2: u64 = 3_000_000;
 
 /// A program, killed when the test is done with it, however it ends.
 struct Program(Child);
@@ -131,6 +137,8 @@ struct Orders {
     hold: Option<&'static str>,
     /// Called once, with the next transaction that the node is asked to test, before it is.
     before_test: Option<Act>,
+    /// The node says that it is still reading blocks.
+    behind: bool,
 }
 
 /// Stands between the daemon and its Bitcoin node.
@@ -178,9 +186,16 @@ impl Proxy {
             let mut upstream = TcpStream::connect(node).unwrap();
             upstream.write_all(head.as_bytes()).unwrap();
             upstream.write_all(&body).unwrap();
-            let Some((head, body)) = message(&mut BufReader::new(upstream)) else {
+            let Some((head, mut body)) = message(&mut BufReader::new(upstream)) else {
                 return;
             };
+            if call["method"] == "getblockchaininfo" && orders.lock().unwrap().behind {
+                let text = String::from_utf8(body).unwrap();
+                // As long as it was: the head tells the length.
+                let done = "\"initialblockdownload\":false";
+                assert!(text.contains(done), "{text}");
+                body = text.replace(done, "\"initialblockdownload\":true ").into();
+            }
             if client.write_all(head.as_bytes()).is_err() || client.write_all(&body).is_err() {
                 return;
             }
@@ -193,6 +208,10 @@ impl Proxy {
 
     fn before_test(&self, act: impl FnOnce(&Transaction) + Send + 'static) {
         self.orders.lock().unwrap().before_test = Some(Box::new(act));
+    }
+
+    fn behind(&self, is: bool) {
+        self.orders.lock().unwrap().behind = is;
     }
 
     /// Wait until a call is held back.
@@ -266,23 +285,31 @@ impl Daemon {
     }
 }
 
-/// In the order in which they come. One of the last three ends the request.
-const STATES: [&str; 6] = [
+/// In the order in which they come, in every round of a mix again.
+const STATES: [&str; 7] = [
     "accepted",
     "pending_channel",
     "broadcast",
     "confirmed",
     "conflicted",
     "failed",
+    "done",
 ];
+
+/// How far a request has come that `line` tells of: further with every line. `None` if it tells no state.
+fn progress(line: &Value) -> Option<u64> {
+    let state = STATES.iter().position(|known| line["state"] == *known)?;
+    let round = line["round"].as_u64().unwrap_or(0);
+    Some(round * STATES.len() as u64 + state as u64)
+}
 
 struct Answers<'a> {
     daemon: &'a Daemon,
     lines: BufReader<UnixStream>,
     /// A line that has been read and not been looked at.
     first: Option<Value>,
-    /// How many of [`STATES`] can come no more.
-    come: usize,
+    /// The least [`progress`] that the next line can tell of.
+    come: u64,
 }
 
 impl Answers<'_> {
@@ -305,14 +332,16 @@ impl Answers<'_> {
             let log = || self.daemon.log();
             let line =
                 line.unwrap_or_else(|| panic!("no `{state}` line; the daemon said:\n{}", log()));
-            let is = STATES.iter().position(|known| line["state"] == *known);
-            let is = is.unwrap_or_else(|| panic!("no state: {line}\n{}", log()));
+            let is = progress(&line).unwrap_or_else(|| panic!("no state: {line}\n{}", log()));
             assert!(is >= self.come, "it went back: {line}\n{}", log());
             self.come = is + 1;
             if line["state"] == state {
                 return line;
             }
-            assert!(is < 3, "not `{state}` but {line}\n{}", log());
+            let over = ["conflicted", "failed", "done"]
+                .iter()
+                .any(|last| line["state"] == *last);
+            assert!(!over, "not `{state}` but {line}\n{}", log());
         }
     }
 
@@ -334,17 +363,26 @@ fn now() -> u64 {
     since.as_secs()
 }
 
+/// A new `intent_id`.
+fn new_id() -> String {
+    let random = format!("{:016x}{:016x}", random_u64(), random_u64());
+    format!(
+        "{}-{}-4{}-8{}-{}",
+        &random[..8],
+        &random[8..12],
+        &random[13..16],
+        &random[17..20],
+        &random[20..]
+    )
+}
+
 /// A request for a channel to `peer` that gives up at a conflict two deep.
 fn request(peer: &str) -> Value {
     let (key, address) = peer.split_once('@').unwrap();
-    let random = format!("{:016x}{:016x}", random_u64(), random_u64());
     json!({
         "type": "open_intent",
         "version": 2,
-        "intent_id": format!(
-            "{}-{}-4{}-8{}-{}",
-            &random[..8], &random[8..12], &random[13..16], &random[17..20], &random[20..]
-        ),
+        "intent_id": new_id(),
         "peer_node": key,
         "peer_addr": address,
         "capacity_sat": CAPACITY,
@@ -376,14 +414,33 @@ fn addresses(wallet: &PitWallet, count: u32) -> Vec<Address> {
     all.unwrap()
 }
 
-/// `tx`'s input that is one of `wallet`'s coins, spent by a transaction of its own that pays `to`.
-fn conflict(rpc: &CoreRpc, wallet: &mut PitWallet, tx: &Transaction, to: ScriptBuf) -> Transaction {
+/// `tx`'s input that is one of `wallet`'s coins, spent by a transaction of its own: it pays each of `to` so many sat,
+/// and `rest` what is left.
+fn conflict(
+    rpc: &CoreRpc,
+    wallet: &mut PitWallet,
+    tx: &Transaction,
+    to: &[(ScriptBuf, u64)],
+    rest: ScriptBuf,
+) -> Transaction {
     wallet.sync(rpc, 0).unwrap();
     let coins = wallet.utxos(0).unwrap();
     let coin = coins
         .iter()
         .find(|coin| tx.input.iter().any(|i| i.previous_output == coin.outpoint))
         .expect("the round spends a coin of the wallet");
+    let mut output: Vec<TxOut> = to
+        .iter()
+        .map(|(script, sat)| TxOut {
+            value: Amount::from_sat(*sat),
+            script_pubkey: script.clone(),
+        })
+        .collect();
+    let paid: Amount = output.iter().map(|out| out.value).sum();
+    output.push(TxOut {
+        value: coin.txout.value - paid - Amount::from_sat(5_000),
+        script_pubkey: rest,
+    });
     let mut other = Transaction {
         version: transaction::Version::TWO,
         lock_time: absolute::LockTime::ZERO,
@@ -393,10 +450,7 @@ fn conflict(rpc: &CoreRpc, wallet: &mut PitWallet, tx: &Transaction, to: ScriptB
             sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
             witness: Witness::new(),
         }],
-        output: vec![TxOut {
-            value: coin.txout.value - Amount::from_sat(5_000),
-            script_pubkey: to,
-        }],
+        output,
     };
     let prevouts = [coin.txout.clone()];
     let signed = wallet
@@ -409,7 +463,7 @@ fn conflict(rpc: &CoreRpc, wallet: &mut PitWallet, tx: &Transaction, to: ScriptB
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn channels_are_opened_and_a_kill_leaves_none_behind() {
+async fn channels_open_and_coins_are_mixed_whenever_it_is_killed() {
     let vars = [
         "VORTEX_NG_REGTEST_RPC",
         "VORTEX_NG_REGTEST_COOKIE",
@@ -464,7 +518,7 @@ fn scenario(env: &[String], relay_url: &str) {
     // the next one for a while.
     let makers = [file("maker0.json"), file("maker1.json")];
     for path in &makers {
-        for to in addresses(&new_wallet(Path::new(path), &password), 7) {
+        for to in addresses(&new_wallet(Path::new(path), &password), 10) {
             rpc.generate_to_address(1, &to).unwrap();
         }
     }
@@ -480,9 +534,8 @@ fn scenario(env: &[String], relay_url: &str) {
     // open.py built it: `vortex-ng` lies beside `vortexd`.
     let vortex_ng = Path::new(env!("CARGO_BIN_EXE_vortexd")).with_file_name("vortex-ng");
     assert!(vortex_ng.exists(), "build vortex-ng-cli first");
-    let _makers: Vec<Program> = makers
-        .iter()
-        .map(|wallet| {
+    let start_makers = || -> Vec<Program> {
+        let program = |wallet: &String| {
             let log = std::fs::File::create(format!("{wallet}.log")).unwrap();
             let mut args = vec![
                 "maker",
@@ -494,23 +547,20 @@ fn scenario(env: &[String], relay_url: &str) {
             args.extend(["--relays", relay_url, "--rpc-url", url]);
             args.extend(["--rpc-cookie-file", cookie, "--pit", "tr0", "--upkeep", "2"]);
             args.extend(["--fee-abs", "500", "--min-size", "10000"]);
-            Program(
-                Command::new(&vortex_ng)
-                    .args(args)
-                    .stdin(Stdio::null())
-                    .stdout(log)
-                    .stderr(Stdio::inherit())
-                    .spawn()
-                    .unwrap(),
-            )
-        })
-        .collect();
-    for wallet in &makers {
-        wait_for("a maker's offer", Duration::from_secs(120), || {
-            let log = std::fs::read_to_string(format!("{wallet}.log")).unwrap();
-            log.contains(": offering tr0absoffer ").then_some(())
-        });
-    }
+            let mut command = Command::new(&vortex_ng);
+            command.args(args).stdin(Stdio::null()).stdout(log);
+            Program(command.stderr(Stdio::inherit()).spawn().unwrap())
+        };
+        let programs = makers.iter().map(program).collect();
+        for wallet in &makers {
+            wait_for("a maker's offer", Duration::from_secs(120), || {
+                let log = std::fs::read_to_string(format!("{wallet}.log")).unwrap();
+                log.contains(": offering tr0absoffer ").then_some(())
+            });
+        }
+        programs
+    };
+    let running_makers = start_makers();
 
     let proxy = Proxy::start(url);
     let run = dir.join("run");
@@ -529,6 +579,7 @@ fn scenario(env: &[String], relay_url: &str) {
             ["--max-capacity", "1000000"],
             ["--max-fee", "20000"],
             ["--opens-per-day", "6"],
+            ["--mix-rounds-per-day", "10"],
             ["--makers", "2"],
             ["--fee-rate", "2"],
             ["--wait", "5"],
@@ -625,8 +676,10 @@ fn scenario(env: &[String], relay_url: &str) {
         (ours["active"] == true).then_some(())
     });
     println!("a private taproot channel opened: {point}");
+    let first_channel = point.as_str().unwrap().to_string();
 
-    // Over the daemon's limits, and less than the mining fee alone, which is known before the peer is asked for anything.
+    // Over the daemon's limits, and less than the mining fee alone, which is known before the peer is asked for
+    // anything.
     let refused = |asked: &Value, why: &str| {
         let mut answers = daemon.ask(asked);
         let line = answers.until("failed");
@@ -734,13 +787,23 @@ fn scenario(env: &[String], relay_url: &str) {
     answers.until("confirmed");
     println!("killed before the transaction was sent: sent, and confirmed");
 
-    // Again, and one of the coins is spent otherwise before the daemon is back.
+    // Again, and one of the coins is spent otherwise before the daemon is back. That pays the wallet a coin in each of
+    // the next two mixdepths as well, for later.
     let asked = request(peer);
     let tx = killed_before_sending(running, &asked);
-    let other = conflict(&rpc, &mut wallet, &tx, sink.script_pubkey());
+    let next = |mixdepth| wallet.peek_address(mixdepth, false, 0).unwrap();
+    let to = [
+        (next(1).script_pubkey(), IN_1),
+        (next(2).script_pubkey(), IN_2),
+    ];
+    let other = conflict(&rpc, &mut wallet, &tx, &to, sink.script_pubkey());
+    let [in_1, in_2] = [0, 1].map(|vout| OutPoint {
+        txid: other.compute_txid(),
+        vout,
+    });
     rpc.broadcast(&other).unwrap();
     mine(1);
-    let _running = daemon.start();
+    let running = daemon.start();
     let mut answers = daemon.ask_again(&asked);
     let line = answers.until("broadcast");
     let point = line["funding_outpoint"].as_str().unwrap().to_string();
@@ -761,12 +824,180 @@ fn scenario(env: &[String], relay_url: &str) {
     // Those were six channels asked for today. What was refused before its peer was asked does not count.
     refused(&request(peer), "limit of 6 channel(s) a day");
 
-    // Its log is for whoever runs it, and may be kept by something else: no secret, nor which transaction opened a
-    // channel when nothing went wrong.
+    // The first channel is closed to an address the daemon gave. It gives none while the node reads blocks that may pay
+    // one.
+    let ask_address = |id: &str| {
+        let mut answers = daemon.ask(&json!({
+            "type": "address", "version": 1, "intent_id": id, "pit": "tr0",
+        }));
+        let line = answers.next().expect("an answer");
+        answers.end();
+        assert_eq!(line["intent_id"], id, "{line}");
+        line
+    };
+    let address = |id: &str| ask_address(id)["address"].as_str().unwrap().to_string();
+    let close_id = new_id();
+    proxy.behind(true);
+    let line = ask_address(&close_id);
+    let why = line["error"].as_str().unwrap();
+    assert!(why.contains("still reading blocks"), "{line}");
+    proxy.behind(false);
+    let close_to = address(&close_id);
+    assert_eq!(address(&close_id), close_to);
+    assert_ne!(address(&new_id()), close_to);
+    let (txid, vout) = first_channel.split_once(':').unwrap();
+    let mut close = vec!["closechannel", "--funding_txid", txid];
+    close.extend(["--output_index", vout, "--sat_per_vbyte", "3"]);
+    close.extend(["--delivery_addr", &close_to]);
+    let closing: Txid = lncli(&close)["closing_txid"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    // A transaction of a round, or this one, while it is in the mempool.
+    let sent = |txid: &Txid| {
+        wait_for("the transaction", Duration::from_secs(60), || {
+            rpc.raw_transaction(txid).unwrap()
+        })
+    };
+    let paid = close_to
+        .parse::<Address<_>>()
+        .unwrap()
+        .require_network(Network::Regtest)
+        .unwrap()
+        .script_pubkey();
+    let outputs = sent(&closing).output;
+    let vout = outputs.iter().position(|out| out.script_pubkey == paid);
+    let closed = OutPoint {
+        txid: closing,
+        vout: u32::try_from(vout.expect("the close pays the address")).unwrap(),
+    };
+    let mut coins_in = |mixdepth| -> Vec<(OutPoint, Amount)> {
+        wallet.sync(&rpc, 0).unwrap();
+        let coins = wallet.utxos(mixdepth).unwrap();
+        let mut coins: Vec<_> = coins.iter().map(|c| (c.outpoint, c.txout.value)).collect();
+        coins.sort();
+        coins
+    };
+    let remix = |deadline_unix: u64| {
+        json!({
+            "type": "remix_intent", "version": 1, "intent_id": new_id(),
+            "outpoint": closed.to_string(), "rounds": 1, "max_fee_sat": MAX_FEE,
+            "deadline_unix": deadline_unix,
+        })
+    };
+
+    // No round could be out in time.
+    let mut answers = daemon.ask(&remix(now() + 120));
+    assert_eq!(answers.until("failed")["reason"], "deadline");
+    answers.end();
+
+    // Asked for before the close is in a block, and killed between writing the round's transaction down and sending it.
+    let asked = remix(now() + 3600);
+    let mut answers = daemon.ask(&asked);
+    answers.until("accepted");
+    let waits = || {
+        let log = daemon.log();
+        log.contains("its coin has 0 of the 5 confirmations")
+            .then_some(())
+    };
+    wait_for("the daemon to wait", Duration::from_secs(60), waits);
+    proxy.hold(Some("sendrawtransaction"));
+    mine(5);
+    // The wallet's other coins, in the same mixdepth.
+    let mut beside = coins_in(0);
+    let before = beside.len();
+    beside.retain(|(coin, _)| *coin != closed);
+    assert!(before == beside.len() + 1 && before > 1, "{before} coins");
+    let of_round = |line: &Value| -> Txid { line["txid"].as_str().unwrap().parse().unwrap() };
+    let line = answers.until("broadcast");
+    let first = of_round(&line);
+    proxy.wait();
+    drop(running);
+    proxy.hold(None);
+    assert_eq!(
+        rpc.raw_transaction(&first).unwrap(),
+        None,
+        "it was not sent"
+    );
+    let running = daemon.start();
+    assert_eq!(address(&close_id), close_to, "after a restart");
+    let mut answers = daemon.ask_again(&asked);
+    assert_eq!(answers.until("broadcast"), line);
+    /// `tx` has three equal outputs, and of `coins` it spends those that come with `true`.
+    fn is_a_round_of(tx: &Transaction, coins: &[(OutPoint, bool)]) {
+        for (coin, spent) in coins {
+            let spends = tx.input.iter().any(|input| input.previous_output == *coin);
+            assert_eq!(spends, *spent, "{coin}: {tx:?}");
+        }
+        let equal = |out: &TxOut| tx.output.iter().filter(|o| o.value == out.value).count();
+        assert!(tx.output.iter().any(|out| equal(out) == 3), "{tx:?}");
+    }
+    is_a_round_of(&sent(&first), &[(closed, true)]);
+    mine(5);
+    let line = answers.until("done");
+    answers.end();
+    assert_eq!((&line["round"], &line["mixdepth"]), (&json!(1), &json!(1)));
+    assert_eq!(of_round(&line), first);
+    assert_eq!(coins_in(0), beside, "none of them was touched");
+    // What the round of this transaction paid the wallet in a mixdepth, beside whatever else lies there.
+    let paid_by = |coins: &[(OutPoint, Amount)], txid: Txid| -> (OutPoint, Amount) {
+        let paid: Vec<_> = coins.iter().filter(|(coin, _)| coin.txid == txid).collect();
+        assert_eq!(paid.len(), 1, "{coins:?}");
+        *paid[0]
+    };
+    let there = coins_in(1);
+    let (coin, left) = paid_by(&there, first);
+    assert!(there.len() == 2 && there.contains(&(in_1, Amount::from_sat(IN_1))));
+    let cost = outputs[closed.vout as usize].value - left;
+    assert!(cost.to_sat() <= MAX_FEE, "{cost}");
+    println!("a closed channel's coin mixed on for {cost}, sent after a kill");
+
+    // Two rounds in a row, each with makers that no round of a mix had: one that starts again is another. The first
+    // sweeps the mixdepth, with the coin that was there already. The daemon is gone while its transaction confirms, and
+    // goes on by itself. The second leaves alone what lay in the next mixdepth.
+    drop(running_makers);
+    let running_makers = start_makers();
+    let asked = json!({
+        "type": "mix_intent", "version": 1, "intent_id": new_id(), "pit": "tr0", "rounds": 2,
+        "from_mixdepth": 1, "gap_secs": [30, 30], "max_fee_sat": 2 * MAX_FEE,
+        "deadline_unix": now() + 3600,
+    });
+    let mut answers = daemon.ask(&asked);
+    let second = of_round(&answers.until("broadcast"));
+    is_a_round_of(&sent(&second), &[(coin, true), (in_1, true)]);
+    drop(running);
+    drop(running_makers);
+    let _running_makers = start_makers();
+    mine(5);
+    let _running = daemon.start();
+    let mut answers = daemon.ask_again(&asked);
+    let line = answers.until("confirmed");
+    assert_eq!((&line["round"], &line["mixdepth"]), (&json!(1), &json!(2)));
+    assert_eq!(of_round(&line), second);
+    let came = Instant::now();
+    let (coin, _) = paid_by(&coins_in(2), second);
+    let line = answers.until("broadcast");
+    assert!(came.elapsed() > Duration::from_secs(20), "no gap");
+    assert_eq!(line["round"], 2);
+    let third = of_round(&line);
+    is_a_round_of(&sent(&third), &[(coin, true), (in_2, false)]);
+    mine(5);
+    let line = answers.until("done");
+    answers.end();
+    assert_eq!((&line["round"], &line["mixdepth"]), (&json!(2), &json!(3)));
+    assert_eq!(of_round(&line), third);
+    let (coin, _) = paid_by(&coins_in(3), third);
+    assert!(coins_in(1).is_empty());
+    assert_eq!(coins_in(2), [(in_2, Amount::from_sat(IN_2))]);
+    println!("and twice more, with a kill between: {coin}");
+
+    // Its log is for whoever runs it, and may be kept by something else: no secret, nor which transaction opened or
+    // closed a channel when nothing went wrong.
     let log = daemon.log();
     assert!(log.contains("listening on"), "{log}");
     let secret = std::fs::read(macaroon).unwrap().to_lower_hex_string();
-    for hidden in [password, secret, opened.to_string()] {
+    for hidden in [password, secret, opened.to_string(), closing.to_string()] {
         assert!(!log.to_lowercase().contains(&hidden));
     }
 

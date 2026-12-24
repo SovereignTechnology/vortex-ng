@@ -1,6 +1,6 @@
 [package]
 name = "vortexd"
-description = "vortex-ng's daemon: opens Lightning channels inside CoinJoin rounds for a program that asks over a local socket"
+description = "vortex-ng's daemon: opens Lightning channels inside CoinJoin rounds, and mixes, for a program that asks over a local socket"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -19,10 +19,10 @@ vortex-ng-ln = { workspace = true }
 vortex-ng-nostr = { workspace = true }
 vortex-ng-round = { workspace = true }
 vortex-ng-cli = { workspace = true }
+vortex-ng-wallet = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
 rustix = { workspace = true, features = ["event", "net", "process"] }
 
 [dev-dependencies]
 vortex-ng-nostr = { workspace = true, features = ["test-util"] }
-vortex-ng-wallet = { workspace = true }

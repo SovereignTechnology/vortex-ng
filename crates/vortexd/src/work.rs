@@ -5,22 +5,28 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Arguments;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::runtime::Runtime;
 use vortex_ng_chain::{ChainError, CoreRpc};
 use vortex_ng_channel::set::ChannelSet;
 use vortex_ng_cli::session::Session;
 use vortex_ng_core::bitcoin::{OutPoint, Transaction, Txid};
+use vortex_ng_core::offer::Pit;
+use vortex_ng_core::tx::random_u64;
 use vortex_ng_ln::funding::{FUNDING_WINDOW, OpenRequest};
 use vortex_ng_ln::lnd::Lnd;
 use vortex_ng_nostr::client::unix_now;
 use vortex_ng_round::claims::Claims;
+use vortex_ng_round::coins::open_pit_wallet;
+use vortex_ng_round::mix::DEPTH;
 use vortex_ng_round::round::{coinjoin, funding_copy, keep_funding};
 use vortex_ng_round::{Failure, Host, Pays, Plan, Source, Stage, funding_pit};
+use vortex_ng_wallet::MIXDEPTHS;
 
 use crate::journal::{Entry, Journal, Round, State};
-use crate::request::{IntentId, Limits, OpenIntent};
+use crate::mix::{self, Next, Waits};
+use crate::request::{Intent, IntentId, Limits};
 use crate::scan::{Blocks, Fate, Scan};
 use crate::{text, warn};
 
@@ -29,8 +35,9 @@ const POLL: Duration = Duration::from_secs(10);
 /// Blocks before the round's start that are read too: a reorganised chain can put its transaction, or a conflict,
 /// lower than the tip was.
 const BLOCKS_BEFORE: u32 = 10;
-/// How long the coins of a transaction that may be out are held in `<wallet>.claims` at a time.
-const HOLD: u64 = 600;
+/// How long the coins of an open request are held in `<wallet>.claims` at a time, in seconds: for as long as this
+/// daemon may be down, over a weekend, while other commands use the wallet.
+const HOLD: u64 = 3 * 24 * 3600;
 /// Why a request failed whose round left no reason.
 const STOPPED: &str = "the round was stopped before its transaction went out";
 
@@ -47,40 +54,89 @@ pub(crate) struct Manner {
     pub(crate) avoid_used: bool,
 }
 
-/// The round that opens the channel `intent` asks for.
-pub(crate) fn plan(intent: &OpenIntent, manner: &Manner, wallet: &Path) -> Plan {
-    Plan {
+/// The claims file of `wallet`, for the request `id`: its rounds and whoever looks after it are one holder there.
+pub(crate) fn claims_of(wallet: &Path, id: &IntentId) -> Result<Claims, String> {
+    Claims::open(wallet)?.held_as(&id.holder())
+}
+
+/// The round that the request of `entry` needs next. `None` for a mix while it is not known where its coin lies.
+pub(crate) fn plan(entry: &Entry, manner: &Manner, wallet: &Path) -> Option<Plan> {
+    let (pit, mixdepth, source, max_cost) = match &entry.intent {
+        Intent::Open(open) => (
+            funding_pit(open.kind),
+            open.mixdepth,
+            Source::Wallet,
+            open.max_fee_sat,
+        ),
+        Intent::Mix(mix) => {
+            let place = entry.place?;
+            // Never the other coins that lie beside the one the last round paid.
+            let source = place.coin.map_or(Source::Wallet, Source::Coin);
+            (place.pit, place.mixdepth, source, mix.round_fee_sat())
+        }
+    };
+    let plan = Plan {
         wallet: wallet.to_owned(),
-        pit: funding_pit(intent.kind),
-        amount: Some(intent.capacity_sat),
+        pit,
+        amount: None,
         makers: manner.makers,
         min_makers: manner.min_makers,
-        mixdepth: intent.mixdepth,
+        mixdepth,
         wait: manner.wait,
         fee_rate: manner.fee_rate,
         max_maker_fee: manner.max_maker_fee,
-        max_cost: Some(intent.max_fee_sat),
+        max_cost: Some(max_cost),
         allow_bondless_fees: manner.allow_bondless_fees,
         strict_routes: manner.strict_routes,
-        avoid_used: manner.avoid_used,
-        min_confirmations: 1,
-        source: Source::Wallet,
-        pays: Pays::Channel(OpenRequest {
-            peer: intent.peer,
-            peer_address: Some(intent.peer_address.clone()),
-            capacity_sat: intent.capacity_sat,
-            announce: intent.announce,
-            kind: intent.kind,
-        }),
+        // No maker is in two rounds of one mix.
+        avoid_used: true,
+        min_confirmations: DEPTH,
+        source,
+        pays: Pays::Wallet,
         spends: None,
-        broadcast_by: Some(intent.broadcast_by()),
+        broadcast_by: Some(entry.intent.broadcast_by()),
+        holder: Some(entry.intent.id().holder()),
+    };
+    Some(match &entry.intent {
+        Intent::Mix(_) => plan,
+        Intent::Open(open) => Plan {
+            amount: Some(open.capacity_sat),
+            avoid_used: manner.avoid_used,
+            min_confirmations: 1,
+            pays: Pays::Channel(OpenRequest {
+                peer: open.peer,
+                peer_address: Some(open.peer_address.clone()),
+                capacity_sat: open.capacity_sat,
+                announce: open.announce,
+                kind: open.kind,
+            }),
+            ..plan
+        },
+    })
+}
+
+/// An address of the wallet in `pit` that was never handed out, by any command, and that nothing on the chain has paid.
+pub(crate) fn fresh_address(session: &Session, pit: Pit) -> Result<String, String> {
+    let wallet = session.wallet_path().map_err(text)?;
+    let chain = session.node().map_err(text)?;
+    // A block that it has yet to read may pay one that would look fresh now.
+    if !chain.caught_up().map_err(|e| node(&e))? {
+        return Err(mix::BEHIND.into());
     }
+    let (mut pit_wallet, claims) = open_pit_wallet(wallet, session.file(), pit).map_err(text)?;
+    // Only the chain tells which addresses were paid that no command here knows of (of a restored wallet, say).
+    pit_wallet
+        .sync(&chain, session.file().birthday())
+        .map_err(|e| e.to_string())?;
+    let address = claims.fresh_address(&mut pit_wallet, 0, false)?;
+    Ok(address.to_string())
 }
 
 /// A round's program: it writes down how far the round has come before the round goes on.
 struct Running<'a> {
     session: &'a Session,
     journal: &'a Journal,
+    wallet: &'a Path,
     id: &'a IntentId,
 }
 
@@ -103,7 +159,7 @@ impl Host for Running<'_> {
     }
 
     fn reached(&self, stage: Stage<'_>) -> Result<(), String> {
-        note(self.journal, self.id, stage, unix_now)
+        reached(self.journal, self.wallet, self.id, stage, unix_now)
     }
 
     /// It names the round's coins, its transaction and what that pays: nothing for a log. How the round goes is in the
@@ -115,7 +171,30 @@ impl Host for Running<'_> {
     fn warn(&self, _: Arguments<'_>) {}
 }
 
-/// Write down that the round of `id` has come to `stage`. With an error the round does not go on.
+/// The round of `id` has come to `stage`. With an error it does not go on.
+fn reached(
+    journal: &Journal,
+    wallet: &Path,
+    id: &IntentId,
+    stage: Stage<'_>,
+    clock: impl Fn() -> u64,
+) -> Result<(), String> {
+    // The round holds its coins for some minutes only. Once the transaction is written down they have to be held for
+    // longer, and nobody would see to that if the daemon stopped right after it. If it is not written down in the end,
+    // they are let go with the request's last word.
+    if let Stage::Broadcasting { tx, kept, .. } = stage
+        && let Some(mut entry) = journal.get(id)
+        && let Some(round) = &mut entry.round
+    {
+        (round.tx, round.kept) = (Some(tx.clone()), kept);
+        if let Err(e) = hold_coins(journal, wallet, &entry) {
+            warn(format_args!("{id}: {e}"));
+        }
+    }
+    note(journal, id, stage, clock)
+}
+
+/// Write down that the round of `id` has come to `stage`.
 fn note(
     journal: &Journal,
     id: &IntentId,
@@ -131,18 +210,25 @@ fn note(
         match stage {
             Stage::AskingPeer { funding } => round.asked = Some((funding, clock())),
             Stage::PeerSigned { .. } => entry.state = State::PendingChannel,
-            Stage::Broadcasting { tx, .. } => {
+            Stage::Broadcasting { tx, kept, .. } => {
                 // Nobody is told anything about the request between this look at the clock and the write. So whoever is
                 // told an earlier state after the deadline can rely on it: this comes no more. What was told so before
                 // holds even if the clock has been set back since.
                 if entry.late || clock() >= by {
                     return Err("too little time was left before the deadline".into());
                 }
-                let asked = round.asked.map(|(funding, _)| funding.txid);
-                if asked != Some(tx.compute_txid()) {
-                    return Err("this is not the transaction the channel's peer signed for".into());
+                let (paid, wrong) = match entry.intent {
+                    Intent::Open(_) => (
+                        round.asked.map(|(funding, _)| funding),
+                        "this is not the transaction the channel's peer signed for",
+                    ),
+                    Intent::Mix(_) => (kept, "the round pays this wallet nothing to go on with"),
+                };
+                if paid.map(|paid| paid.txid) != Some(tx.compute_txid()) {
+                    return Err(wrong.into());
                 }
                 round.tx = Some(tx.clone());
+                round.kept = kept;
                 entry.state = State::Broadcast;
             }
         }
@@ -151,103 +237,217 @@ fn note(
 }
 
 /// Run the rounds asked for, one at a time. A round takes the wallet's coins and its commitments, and two at once
-/// would get in each other's way.
+/// would get in each other's way. A mix holds nobody up while it waits for its next round.
 pub(crate) fn run_rounds(
     session: &Session,
     journal: &Journal,
     limits: &Limits,
     manner: &Manner,
     wallet: &Path,
-    claims: &Claims,
 ) {
+    let started = Instant::now();
+    let mut waits = Waits::default();
+    let mut said = Said::default();
     loop {
-        let entry = journal.next_to_run();
-        let id = entry.intent.id.clone();
-        // A panic must not end the daemon: what the round left is looked after like that of any other that stopped.
-        let ended = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            may_start(journal, limits, claims, &entry)?;
-            one_round(session, journal, manner, wallet, &entry)
-        }));
-        let why = match ended {
-            Ok(Ok(())) => None,
-            Ok(Err(why)) => Some(why),
-            Err(_) => Some("the round stopped unexpectedly".to_string()),
+        let seen = journal.changes();
+        let waiting = journal.waiting();
+        said.only(waiting.iter().map(|entry| entry.intent.id()));
+        // Every time before any of them starts: see `hold_all`.
+        let held = match waiting.is_empty() {
+            true => Ok(()),
+            false => hold_all(journal, wallet),
         };
-        if let Some(why) = why {
+        let ran = waiting.iter().any(|entry| {
+            let id = entry.intent.id();
+            // A look at a mix can take a while, since the wallet may be read from the chain for it. A channel that was
+            // asked for meanwhile goes first.
+            if matches!(entry.intent, Intent::Mix(_)) && journal.channel_waits() {
+                return true;
+            }
+            // A panic must not end the daemon: what a round left is looked after like that of any other that stopped.
+            let step = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                match may_start(entry, limits, manner.wait, &held, unix_now())? {
+                    Some(why) => Ok(Step::Waits(why)),
+                    None => one_step(session, journal, manner, wallet, &mut waits, started, entry),
+                }
+            }));
+            let why = match step {
+                Ok(Ok(Step::Ran)) => return true,
+                Ok(Ok(Step::Waits(why))) => {
+                    said.say(id, why);
+                    return false;
+                }
+                Ok(Err(why)) => why,
+                Err(_) => "the round stopped unexpectedly".to_string(),
+            };
             warn(format_args!("{id}: {why}"));
             // If that cannot be written, the request is unsure, and no other round starts before it is settled.
-            if let Err(e) = stopped(journal, &id, &why) {
+            if let Err(e) = stopped(journal, wallet, id, &why) {
                 warn(format_args!("{id}: {e}"));
             }
-            if journal.sent().iter().any(|entry| entry.intent.id == id) {
+            if journal.get(id).is_some_and(|entry| entry.tx().is_some()) {
+                let stays = match entry.intent {
+                    Intent::Open(_) => ": the channel must stay",
+                    Intent::Mix(_) => "",
+                };
                 warn(format_args!(
-                    "{id}: its transaction counts as sent, and goes out as soon as it can: the channel must stay"
+                    "{id}: its transaction counts as sent, and goes out as soon as it can{stays}"
                 ));
             }
+            journal.ran();
+            true
+        });
+        if !ran {
+            journal.wait(seen, POLL);
         }
-        journal.ran();
     }
 }
 
-/// Whether the round of `entry` may start: it can still come to its broadcast, it is within the limits this daemon has
-/// now, and no coin of a transaction that may be out is free for it to take. The wallet knows only what is in blocks:
-/// to a round such a coin looks unspent, and after a restart nobody may hold it any more.
+/// Whether a round of `entry`, which gathers offers for `wait` seconds, may start at `now` as far as this daemon goes:
+/// why not yet, or an error when it never will. `held` is what [`hold_all`] said.
 fn may_start(
-    journal: &Journal,
-    limits: &Limits,
-    claims: &Claims,
     entry: &Entry,
-) -> Result<(), String> {
-    if entry.late {
-        return Err("its deadline had passed when it was last asked about".into());
-    }
+    limits: &Limits,
+    wait: u32,
+    held: &Result<(), String>,
+    now: u64,
+) -> Result<Option<String>, String> {
+    // They may be lower than when it was taken on, or than they were for its last round.
     limits.check(&entry.intent)?;
-    for sent in journal.sent() {
-        hold_coins(journal, &sent, claims).map_err(|e| {
-            let id = &sent.intent.id;
-            format!("nothing was started, since the coins of {id} could not be held: {e}")
+    match (&entry.intent, held) {
+        (Intent::Open(_), _) if entry.late => {
+            Err("its deadline had passed when it was last asked about".into())
+        }
+        (Intent::Mix(_), _) if entry.late => Err(mix::DEADLINE.into()),
+        (_, Ok(())) => Ok(None),
+        // Somebody waits at the other end of a channel, and is better told at once.
+        (Intent::Open(_), Err(why)) => Err(why.clone()),
+        // A mix waits, but not past its time.
+        (Intent::Mix(_), Err(_)) if mix::too_late(entry, wait, now) => Err(mix::DEADLINE.into()),
+        (Intent::Mix(_), Err(why)) => Ok(Some(why.clone())),
+    }
+}
+
+/// Hold the coins of every open request, so that a round that starts now takes none that another one needs. The wallet
+/// knows only what is in blocks: to a round, a coin that a waiting transaction spends looks unspent. After a restart
+/// nobody may hold it any more.
+fn hold_all(journal: &Journal, wallet: &Path) -> Result<(), String> {
+    for entry in journal.at_stake() {
+        hold_coins(journal, wallet, &entry).map_err(|e| {
+            let id = entry.intent.id();
+            format!("no round starts now, for the sake of {id}: {e}")
         })?;
     }
     Ok(())
 }
 
-/// A round that starts while the chain is `tip` blocks high.
-fn round_at(tip: u32) -> Round {
-    Round {
-        from_height: tip.saturating_sub(BLOCKS_BEFORE),
-        asked: None,
-        tx: None,
-    }
+/// Hold the coins that are at stake in `entry` for another while, against every other command on the wallet and the
+/// rounds of other requests here. What its transaction spends is held beside whoever else holds it (a maker of the
+/// same round, say), so that nobody takes it when that ends. A coin that it still waits to spend is left to whoever
+/// came first.
+fn hold_coins(journal: &Journal, wallet: &Path, entry: &Entry) -> Result<(), String> {
+    let id = entry.intent.id();
+    let hold = || {
+        let claims = claims_of(wallet, id)?;
+        match entry.tx() {
+            Some(_) => claims.keep_holding(&entry.coins(), HOLD),
+            None => claims.keep_free(&entry.coins(), HOLD),
+        }
+    };
+    // Not after its last word, with which they were let go ([`change`]): nobody would let them go again.
+    let held = journal.while_open(id, hold).unwrap_or(Ok(()));
+    held.map_err(|e| format!("its coins could not be held: {e}"))
 }
 
-fn one_round(
+/// A round that starts while the chain is `tip` blocks high.
+fn round_at(tip: u32) -> Round {
+    Round::new(tip.saturating_sub(BLOCKS_BEFORE))
+}
+
+/// What came of one look at a request that waits for a round.
+enum Step {
+    /// Its round ran, or it is known now where its coin is: there may be more to do at once.
+    Ran,
+    /// Its round cannot start yet, for this reason.
+    Waits(String),
+}
+
+/// Run the next round of `entry`'s request, if it may start. An error ends the request, unless something of the round
+/// is left to look after.
+fn one_step(
     session: &Session,
     journal: &Journal,
     manner: &Manner,
     wallet: &Path,
+    waits: &mut Waits,
+    started: Instant,
     entry: &Entry,
-) -> Result<(), String> {
-    let id = &entry.intent.id;
-    let chain = session.node().map_err(text)?;
+) -> Result<Step, String> {
+    let id = entry.intent.id();
+    let chain = session.node().map_err(text);
+    if let Intent::Mix(mix) = &entry.intent {
+        let coins = mix::Live {
+            wallet,
+            file: session.file(),
+            chain: &chain,
+            started,
+        };
+        match waits.next(entry, mix, manner.wait, &coins, unix_now()) {
+            Next::Go => {}
+            Next::Later(why) => return Ok(Step::Waits(why)),
+            Next::Over(why) => return Err(why),
+            Next::Found(place) => {
+                return match journal.update(id, |entry| entry.place = Some(place)) {
+                    Ok(()) => Ok(Step::Ran),
+                    // It is looked for again.
+                    Err(why) => Ok(Step::Waits(why)),
+                };
+            }
+        }
+    }
+    let chain = chain?;
+    let plan = plan(entry, manner, wallet).ok_or("it is not known where its coins are")?;
     let tip = chain.tip_height().map_err(|e| e.to_string())?;
+    journal.runs(id);
     journal.update(id, |entry| entry.round = Some(round_at(tip)))?;
     let running = Running {
         session,
         journal,
+        wallet,
         id,
     };
-    let plan = plan(&entry.intent, manner, wallet);
-    coinjoin(&plan, session.file(), chain, &running)
-        .map(|_| ())
-        .map_err(text)
+    coinjoin(&plan, session.file(), chain, &running).map_err(text)?;
+    journal.ran();
+    Ok(Step::Ran)
 }
 
-/// The round of `id` ended because of `why`. If the channel's peer was never asked to sign, that is all there is to it.
+/// Change the request `id`. With its last word its coins are let go: whoever asked may ask for more as soon as they
+/// hear it, and nobody holds them for it again ([`Journal::while_open`]). If that fails, [`Keeper`] sees to it.
+fn change(
+    journal: &Journal,
+    wallet: &Path,
+    id: &IntentId,
+    change: impl FnOnce(&mut Entry),
+) -> Result<(), String> {
+    journal.update_and(id, change, || let_go_of(wallet, id))
+}
+
+fn let_go_of(wallet: &Path, id: &IntentId) -> Result<(), String> {
+    claims_of(wallet, id)?.release_all()
+}
+
+/// Let go of the coins of requests that are over: the daemon may have been stopped right after the last word of one.
+pub(crate) fn release_finished(journal: &Journal, wallet: &Path) -> Result<(), String> {
+    let finished = journal.finished();
+    finished.iter().try_for_each(|id| let_go_of(wallet, id))
+}
+
+/// The round of `id` ended because of `why`, or none will start. If it left nothing behind, that is all there is to it.
 /// Otherwise the request stays open, for [`Follower`] to find out what is left.
-fn stopped(journal: &Journal, id: &IntentId, why: &str) -> Result<(), String> {
-    journal.update(id, |entry| {
+fn stopped(journal: &Journal, wallet: &Path, id: &IntentId, why: &str) -> Result<(), String> {
+    change(journal, wallet, id, |entry| {
         entry.reason = Some(why.to_string());
-        if entry.funding().is_none() {
+        if entry.left_nothing() {
             entry.state = State::Failed;
         }
     })
@@ -319,22 +519,24 @@ impl Said {
     }
 }
 
-/// Looks after what must not wait until a node answers: what could not be written down, and the coins of every
-/// transaction that may be out.
+/// Looks after what must not wait until a node answers: what could not be written down, the coins of every open
+/// request, and those of one that is over, if they could not be let go.
 pub(crate) struct Keeper<'a> {
     journal: &'a Journal,
-    claims: &'a Claims,
+    wallet: PathBuf,
     unwritten: Said,
     unheld: Said,
+    unreleased: Said,
 }
 
 impl<'a> Keeper<'a> {
-    pub(crate) fn new(journal: &'a Journal, claims: &'a Claims) -> Keeper<'a> {
+    pub(crate) fn new(journal: &'a Journal, wallet: &Path) -> Keeper<'a> {
         Keeper {
             journal,
-            claims,
+            wallet: wallet.to_owned(),
             unwritten: Said::default(),
             unheld: Said::default(),
+            unreleased: Said::default(),
         }
     }
 
@@ -354,22 +556,31 @@ impl<'a> Keeper<'a> {
             }
         }
         self.unwritten.only(unsure.iter());
-        // Also while its round still runs: that holds them itself, but only until its time is up.
-        self.hold(&self.journal.sent());
-    }
-
-    /// Hold the coins of `sent`. One that cannot be held is sent and followed all the same: that matters more.
-    fn hold(&mut self, sent: &[Entry]) {
-        for entry in sent {
-            let id = &entry.intent.id;
-            match hold_coins(self.journal, entry, self.claims) {
-                Ok(()) => self.unheld.forget(id),
+        let unfinished = self.journal.unfinished();
+        for id in &unfinished {
+            match let_go_of(&self.wallet, id) {
+                Ok(()) => self.journal.has_finished(id),
                 Err(e) => self
-                    .unheld
-                    .say(id, format!("the round's coins could not be held: {e}")),
+                    .unreleased
+                    .say(id, format!("it is over, but its coins are still held: {e}")),
             }
         }
-        self.unheld.only(sent.iter().map(|entry| &entry.intent.id));
+        self.unreleased.only(unfinished.iter());
+        // Also while a round of theirs still runs: that holds them itself, but only until its time is up.
+        self.hold(&self.journal.at_stake());
+    }
+
+    /// Hold the coins of `open`. A transaction whose coins cannot be held is sent and followed all the same: that
+    /// matters more.
+    fn hold(&mut self, open: &[Entry]) {
+        for entry in open {
+            let id = entry.intent.id();
+            match hold_coins(self.journal, &self.wallet, entry) {
+                Ok(()) => self.unheld.forget(id),
+                Err(e) => self.unheld.say(id, e),
+            }
+        }
+        self.unheld.only(open.iter().map(|entry| entry.intent.id()));
     }
 }
 
@@ -377,8 +588,7 @@ impl<'a> Keeper<'a> {
 pub(crate) struct Follower<'a> {
     journal: &'a Journal,
     wallet: PathBuf,
-    claims: &'a Claims,
-    scans: HashMap<IntentId, Scan>,
+    scans: HashMap<Txid, Scan>,
     said: Said,
 }
 
@@ -387,11 +597,10 @@ fn node(e: &ChainError) -> String {
 }
 
 impl<'a> Follower<'a> {
-    pub(crate) fn new(journal: &'a Journal, wallet: &Path, claims: &'a Claims) -> Follower<'a> {
+    pub(crate) fn new(journal: &'a Journal, wallet: &Path) -> Follower<'a> {
         Follower {
             journal,
             wallet: wallet.to_owned(),
-            claims,
             scans: HashMap::new(),
             said: Said::default(),
         }
@@ -400,6 +609,7 @@ impl<'a> Follower<'a> {
     /// Look after them for as long as the daemon runs.
     pub(crate) fn run(mut self, session: &Session) {
         loop {
+            let seen = self.journal.changes();
             let open = self.journal.to_follow();
             if !open.is_empty() {
                 match session.node() {
@@ -408,16 +618,17 @@ impl<'a> Follower<'a> {
                         let e = text(e);
                         for entry in &open {
                             self.said
-                                .say(&entry.intent.id, format!("the Bitcoin node: {e}"));
+                                .say(entry.intent.id(), format!("the Bitcoin node: {e}"));
                         }
                     }
                 }
             }
-            let ids: HashSet<&IntentId> = open.iter().map(|entry| &entry.intent.id).collect();
-            self.scans.retain(|id, _| ids.contains(id));
-            self.said.only(ids.into_iter());
+            let sent = open.iter().filter_map(Entry::tx);
+            let txids: HashSet<Txid> = sent.map(Transaction::compute_txid).collect();
+            self.scans.retain(|txid, _| txids.contains(txid));
+            self.said.only(open.iter().map(|entry| entry.intent.id()));
             if open.is_empty() {
-                self.journal.wait(POLL);
+                self.journal.wait(seen, POLL);
             } else {
                 std::thread::sleep(POLL);
             }
@@ -428,8 +639,8 @@ impl<'a> Follower<'a> {
     fn look(&mut self, open: &[Entry], nodes: &impl Nodes, now: u64) {
         for entry in open {
             match self.look_at(entry, nodes, now) {
-                Ok(()) => self.said.forget(&entry.intent.id),
-                Err(why) => self.said.say(&entry.intent.id, why),
+                Ok(()) => self.said.forget(entry.intent.id()),
+                Err(why) => self.said.say(entry.intent.id(), why),
             }
         }
     }
@@ -438,13 +649,18 @@ impl<'a> Follower<'a> {
         let Some(round) = &entry.round else {
             return Ok(());
         };
-        let Some((funding, asked_unix)) = round.asked else {
-            // It was stopped before the channel's peer was asked.
-            return stopped(self.journal, &entry.intent.id, STOPPED);
-        };
-        match &round.tx {
-            Some(tx) => self.follow(entry, funding, tx, round.from_height, nodes),
-            None => self.let_go(entry, funding, asked_unix, nodes, now),
+        // The output of its transaction that matters here: the channel's, or the one a mix goes on with.
+        let paid = round.asked.map(|(funding, _)| funding).or(round.kept);
+        match (&round.tx, paid, round.asked) {
+            (Some(tx), Some(paid), _) => {
+                self.follow(entry, paid, tx, round.from_height, nodes, now)
+            }
+            (None, _, Some((funding, asked_unix))) => {
+                self.let_go(entry, funding, asked_unix, nodes, now)
+            }
+            // It was stopped before the channel's peer was asked. Or it is a mix's, whose transaction is written down
+            // before it goes anywhere: there is none.
+            _ => stopped(self.journal, &self.wallet, entry.intent.id(), STOPPED),
         }
     }
 
@@ -458,7 +674,7 @@ impl<'a> Follower<'a> {
         nodes: &impl Nodes,
         now: u64,
     ) -> Result<(), String> {
-        let id = &entry.intent.id;
+        let id = entry.intent.id();
         // If the round's last step could not be written for sure, the disk may have the transaction, and the next start
         // would send it. It has to be gone from there before the channel is.
         self.journal.settle(id)?;
@@ -479,7 +695,7 @@ impl<'a> Follower<'a> {
         if !gone && may_come {
             return Ok(());
         }
-        self.journal.update(id, |entry| {
+        change(self.journal, &self.wallet, id, |entry| {
             entry.state = State::Failed;
             entry.reason.get_or_insert_with(|| STOPPED.into());
         })
@@ -506,62 +722,62 @@ impl<'a> Follower<'a> {
         Ok(out.then(|| "its transaction is out".to_string()))
     }
 
-    /// `tx` may be out.
+    /// `tx` may be out. `paid` is the output of it that matters here: the channel's, or the one a mix goes on with.
     fn follow(
         &mut self,
         entry: &Entry,
-        funding: OutPoint,
+        paid: OutPoint,
         tx: &Transaction,
         from_height: u32,
         nodes: &impl Nodes,
+        now: u64,
     ) -> Result<(), String> {
-        let id = &entry.intent.id;
+        let id = entry.intent.id();
         let scan = self
             .scans
-            .entry(id.clone())
+            .entry(paid.txid)
             .or_insert_with(|| Scan::new(tx, from_height));
+        // How deep the transaction has to be, and how deep one that conflicts with it. Only a channel's transaction is
+        // kept beside the wallet, and only a channel is there to be let go.
+        let (deep, conflict_deep, opens) = match &entry.intent {
+            Intent::Open(open) => (1, open.conflict_confirmations, true),
+            Intent::Mix(_) => (DEPTH, DEPTH, false),
+        };
         let send = || {
-            if nodes.knows(&funding).map_err(|e| node(&e))? {
+            if nodes.knows(&paid).map_err(|e| node(&e))? {
                 return Ok(());
             }
             // The round may have stopped before it kept it. Without that file a person may take the channel for one to
             // abandon.
-            if !funding_copy(&self.wallet, &funding.txid).is_file() {
+            if opens && !funding_copy(&self.wallet, &paid.txid).is_file() {
                 keep_funding(&self.wallet, tx)
                     .map_err(|e| format!("{e}: it is not sent before"))?;
             }
             let sent = nodes.send(tx);
             sent.map(|_| ())
-                .map_err(|e| format!("the node does not take the funding transaction now: {e}"))
+                .map_err(|e| format!("the node does not take the transaction now: {e}"))
         };
         match scan.look(nodes) {
-            Ok(Fate::Confirmed) => self
-                .journal
-                .update(id, |entry| entry.state = State::Confirmed),
-            Ok(Fate::Conflict { by, confirmations })
-                if confirmations >= entry.intent.conflict_confirmations =>
-            {
-                // First the channel, then the word: whoever asked may open another one as soon as it is given.
-                nodes.abandon_waiting(funding).map_err(|e| {
-                    format!("the pending channel {funding} is still to be abandoned: {e}")
-                })?;
-                let given_up = |entry: &mut Entry| {
+            Ok(Fate::Confirmed { confirmations }) if confirmations >= deep => {
+                self.confirmed(entry, paid, now)
+            }
+            Ok(Fate::Conflict { by, confirmations }) if confirmations >= conflict_deep => {
+                if opens {
+                    // First the channel, then the word: whoever asked may open another one as soon as it is given.
+                    nodes.abandon_waiting(paid).map_err(|e| {
+                        format!("the pending channel {paid} is still to be abandoned: {e}")
+                    })?;
+                }
+                change(self.journal, &self.wallet, id, |entry| {
                     entry.state = State::Conflicted;
                     entry.reason = Some(format!(
-                        "{by} spends one of the funding transaction's inputs, {confirmations} confirmation(s) deep"
+                        "{by} spends one of the inputs of {}, {confirmations} confirmation(s) deep",
+                        paid.txid
                     ));
-                };
-                // What the conflict left of its coins is free by then.
-                self.journal.update_and(id, given_up, || {
-                    if let Err(e) = self.claims.release(&coins_of(entry)) {
-                        warn(format_args!(
-                            "{id}: the round's coins stay held for some minutes: {e}"
-                        ));
-                    }
                 })
             }
             // Not deep enough: either may still be the one that stays.
-            Ok(Fate::Conflict { .. }) => Ok(()),
+            Ok(Fate::Confirmed { .. } | Fate::Conflict { .. }) => Ok(()),
             Ok(Fate::Open) => send(),
             // The node answers, but does not have every block (it may have pruned some). Whether the transaction is in
             // one of those stays open, so it is sent all the same.
@@ -572,40 +788,54 @@ impl<'a> Follower<'a> {
             Err(e) => Err(node(&e)),
         }
     }
-}
 
-/// The coins that `entry`'s transaction spends, if one may be out.
-fn coins_of(entry: &Entry) -> Vec<OutPoint> {
-    let tx = entry.round.as_ref().and_then(|round| round.tx.as_ref());
-    let inputs = tx.iter().flat_map(|tx| &tx.input);
-    inputs.map(|input| input.previous_output).collect()
-}
-
-/// Keep [`coins_of`] `entry` from every other command on the wallet, and from the rounds here, for another while. Not
-/// if the request is over by now: nobody would let them go again.
-fn hold_coins(journal: &Journal, entry: &Entry, claims: &Claims) -> Result<(), String> {
-    let hold = || claims.keep_holding(&coins_of(entry), HOLD);
-    journal.while_open(&entry.intent.id, hold).unwrap_or(Ok(()))
+    /// The transaction of `entry`'s round is deep enough: a channel's request is over, and a mix goes on from `paid`.
+    fn confirmed(&self, entry: &Entry, paid: OutPoint, now: u64) -> Result<(), String> {
+        let id = entry.intent.id();
+        let (Intent::Mix(mix), Some(mut place)) = (&entry.intent, entry.place) else {
+            return change(self.journal, &self.wallet, id, |entry| {
+                entry.state = State::Confirmed
+            });
+        };
+        // Drawn once and written down: a restart does not start the wait again.
+        let (least, most) = mix.gap();
+        let gap = least + random_u64() % most.saturating_sub(least).saturating_add(1);
+        place.rounds += 1;
+        place.mixdepth = (place.mixdepth + 1) % MIXDEPTHS;
+        place.coin = Some(paid);
+        place.next_unix = now.saturating_add(gap);
+        let state = if place.rounds < mix.rounds {
+            State::Confirmed
+        } else {
+            State::Done
+        };
+        change(self.journal, &self.wallet, id, |entry| {
+            entry.state = state;
+            entry.place = Some(place);
+            entry.round = None;
+            entry.reason = None;
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::cell::{Cell, RefCell};
     use std::io::Write;
+    use std::net::TcpListener;
     use std::os::unix::fs::OpenOptionsExt;
     use std::sync::{Arc, mpsc};
-    use std::time::Instant;
 
     use vortex_ng_cli::args::Args;
     use vortex_ng_cli::session;
     use vortex_ng_core::bitcoin::consensus::encode::serialize_hex;
     use vortex_ng_core::bitcoin::{Block, BlockHash, Network};
-    use vortex_ng_core::offer::Pit;
     use vortex_ng_wallet::file::{WalletFile, write_new};
 
     use super::*;
+    use crate::journal::Place;
     use crate::journal::tests::{Stuck, done, other, told, told_at, wallet};
-    use crate::request::tests::{intent, limits};
+    use crate::request::tests::{ID, intent, limits, mix_example, remix_example, rounds};
     use crate::scan::tests::{Chain, tx};
 
     /// The nodes, noting what they are told to do.
@@ -613,7 +843,7 @@ mod tests {
         chain: Chain,
         /// What the Bitcoin node answers when it is asked for a block, if it is not the block.
         no_block: RefCell<Option<ChainError>>,
-        /// Whether the node has the funding transaction; `None` while it does not say.
+        /// Whether the node has the round's transaction; `None` while it does not say.
         knows: Cell<Option<bool>>,
         /// Whether it takes a transaction.
         takes: Cell<bool>,
@@ -684,29 +914,42 @@ mod tests {
 
     const ASKED: u64 = 1_000_000;
 
+    fn open() -> Intent {
+        Intent::Open(intent())
+    }
+
     fn ours() -> Transaction {
         tx(&[1, 2], 2_000_000)
     }
 
-    fn funding() -> OutPoint {
+    /// The first output of `tx`: a channel's, or what a mix goes on with.
+    fn first_of(tx: &Transaction) -> OutPoint {
         OutPoint {
-            txid: ours().compute_txid(),
+            txid: tx.compute_txid(),
             vout: 0,
         }
     }
 
-    /// A journal whose one request has a round, which has come past `stages` and runs.
-    fn running(wallet: &Path, stages: &[Stage<'_>]) -> Journal {
+    fn funding() -> OutPoint {
+        first_of(&ours())
+    }
+
+    fn inputs(tx: &Transaction) -> Vec<OutPoint> {
+        tx.input.iter().map(|input| input.previous_output).collect()
+    }
+
+    /// A journal with `intent`, whose round has come past `stages` and runs.
+    fn running_for(wallet: &Path, intent: Intent, stages: &[Stage<'_>]) -> Journal {
         let journal = Journal::open(wallet).unwrap();
-        journal.admit(intent(), 1, ASKED).unwrap();
-        journal.next_to_run();
-        let id = intent().id;
+        let id = intent.id().clone();
+        journal.admit(intent, &limits(1, 3), ASKED).unwrap();
+        journal.runs(&id);
         for stage in stages {
             // Not before the round itself is in the journal.
             assert!(note(&journal, &id, *stage, || ASKED).is_err());
         }
         journal
-            .update(&id, |e| e.round = Some(round_at(0)))
+            .update(&id, |e| e.round = Some(Round::new(0)))
             .unwrap();
         for stage in stages {
             note(&journal, &id, *stage, || ASKED).unwrap();
@@ -714,21 +957,35 @@ mod tests {
         journal
     }
 
+    fn running(wallet: &Path, stages: &[Stage<'_>]) -> Journal {
+        running_for(wallet, open(), stages)
+    }
+
     /// The same once the daemon was stopped there and has started again.
-    fn stopped_after(wallet: &Path, stages: &[Stage<'_>]) -> Journal {
-        drop(running(wallet, stages));
+    fn stopped_in(wallet: &Path, intent: Intent, stages: &[Stage<'_>]) -> Journal {
+        drop(running_for(wallet, intent, stages));
         Journal::open(wallet).unwrap()
     }
 
+    fn stopped_after(wallet: &Path, stages: &[Stage<'_>]) -> Journal {
+        stopped_in(wallet, open(), stages)
+    }
+
+    /// The state of the only request there is.
     fn state(journal: &Journal) -> State {
-        journal.get(&intent().id).unwrap().state
+        let ids = [open(), rounds(mix_example())].map(|intent| intent.id().clone());
+        let entry = ids.iter().find_map(|id| journal.get(id));
+        entry.unwrap().state
     }
 
     /// One look at whatever is open, by a follower that has just started.
     fn look(journal: &Journal, wallet: &Path, nodes: &Fake, now: u64) -> State {
-        let claims = Claims::open(wallet).unwrap();
-        Follower::new(journal, wallet, &claims).look(&journal.to_follow(), nodes, now);
+        Follower::new(journal, wallet).look(&journal.to_follow(), nodes, now);
         state(journal)
+    }
+
+    fn claims_file(wallet: &Path) -> PathBuf {
+        PathBuf::from(format!("{}.claims", wallet.display()))
     }
 
     /// The coins that a round started now would leave alone.
@@ -736,13 +993,24 @@ mod tests {
         Claims::open(wallet).unwrap().held_by_others().unwrap()
     }
 
-    /// The coins `ours` spends.
-    fn spent() -> HashSet<OutPoint> {
-        let inputs = ours().input;
-        inputs.iter().map(|input| input.previous_output).collect()
+    /// The coins held for `id`, for three days from now.
+    fn held_for(wallet: &Path, id: &IntentId) -> HashSet<OutPoint> {
+        let text = std::fs::read_to_string(claims_file(wallet)).unwrap_or_default();
+        let long = unix_now() + 3 * 24 * 3_600 - 600;
+        text.lines()
+            .filter_map(|line| line.strip_prefix("coin "))
+            .map(|line| line.split(' ').collect::<Vec<_>>())
+            .filter(|claim| claim[1] == id.holder() && claim[2].parse::<u64>().unwrap() > long)
+            .map(|claim| claim[0].parse().unwrap())
+            .collect()
     }
 
-    fn manner() -> Manner {
+    /// The coins `ours` spends.
+    fn spent() -> HashSet<OutPoint> {
+        inputs(&ours()).into_iter().collect()
+    }
+
+    fn manner(avoid_used: bool) -> Manner {
         Manner {
             makers: 3,
             min_makers: 2,
@@ -751,30 +1019,56 @@ mod tests {
             max_maker_fee: Some(700),
             allow_bondless_fees: false,
             strict_routes: true,
-            avoid_used: true,
+            avoid_used,
+        }
+    }
+
+    fn funds(tx: &Transaction) -> Stage<'_> {
+        Stage::Broadcasting {
+            tx,
+            funding: Some(funding()),
+            kept: None,
+        }
+    }
+
+    /// The stages of a channel's round whose transaction may be out.
+    fn all(tx: &Transaction) -> [Stage<'_>; 3] {
+        let funding = funding();
+        [
+            Stage::AskingPeer { funding },
+            Stage::PeerSigned { funding },
+            funds(tx),
+        ]
+    }
+
+    /// The last stage of a mix's round.
+    fn mixes(tx: &Transaction) -> Stage<'_> {
+        Stage::Broadcasting {
+            tx,
+            funding: None,
+            kept: Some(first_of(tx)),
         }
     }
 
     #[test]
     fn a_round_that_ended_leaves_its_request_open_unless_its_peer_was_never_asked() {
-        let (funding, tx) = (funding(), ours());
-        let asked = Stage::AskingPeer { funding };
-        let signed = Stage::PeerSigned { funding };
-        let sent = Stage::Broadcasting {
-            tx: &tx,
-            funding: Some(funding),
-        };
-        for (stages, left) in [
-            (vec![], State::Failed),
-            (vec![asked], State::Accepted),
-            (vec![asked, signed], State::PendingChannel),
-            (vec![asked, signed, sent], State::Broadcast),
+        let tx = ours();
+        let [asked, signed, sent] = all(&tx);
+        let mix = || rounds(mix_example());
+        for (intent, stages, left) in [
+            (open(), vec![], State::Failed),
+            (open(), vec![asked], State::Accepted),
+            (open(), vec![asked, signed], State::PendingChannel),
+            (open(), vec![asked, signed, sent], State::Broadcast),
+            (mix(), vec![], State::Failed),
+            (mix(), vec![mixes(&tx)], State::Broadcast),
         ] {
             let wallet = wallet("ended");
-            let journal = running(&wallet, &stages);
+            let id = intent.id().clone();
+            let journal = running_for(&wallet, intent, &stages);
             // Nobody but the round looks after it while that runs.
             assert!(journal.to_follow().is_empty());
-            stopped(&journal, &intent().id, "the makers went away").unwrap();
+            stopped(&journal, &wallet, &id, "the makers went away").unwrap();
             journal.ran();
             assert_eq!(state(&journal), left);
             let open = usize::from(left != State::Failed);
@@ -789,7 +1083,7 @@ mod tests {
             assert_eq!(nodes.did(), did);
             // What is told in the end is why the round ended, not what was done about it.
             if ends == State::Failed {
-                let line = told(&journal, &intent().id).0;
+                let line = told(&journal, &id).0;
                 assert_eq!(line["reason"], "the makers went away");
             }
             done(&wallet);
@@ -865,71 +1159,77 @@ mod tests {
 
     #[test]
     fn a_round_comes_to_its_broadcast_before_the_deadlines_last_minute_or_never() {
-        let wallet = wallet("clock");
-        let (funding, tx) = (funding(), ours());
-        let stages = [Stage::AskingPeer { funding }, Stage::PeerSigned { funding }];
-        let journal = running(&wallet, &stages);
-        let id = intent().id;
-        let sent = Stage::Broadcasting {
-            tx: &tx,
-            funding: Some(funding),
-        };
-        let before = journal.get(&id);
-        let last_minute = intent().deadline_unix - 60;
-        for late in [last_minute, last_minute + 60, u64::MAX] {
-            let refused = note(&journal, &id, sent, || late).unwrap_err();
-            assert!(refused.contains("before the deadline"), "{refused}");
-        }
-        // Nor with a transaction that is not the channel's, which could not be read back at the next start.
+        let tx = ours();
+        let [asked, signed, sent] = all(&tx);
+        // Not with a transaction that is not the channel's, or that pays a mix nothing, either: it could not be read
+        // back at the next start.
         let another = crate::scan::tests::tx(&[3], 5);
-        let wrong = Stage::Broadcasting {
-            tx: &another,
-            funding: Some(funding),
+        let nothing = Stage::Broadcasting {
+            tx: &tx,
+            funding: None,
+            kept: None,
         };
-        assert!(note(&journal, &id, wrong, || ASKED).is_err());
-        assert_eq!(journal.get(&id), before);
-        assert!(journal.unsure().is_empty());
-        // Nor once somebody was told after the deadline that it did not come to it, though the clock is set back then.
-        let told_late = running(&self::wallet("back"), &stages);
-        assert_eq!(
-            told_at(&told_late, &id, last_minute).0["state"],
-            "pending_channel"
-        );
-        let refused = note(&told_late, &id, sent, || ASKED).unwrap_err();
-        assert!(refused.contains("before the deadline"), "{refused}");
-        // Between the look at the clock and the write nobody is told anything: an earlier state told after the deadline
-        // is the last word.
-        std::thread::scope(|scope| {
-            let (tell, line) = mpsc::channel();
-            let (journal, id) = (&journal, &id);
-            let clock = || {
-                let tell = tell.clone();
-                scope.spawn(move || tell.send(told(journal, id).0).unwrap());
-                let early = line.recv_timeout(Duration::from_millis(200));
-                assert!(early.is_err(), "{early:?}");
-                last_minute - 1
-            };
-            note(journal, id, sent, clock).unwrap();
-            assert_eq!(line.recv().unwrap()["state"], "broadcast");
-        });
-        done(&wallet);
+        let mix = rounds(mix_example());
+        for (intent, stages, sent, wrong, before) in [
+            (
+                open(),
+                vec![asked, signed],
+                sent,
+                funds(&another),
+                "pending_channel",
+            ),
+            (mix, vec![], mixes(&tx), nothing, "accepted"),
+        ] {
+            let wallet = wallet("clock");
+            let journal = running_for(&wallet, intent.clone(), &stages);
+            let id = intent.id();
+            let was = journal.get(id);
+            let last_minute = intent.broadcast_by();
+            for late in [last_minute, last_minute + 60, u64::MAX] {
+                let refused = note(&journal, id, sent, || late).unwrap_err();
+                assert!(refused.contains("before the deadline"), "{refused}");
+            }
+            assert!(note(&journal, id, wrong, || ASKED).is_err());
+            assert_eq!(journal.get(id), was);
+            assert!(journal.unsure().is_empty());
+            // Nor once somebody was told after the deadline that it did not come to it, though the clock is set back
+            // then.
+            let back = self::wallet("back");
+            let told_late = running_for(&back, intent.clone(), &stages);
+            assert_eq!(told_at(&told_late, id, last_minute).0["state"], before);
+            let refused = note(&told_late, id, sent, || ASKED).unwrap_err();
+            assert!(refused.contains("before the deadline"), "{refused}");
+            // Between the look at the clock and the write nobody is told anything: an earlier state told after the
+            // deadline is the last word.
+            std::thread::scope(|scope| {
+                let (tell, line) = mpsc::channel();
+                let journal = &journal;
+                let clock = || {
+                    let tell = tell.clone();
+                    scope.spawn(move || tell.send(told(journal, id).0).unwrap());
+                    let early = line.recv_timeout(Duration::from_millis(200));
+                    assert!(early.is_err(), "{early:?}");
+                    last_minute - 1
+                };
+                note(journal, id, sent, clock).unwrap();
+                assert_eq!(line.recv().unwrap()["state"], "broadcast");
+            });
+            done(&wallet);
+            done(&back);
+        }
     }
 
     #[test]
     fn a_transaction_that_may_be_on_the_disk_goes_from_there_before_its_channel_goes() {
         let wallet = wallet("unsure");
-        let (funding, tx) = (funding(), ours());
-        let stages = [Stage::AskingPeer { funding }, Stage::PeerSigned { funding }];
-        let journal = running(&wallet, &stages);
+        let tx = ours();
+        let [asked, signed, sent] = all(&tx);
+        let journal = running(&wallet, &[asked, signed]);
         let id = intent().id;
         let stuck = Stuck::new(&wallet, &id);
-        let sent = Stage::Broadcasting {
-            tx: &tx,
-            funding: Some(funding),
-        };
         assert!(note(&journal, &id, sent, || ASKED).is_err());
         // Why the round ended cannot be written down either.
-        assert!(stopped(&journal, &id, "the disk is full").is_err());
+        assert!(stopped(&journal, &wallet, &id, "the disk is full").is_err());
         journal.ran();
         assert_eq!(told(&journal, &id).0.get("state"), None);
         // The channel stays: started again now, the daemon could find the transaction, and send it.
@@ -982,19 +1282,6 @@ mod tests {
         done(&wallet);
     }
 
-    /// The stages of a round whose transaction may be out.
-    fn all(tx: &Transaction) -> [Stage<'_>; 3] {
-        let funding = funding();
-        [
-            Stage::AskingPeer { funding },
-            Stage::PeerSigned { funding },
-            Stage::Broadcasting {
-                tx,
-                funding: Some(funding),
-            },
-        ]
-    }
-
     #[test]
     fn a_transaction_that_may_be_out_is_sent_until_it_confirms_and_its_channel_stays() {
         let wallet = wallet("sent");
@@ -1033,8 +1320,7 @@ mod tests {
         let tx = ours();
         let journal = stopped_after(&wallet, &all(&tx));
         let nodes = Fake::new();
-        let claims = Claims::open(&wallet).unwrap();
-        let mut follower = Follower::new(&journal, &wallet, &claims);
+        let mut follower = Follower::new(&journal, &wallet);
         let entry = journal.get(&intent().id).unwrap();
         let copy = funding_copy(&wallet, &tx.compute_txid());
         let in_the_way = PathBuf::from(format!("{}.new", copy.display()));
@@ -1055,8 +1341,7 @@ mod tests {
         let tx = ours();
         let journal = stopped_after(&wallet, &all(&tx));
         let nodes = Fake::new();
-        let claims = Claims::open(&wallet).unwrap();
-        let mut follower = Follower::new(&journal, &wallet, &claims);
+        let mut follower = Follower::new(&journal, &wallet);
         let entry = journal.get(&intent().id).unwrap();
         // It does not answer at all: nothing else is asked of it.
         *nodes.no_block.borrow_mut() = Some(away());
@@ -1087,17 +1372,16 @@ mod tests {
         let tx = ours();
         let journal = running(&wallet, &all(&tx));
         journal.ran();
-        let second = other('2').id;
-        journal.admit(other('2'), 2, ASKED).unwrap();
+        let second = other('2').id().clone();
+        journal.admit(other('2'), &limits(2, 0), ASKED).unwrap();
         let asked = Round {
             asked: Some((OutPoint::null(), ASKED)),
-            ..round_at(0)
+            ..Round::new(0)
         };
         journal.update(&second, |e| e.round = Some(asked)).unwrap();
         let nodes = Fake::new();
         *nodes.no_block.borrow_mut() = Some(away());
-        let claims = Claims::open(&wallet).unwrap();
-        let mut follower = Follower::new(&journal, &wallet, &claims);
+        let mut follower = Follower::new(&journal, &wallet);
         follower.look(&journal.to_follow(), &nodes, ASKED);
         assert_eq!(state(&journal), State::Broadcast);
         assert_eq!(nodes.did(), ["abandoned"]);
@@ -1111,39 +1395,96 @@ mod tests {
     }
 
     #[test]
-    fn the_keeper_holds_the_coins_of_a_transaction_that_may_be_out() {
+    fn the_coins_of_a_transaction_that_may_be_out_are_held_until_the_last_word() {
         let wallet = wallet("hold");
-        let tx = ours();
+        let (tx, id) = (ours(), intent().id);
         // Its round still waits for the Bitcoin node, longer perhaps than it holds them itself.
         let journal = running(&wallet, &all(&tx));
-        let claims = Claims::open(&wallet).unwrap();
-        let mut keeper = Keeper::new(&journal, &claims);
-        let file = wallet.with_file_name("wallet.json.claims");
+        let mut keeper = Keeper::new(&journal, &wallet);
         // They cannot be: the transaction is sent all the same.
-        std::fs::write(&file, "not a claim\n").unwrap();
+        std::fs::write(claims_file(&wallet), "not a claim\n").unwrap();
         keeper.look();
-        assert!(keeper.unheld.0[&intent().id].contains("could not be held"));
-        std::fs::remove_file(&file).unwrap();
-        // The round that made it still holds one of them. That one is held beside it, and stays held when the round's
-        // hold ends.
-        let round = Claims::open(&wallet).unwrap();
-        let first = tx.input[0].previous_output;
-        assert!(round.hold_until(&[first], unix_now() + 60).unwrap());
+        assert!(keeper.unheld.0[&id].contains("could not be held"));
+        std::fs::remove_file(claims_file(&wallet)).unwrap();
+        // A maker of the same round holds one of them. That one is held beside it, and stays held when that ends.
+        let maker = Claims::open(&wallet).unwrap();
+        assert!(
+            maker
+                .hold_until(&inputs(&tx)[..1], unix_now() + 60)
+                .unwrap()
+        );
         keeper.look();
         assert!(keeper.unheld.0.is_empty());
-        assert_eq!(held(&wallet), spent());
-        round.release(&[first]).unwrap();
+        assert_eq!(held_for(&wallet, &id), spent());
+        maker.release_all().unwrap();
         assert_eq!(held(&wallet), spent());
         journal.ran();
-        assert_eq!(journal.sent(), journal.to_follow());
-        // Once the request is over, they are not held anew.
-        let coins: Vec<OutPoint> = spent().into_iter().collect();
-        claims.release(&coins).unwrap();
-        journal
-            .update(&intent().id, |e| e.state = State::Confirmed)
-            .unwrap();
+        // They are let go with the last word, and whoever was slower than that does not hold them again.
+        let open = journal.at_stake();
+        let nodes = Fake::new();
+        nodes.chain.mine(vec![tx]);
+        assert_eq!(look(&journal, &wallet, &nodes, ASKED), State::Confirmed);
+        assert!(held(&wallet).is_empty());
+        keeper.hold(&open);
+        assert!(held(&wallet).is_empty());
         keeper.look();
         assert!(held(&wallet).is_empty() && keeper.unheld.0.is_empty());
+        done(&wallet);
+    }
+
+    #[test]
+    fn a_transactions_coins_are_held_before_it_is_written_down() {
+        let tx = ours();
+        let [asked, signed, sent] = all(&tx);
+        let kept = first_of(&tx);
+        for (intent, stages, sent, kept) in [
+            (open(), vec![asked, signed], sent, None),
+            (rounds(mix_example()), vec![], mixes(&tx), Some(kept)),
+        ] {
+            let wallet = wallet("ahead");
+            let journal = running_for(&wallet, intent.clone(), &stages);
+            let id = intent.id();
+            // The daemon may be killed right after the write. What is held when that fails was held before it.
+            let stuck = Stuck::new(&wallet, id);
+            assert!(reached(&journal, &wallet, id, sent, || ASKED).is_err());
+            let coins: HashSet<_> = spent().into_iter().chain(kept).collect();
+            assert_eq!(held_for(&wallet, id), coins);
+            drop(stuck);
+            // So nothing went out, and they are let go in the end.
+            journal.settle(id).unwrap();
+            stopped(&journal, &wallet, id, "the disk was full").unwrap();
+            journal.ran();
+            assert_eq!(
+                look(&journal, &wallet, &Fake::new(), u64::MAX),
+                State::Failed
+            );
+            assert!(held(&wallet).is_empty());
+            done(&wallet);
+        }
+    }
+
+    #[test]
+    fn coins_that_could_not_be_let_go_are_let_go_later() {
+        let wallet = wallet("release");
+        let (tx, id) = (ours(), intent().id);
+        let journal = running(&wallet, &all(&tx));
+        let mut keeper = Keeper::new(&journal, &wallet);
+        keeper.look();
+        journal.ran();
+        // The claims file cannot be written while this is there. The last word does not wait for that.
+        let in_the_way = PathBuf::from(format!("{}.new", claims_file(&wallet).display()));
+        std::fs::create_dir(&in_the_way).unwrap();
+        let nodes = Fake::new();
+        nodes.chain.mine(vec![tx]);
+        assert_eq!(look(&journal, &wallet, &nodes, ASKED), State::Confirmed);
+        keeper.look();
+        assert_eq!(held(&wallet), spent());
+        assert!(keeper.unreleased.0[&id].contains("still held"));
+        std::fs::remove_dir(&in_the_way).unwrap();
+        keeper.look();
+        assert!(held(&wallet).is_empty());
+        keeper.look();
+        assert!(keeper.unreleased.0.is_empty());
         done(&wallet);
     }
 
@@ -1151,12 +1492,11 @@ mod tests {
     fn the_keeper_writes_again_what_could_not_be_written() {
         let wallet = wallet("settle");
         let journal = Journal::open(&wallet).unwrap();
-        journal.admit(intent(), 1, ASKED).unwrap();
-        let claims = Claims::open(&wallet).unwrap();
-        let mut keeper = Keeper::new(&journal, &claims);
+        journal.admit(open(), &limits(1, 0), ASKED).unwrap();
+        let mut keeper = Keeper::new(&journal, &wallet);
         let id = intent().id;
         let stuck = Stuck::new(&wallet, &id);
-        assert!(stopped(&journal, &id, "no makers").is_err());
+        assert!(stopped(&journal, &wallet, &id, "no makers").is_err());
         keeper.look();
         assert_eq!(journal.unsure(), std::slice::from_ref(&id));
         assert!(keeper.unwritten.0[&id].contains("could not be written"));
@@ -1169,41 +1509,109 @@ mod tests {
     }
 
     #[test]
-    fn a_round_starts_only_once_it_cannot_take_a_coin_of_a_transaction_that_may_be_out() {
+    fn before_a_round_starts_every_coin_another_request_needs_is_held() {
         let wallet = wallet("start");
         let tx = ours();
         // That was some time ago: nobody holds its coins any more.
         let journal = stopped_after(&wallet, &all(&tx));
-        journal.admit(other('2'), 2, ASKED).unwrap();
-        let next = journal.next_to_run();
-        assert_eq!(next.intent.id, other('2').id);
-        let claims = Claims::open(&wallet).unwrap();
-        let start = || may_start(&journal, &limits(), &claims, &next);
-        let file = wallet.with_file_name("wallet.json.claims");
-        std::fs::write(&file, "not a claim\n").unwrap();
-        let why = start().unwrap_err();
+        // Two mixes wait to start from a coin, and one of those the transaction spends. Their ids come first.
+        let mut waiting = Vec::new();
+        for (id, coin) in [("1", "01"), ("2", "05")] {
+            let mut request = remix_example();
+            request["intent_id"] = format!("00000000-0000-4000-8000-00000000000{id}").into();
+            request["outpoint"] = format!("{}:0", coin.repeat(32)).into();
+            let mix = rounds(request);
+            waiting.push(mix.id().clone());
+            journal.admit(mix, &limits(1, 3), ASKED).unwrap();
+        }
+        std::fs::write(claims_file(&wallet), "not a claim\n").unwrap();
+        let why = hold_all(&journal, &wallet).unwrap_err();
         assert!(why.contains("could not be held"), "{why}");
-        std::fs::remove_file(&file).unwrap();
-        assert_eq!(start(), Ok(()));
-        assert_eq!(held(&wallet), spent());
-        // The other request is as it was, for the follower.
+        std::fs::remove_file(claims_file(&wallet)).unwrap();
+        // A coin that a request only waits for is left to whoever holds it already.
+        let first = Claims::open(&wallet).unwrap();
+        let coins = journal.get(&waiting[1]).unwrap().coins();
+        assert!(first.hold_until(&coins, unix_now() + 600).unwrap());
+        assert_eq!(hold_all(&journal, &wallet), Ok(()));
+        assert_eq!(held_for(&wallet, &intent().id), spent());
+        assert!(waiting.iter().all(|id| held_for(&wallet, id).is_empty()));
+        first.release_all().unwrap();
+        assert_eq!(hold_all(&journal, &wallet), Ok(()));
+        assert!(held_for(&wallet, &waiting[0]).is_empty());
+        assert_eq!(
+            held_for(&wallet, &waiting[1]),
+            coins.into_iter().collect::<HashSet<_>>()
+        );
+        // The other requests are as they were, for the follower.
         assert_eq!(state(&journal), State::Broadcast);
-        // Told after its deadline that it has not started, whoever asked goes another way.
-        told_at(&journal, &next.intent.id, next.intent.broadcast_by());
-        let next = journal.get(&next.intent.id).unwrap();
-        let why = may_start(&journal, &limits(), &claims, &next).unwrap_err();
-        assert!(why.contains("deadline"), "{why}");
+        // The daemon stops right after the last word of one, and starts again.
+        journal
+            .update(&waiting[1], |entry| entry.state = State::Failed)
+            .unwrap();
+        assert_eq!(held(&wallet).len(), 3);
+        release_finished(&journal, &wallet).unwrap();
+        assert_eq!(held(&wallet), spent());
         done(&wallet);
     }
 
-    /// The options of a daemon on a new wallet at `wallet`, whose Bitcoin node does not answer.
-    fn session(wallet: &Path) -> Session {
+    #[test]
+    fn no_round_starts_over_the_limits_or_while_coins_cannot_be_held() {
+        let open = Entry::new(open(), ASKED);
+        let mix = Entry::new(rounds(mix_example()), ASKED);
+        let now = intent().deadline_unix - 1_000;
+        let start = |entry: &Entry, limits: Limits| may_start(entry, &limits, 60, &Ok(()), now);
+        assert_eq!(start(&open, limits(1, 3)), Ok(None));
+        assert_eq!(start(&mix, limits(1, 3)), Ok(None));
+        // The daemon was started again with lower ones.
+        let small = Limits {
+            max_capacity_sat: 1_999_999,
+            ..limits(1, 3)
+        };
+        let cheap = Limits {
+            max_fee_sat: 2_999,
+            ..limits(1, 3)
+        };
+        for (entry, lowered, why) in [
+            (&open, small, "limit of 1999999 sat"),
+            (&open, cheap, "limit of 2999 sat"),
+            (&open, limits(0, 3), "opens no channel"),
+            (&mix, cheap, "limit of 2999 sat"),
+            (&mix, limits(1, 0), "runs no mix"),
+        ] {
+            let refused = start(entry, lowered).unwrap_err();
+            assert!(refused.contains(why), "{refused}");
+        }
+        assert_eq!(start(&mix, small), Ok(None));
+        // Told after its deadline that nothing had gone out, whoever asked goes by that, whatever the clock says now.
+        let late = |entry: &Entry| Entry {
+            late: true,
+            ..entry.clone()
+        };
+        let why = start(&late(&open), limits(1, 3)).unwrap_err();
+        assert!(why.contains("deadline"), "{why}");
+        assert_eq!(
+            start(&late(&mix), limits(1, 3)),
+            Err("deadline".to_string())
+        );
+        // Whoever asked for a channel is told at once, and a mix waits.
+        let unheld = Err("a full disk".to_string());
+        let start = |entry, now| may_start(entry, &limits(1, 3), 60, &unheld, now);
+        assert_eq!(start(&open, now), Err("a full disk".to_string()));
+        assert_eq!(start(&mix, now), Ok(Some("a full disk".to_string())));
+        // But only for as long as a round of it could still be out in time.
+        let last = mix.intent.broadcast_by() - 60 - 300;
+        assert_eq!(start(&mix, last), Ok(Some("a full disk".to_string())));
+        assert_eq!(start(&mix, last + 1), Err("deadline".to_string()));
+    }
+
+    /// The options of a daemon on a new wallet at `wallet`, whose Bitcoin node is to be at `node`.
+    fn session(wallet: &Path, node: &str) -> Session {
         let secret = |path: &Path, text: &str| {
             let mut options = std::fs::File::options();
             let new = options.write(true).create_new(true).mode(0o600).open(path);
             new.unwrap().write_all(text.as_bytes()).unwrap();
         };
-        let password = format!("{:016x}", vortex_ng_core::tx::random_u64());
+        let password = format!("{:016x}", random_u64());
         let password_file = wallet.with_file_name("password");
         secret(&password_file, &password);
         let file = WalletFile::generate(Network::Regtest, 12, 0).unwrap();
@@ -1211,7 +1619,7 @@ mod tests {
         let given = [
             ["--wallet", wallet.to_str().unwrap()],
             ["--password-file", password_file.to_str().unwrap()],
-            ["--rpc-url", "http://127.0.0.1:1"],
+            ["--rpc-url", node],
             ["--rpc-user", "nobody"],
             ["--rpc-password-file", password_file.to_str().unwrap()],
             ["--relays", "ws://127.0.0.1:1"],
@@ -1222,67 +1630,196 @@ mod tests {
     }
 
     #[test]
-    fn a_request_that_waited_is_not_run_once_it_is_over_the_limits() {
+    fn what_cannot_run_is_told_so_and_a_mix_that_waits_holds_nobody_up() {
         let wallet = wallet("lowered");
         let journal = Arc::new(Journal::open(&wallet).unwrap());
-        journal.admit(intent(), 2, ASKED).unwrap();
-        let next = journal.get(&intent().id).unwrap();
-        let claims = Claims::open(&wallet).unwrap();
-        let start = |limits: Limits| may_start(&journal, &limits, &claims, &next);
-        assert_eq!(start(limits()), Ok(()));
+        // Its node is away, which a mix waits for.
+        let mut waits = mix_example();
+        waits["deadline_unix"] = (unix_now() + 24 * 3600).into();
+        let waits = rounds(waits);
+        // The time of this one is over.
+        let mut over = remix_example();
+        over["intent_id"] = "00000000-0000-4000-8000-000000000001".into();
+        let over = rounds(over);
+        // The daemon was started again with a lower limit than this channel was taken on with. The next one is within
+        // it, so its round starts, and ends at the node that is not there.
+        let mut small = open().to_json();
+        small["intent_id"] = "00000000-0000-4000-8000-000000000002".into();
+        small["capacity_sat"] = 1_000_000.into();
+        let small = rounds(small);
+        for (n, intent) in [&waits, &over, &open(), &small].into_iter().enumerate() {
+            let limits = limits(2, 9);
+            journal
+                .admit(intent.clone(), &limits, ASKED + n as u64)
+                .unwrap();
+        }
         let lowered = Limits {
             max_capacity_sat: 1_999_999,
-            ..limits()
+            ..limits(2, 9)
         };
-        for (lowered, why) in [
-            (lowered, "limit of 1999999 sat"),
-            (
-                Limits {
-                    max_fee_sat: 5_999,
-                    ..limits()
-                },
-                "limit of 5999 sat",
-            ),
-            (
-                Limits {
-                    opens_per_day: 0,
-                    ..limits()
-                },
-                "opens no channel",
-            ),
-        ] {
-            let refused = start(lowered).unwrap_err();
-            assert!(refused.contains(why), "{refused}");
-        }
-
-        // When its turn comes, that is what it is told. The next one is within them, so its round starts, and ends at
-        // a node that is not there.
-        let small = OpenIntent {
-            capacity_sat: 1_000_000,
-            ..other('2')
-        };
-        journal.admit(small, 2, ASKED + 1).unwrap();
-        let line = |id: &IntentId| journal.get(id).unwrap().line();
-        let accepted = [&intent().id, &other('2').id].map(|id| (id.clone(), line(id)));
-        let rounds = Arc::clone(&journal);
-        let (session, path) = (session(&wallet), wallet.clone());
+        let accepted = |intent: &Intent| Entry::new(intent.clone(), ASKED).line();
+        let session = session(&wallet, "http://127.0.0.1:1");
+        let (path, rounds) = (wallet.clone(), Arc::clone(&journal));
         std::thread::spawn(move || {
-            run_rounds(&session, &rounds, &lowered, &manner(), &path, &claims);
+            run_rounds(&session, &rounds, &lowered, &manner(true), &path);
         });
         let until = Instant::now() + Duration::from_secs(60);
-        for ((id, accepted), why) in accepted
-            .iter()
-            .zip(["limit of 1999999 sat", "http://127.0.0.1:1"])
-        {
+        for (intent, why) in [
+            (&open(), "limit of 1999999 sat"),
+            (&small, "http://127.0.0.1:1"),
+            (&over, "\"deadline\""),
+        ] {
+            let (id, accepted) = (intent.id(), accepted(intent));
             let (line, last) = loop {
                 assert!(Instant::now() < until, "{id} is still {accepted}");
-                if let Some(ended) = journal.line_after(id, Some(accepted), POLL, unix_now) {
+                // Long before its deadline: that is not what this is about.
+                if let Some(ended) = journal.line_after(id, Some(&accepted), POLL, || ASKED) {
                     break ended;
                 }
             };
             assert!(last && line.contains("\"failed\""), "{line}");
             assert!(line.contains(why), "{line}");
         }
+        assert_eq!(told(&journal, waits.id()).0["state"], "accepted");
+        done(&wallet);
+    }
+
+    #[test]
+    fn a_channel_asked_for_while_mixes_are_looked_at_goes_first() {
+        let wallet = wallet("between");
+        let journal = Arc::new(Journal::open(&wallet).unwrap());
+        for last in ["1", "2"] {
+            let mut mix = mix_example();
+            mix["intent_id"] = format!("00000000-0000-4000-8000-00000000000{last}").into();
+            mix["deadline_unix"] = (unix_now() + 24 * 3600).into();
+            journal.admit(rounds(mix), &limits(1, 9), ASKED).unwrap();
+        }
+        let node = TcpListener::bind("127.0.0.1:0").unwrap();
+        let session = session(&wallet, &format!("http://{}", node.local_addr().unwrap()));
+        // It opens no channel any more, which is said without asking the node.
+        let none = limits(0, 9);
+        let (path, running) = (wallet.clone(), Arc::clone(&journal));
+        std::thread::spawn(move || {
+            run_rounds(&session, &running, &none, &manner(true), &path);
+        });
+        // The node lets the look at the first mix wait, and a channel is asked for meanwhile.
+        let first = node.accept().unwrap();
+        journal.admit(open(), &limits(1, 9), ASKED).unwrap();
+        drop(first);
+        let _next = node.accept().unwrap();
+        assert_eq!(journal.get(open().id()).unwrap().state, State::Failed);
+        done(&wallet);
+    }
+
+    #[test]
+    fn a_mix_goes_on_from_the_coin_each_round_paid_until_its_last() {
+        let wallet = wallet("mix");
+        let mix = rounds(mix_example());
+        let id = mix.id().clone();
+        let mut journal = Journal::open(&wallet).unwrap();
+        journal.admit(mix, &limits(1, 3), ASKED).unwrap();
+        let nodes = Fake::new();
+        let look = |journal: &Journal, now: u64| {
+            Keeper::new(journal, &wallet).look();
+            self::look(journal, &wallet, &nodes, now)
+        };
+        let mut before = journal.get(&id).unwrap().place.unwrap();
+        assert_eq!((before.mixdepth, before.coin), (0, None));
+        for round in 1..=3_u32 {
+            // Not one of its inputs is another round's: that would be a conflict.
+            let tx = tx(&[round as u8, 10 + round as u8], 1_000_000);
+            let coin = first_of(&tx);
+            let now = unix_now();
+            journal
+                .update(&id, |e| e.round = Some(Round::new(0)))
+                .unwrap();
+            note(&journal, &id, mixes(&tx), || ASKED).unwrap();
+            // The daemon starts again, and sends it: nobody knows whether the round got to that.
+            drop(journal);
+            journal = Journal::open(&wallet).unwrap();
+            nodes.knows.set(Some(false));
+            assert_eq!(look(&journal, now), State::Broadcast);
+            assert_eq!(nodes.did(), ["sent"]);
+            // No channel comes of it, so nothing is kept beside the wallet that says so.
+            assert!(!funding_copy(&wallet, &coin.txid).exists());
+            let at_stake = inputs(&tx).into_iter().chain([coin]).collect();
+            assert!(held_for(&wallet, &id).is_superset(&at_stake));
+            // Makers want the coin that a round spends five blocks deep.
+            nodes.chain.mine(vec![tx.clone()]);
+            for _ in 1..4 {
+                nodes.chain.mine(vec![]);
+            }
+            assert_eq!(look(&journal, now), State::Broadcast);
+            nodes.chain.mine(vec![]);
+            let state = look(&journal, now);
+            let entry = journal.get(&id).unwrap();
+            let after = entry.place.unwrap();
+            assert_eq!(entry.round, None);
+            assert_eq!(
+                (after.pit, after.mixdepth, after.coin, after.rounds),
+                (Pit::Tr0, before.mixdepth + 1, Some(coin), round)
+            );
+            assert!((now + 600..=now + 3_600).contains(&after.next_unix));
+            if round < 3 {
+                assert_eq!(state, State::Confirmed);
+                // The coin waits for the next round, and nobody else takes it.
+                assert_eq!(look(&journal, now + 10), State::Confirmed);
+                assert!(held_for(&wallet, &id).contains(&coin));
+            } else {
+                assert_eq!(state, State::Done);
+                assert!(held(&wallet).is_empty());
+            }
+            assert!(nodes.did().is_empty());
+            before = after;
+        }
+        assert!(journal.at_stake().is_empty() && journal.waiting().is_empty());
+        done(&wallet);
+    }
+
+    #[test]
+    fn the_mixdepth_after_the_last_is_the_first() {
+        let wallet = wallet("around");
+        let mut last = mix_example();
+        last["from_mixdepth"] = 4.into();
+        let tx = ours();
+        let journal = stopped_in(&wallet, rounds(last), &[mixes(&tx)]);
+        let nodes = Fake::new();
+        nodes.chain.mine(vec![tx]);
+        for _ in 1..5 {
+            nodes.chain.mine(vec![]);
+        }
+        assert_eq!(look(&journal, &wallet, &nodes, ASKED), State::Confirmed);
+        let place = journal.waiting()[0].place.unwrap();
+        assert_eq!((place.mixdepth, place.rounds), (0, 1));
+        done(&wallet);
+    }
+
+    #[test]
+    fn a_mix_that_was_stopped_before_its_transaction_was_there_has_failed() {
+        let wallet = wallet("nothing");
+        let journal = stopped_in(&wallet, rounds(mix_example()), &[]);
+        let nodes = Fake::new();
+        assert_eq!(look(&journal, &wallet, &nodes, ASKED), State::Failed);
+        assert!(nodes.did().is_empty());
+        done(&wallet);
+    }
+
+    #[test]
+    fn a_round_that_another_transaction_undid_ends_a_mix_at_five_blocks() {
+        let wallet = wallet("undone");
+        let tx = ours();
+        let journal = stopped_in(&wallet, rounds(mix_example()), &[mixes(&tx)]);
+        let nodes = Fake::new();
+        // It has no channel to let go, and no LND node to ask.
+        nodes.waits.set(None);
+        nodes.chain.mine(vec![crate::scan::tests::tx(&[2, 9], 1)]);
+        for _ in 1..4 {
+            nodes.chain.mine(vec![]);
+        }
+        assert_eq!(look(&journal, &wallet, &nodes, ASKED), State::Broadcast);
+        nodes.chain.mine(vec![]);
+        assert_eq!(look(&journal, &wallet, &nodes, ASKED), State::Conflicted);
+        assert!(nodes.did().is_empty());
         done(&wallet);
     }
 
@@ -1296,7 +1833,7 @@ mod tests {
         nodes.chain.reorg(9);
         nodes.chain.mine(vec![ours()]);
         let fate = Scan::new(&ours(), round.from_height).look(&nodes);
-        assert_eq!(fate.unwrap(), Fate::Confirmed);
+        assert_eq!(fate.unwrap(), Fate::Confirmed { confirmations: 1 });
         // A chain that is shorter than that is read from its first block.
         assert_eq!(round_at(3).from_height, 0);
     }
@@ -1306,11 +1843,10 @@ mod tests {
         let wallet = wallet("conflict");
         let tx = ours();
         let journal = stopped_after(&wallet, &all(&tx));
-        let claims = Claims::open(&wallet).unwrap();
-        let mut keeper = Keeper::new(&journal, &claims);
-        let sent = journal.sent();
-        keeper.hold(&sent);
-        let mut follower = Follower::new(&journal, &wallet, &claims);
+        let mut keeper = Keeper::new(&journal, &wallet);
+        let open = journal.at_stake();
+        keeper.hold(&open);
+        let mut follower = Follower::new(&journal, &wallet);
         let nodes = Fake::new();
         let mut look = || {
             follower.look(&journal.to_follow(), &nodes, ASKED);
@@ -1328,12 +1864,13 @@ mod tests {
         nodes.waits.set(Some(true));
         assert_eq!(look(), (State::Conflicted, vec!["abandoned"]));
         let line = told(&journal, &intent().id).0;
+        assert_eq!(line["intent_id"], ID);
         let reason = line["reason"].as_str().unwrap();
         assert!(reason.contains("3 confirmation(s) deep"), "{reason}");
         assert!(reason.contains(&conflict.compute_txid().to_string()));
         // What the conflict left of its coins can go into the next round at once, even if the keeper was slower.
         assert!(held(&wallet).is_empty());
-        keeper.hold(&sent);
+        keeper.hold(&open);
         assert!(held(&wallet).is_empty());
         done(&wallet);
     }
@@ -1341,7 +1878,8 @@ mod tests {
     #[test]
     fn a_rounds_time_ends_before_the_deadline_and_its_cost_is_the_requests() {
         let intent = intent();
-        let plan = plan(&intent, &manner(), Path::new("w.json"));
+        let entry = Entry::new(open(), ASKED);
+        let plan = plan(&entry, &manner(true), Path::new("w.json")).unwrap();
         assert!(plan.check().is_ok());
         assert_eq!(plan.wallet, Path::new("w.json"));
         assert_eq!((plan.pit, plan.amount), (Pit::Tr0, Some(2_000_000)));
@@ -1356,11 +1894,53 @@ mod tests {
             (false, true)
         );
         assert!(plan.avoid_used);
+        assert!(
+            !self::plan(&entry, &manner(false), Path::new("w.json")).is_none_or(|p| p.avoid_used)
+        );
+        assert_eq!(plan.holder, Some(intent.id.holder()));
         let Pays::Channel(open) = plan.pays else {
             panic!("the round opens no channel")
         };
         assert_eq!((open.peer, open.capacity_sat), (intent.peer, 2_000_000));
         assert_eq!(open.peer_address.as_deref(), Some("node.example:9735"));
         assert_eq!((open.announce, open.kind), (false, intent.kind));
+    }
+
+    #[test]
+    fn a_mixs_first_round_sweeps_and_every_other_spends_the_coin_before_it_alone() {
+        let path = Path::new("w.json");
+        let mut entry = Entry::new(rounds(mix_example()), ASKED);
+        let first = plan(&entry, &manner(false), path).unwrap();
+        assert!(first.check().is_ok());
+        // All of the mixdepth, for a third of what the three may cost, and never a maker twice, whatever the owner
+        // chose for channels.
+        assert_eq!((first.source, first.amount), (Source::Wallet, None));
+        assert_eq!((first.max_cost, first.avoid_used), (Some(3_000), true));
+        assert_eq!((first.pit, first.mixdepth), (Pit::Tr0, 0));
+        assert_eq!(first.min_confirmations, 5);
+        assert_eq!(first.broadcast_by, Some(entry.intent.broadcast_by()));
+        assert_eq!(first.holder, Some(entry.intent.id().holder()));
+        assert!(matches!(first.pays, Pays::Wallet));
+        let coin = first_of(&ours());
+        let place = Place {
+            pit: Pit::Tr0,
+            mixdepth: 1,
+            coin: Some(coin),
+            rounds: 1,
+            next_unix: 0,
+        };
+        entry.place = Some(place);
+        let second = plan(&entry, &manner(false), path).unwrap();
+        assert!(second.check().is_ok());
+        assert_eq!((second.source, second.mixdepth), (Source::Coin(coin), 1));
+        // Of a mix that starts from a coin, nothing is known before that is found.
+        let mut entry = Entry::new(rounds(remix_example()), ASKED);
+        assert!(plan(&entry, &manner(false), path).is_none());
+        entry.place = Some(Place { rounds: 0, ..place });
+        let only = plan(&entry, &manner(false), path).unwrap();
+        assert_eq!(
+            (only.source, only.max_cost),
+            (Source::Coin(coin), Some(3_000))
+        );
     }
 }

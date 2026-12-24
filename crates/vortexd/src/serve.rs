@@ -4,22 +4,23 @@ use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::process::{Uid, geteuid};
 use serde_json::json;
+use vortex_ng_core::offer::Pit;
 use vortex_ng_nostr::client::unix_now;
 
-use crate::journal::{Journal, NotAdmitted, owner_only};
-use crate::request::{IntentId, Limits, OpenIntent, Refused};
+use crate::journal::{Entry, Journal, MAX_OPEN, NotAdmitted, owner_only};
+use crate::request::{Intent, IntentId, Limits, Refused, Request};
 use crate::warn;
 use crate::work::{Manner, plan};
 
-/// Connections served at once.
-const MAX_CONNECTIONS: usize = 32;
+/// Connections served at once: one for every request that can be open, and as many again for whoever comes next.
+const MAX_CONNECTIONS: usize = 4 * MAX_OPEN;
 /// The longest request, in bytes.
 const MAX_REQUEST: usize = 16 * 1024;
 /// How long a request may take to arrive, and a line to be read.
@@ -62,7 +63,11 @@ pub(crate) struct Desk {
     pub(crate) limits: Limits,
     pub(crate) manner: Manner,
     pub(crate) wallet: PathBuf,
+    /// Makes an address of the wallet that nobody was ever given. One at a time: each reads the wallet's whole chain.
+    pub(crate) fresh_address: Mutex<FreshAddress>,
 }
+
+pub(crate) type FreshAddress = Box<dyn Fn(Pit) -> Result<String, String> + Send>;
 
 /// Serve connections for as long as the daemon runs.
 pub(crate) fn serve(listener: &UnixListener, desk: &Arc<Desk>) {
@@ -119,13 +124,13 @@ fn request(stream: &mut UnixStream) -> std::io::Result<Vec<u8>> {
         if n == 0 {
             return Err(ErrorKind::UnexpectedEof.into());
         }
-        if let Some(end) = chunk[..n].iter().position(|b| *b == b'\n') {
-            line.extend_from_slice(&chunk[..end]);
-            return Ok(line);
-        }
-        line.extend_from_slice(&chunk[..n]);
+        let end = chunk[..n].iter().position(|b| *b == b'\n');
+        line.extend_from_slice(&chunk[..end.unwrap_or(n)]);
         if line.len() > MAX_REQUEST {
             return Err(ErrorKind::InvalidData.into());
+        }
+        if end.is_some() {
+            return Ok(line);
         }
     }
 }
@@ -139,7 +144,7 @@ fn tell(stream: &mut UnixStream, line: &str) -> std::io::Result<()> {
 /// has an `error` and no state.
 fn refusal(journal: &Journal, id: Option<&IntentId>, why: &str, sure: bool) -> String {
     match id {
-        Some(id) if sure && journal.get(id).is_none() => {
+        Some(id) if sure && !journal.knows(id) => {
             json!({"intent_id": id.as_str(), "state": "failed", "reason": why}).to_string()
         }
         Some(id) => json!({"intent_id": id.as_str(), "error": why}).to_string(),
@@ -159,8 +164,15 @@ fn answer(mut stream: UnixStream, desk: &Desk) -> std::io::Result<()> {
     }
     stream.set_write_timeout(Some(PATIENCE))?;
     let line = request(&mut stream)?;
-    let intent = match OpenIntent::read(&line) {
-        Ok(intent) => intent,
+    let intent = match Request::read(&line) {
+        Ok(Request::Rounds(intent)) => intent,
+        Ok(Request::Address(id, pit)) => {
+            let answer = match address(desk, &id, pit) {
+                Ok(address) => json!({"intent_id": id.as_str(), "address": address}).to_string(),
+                Err(why) => refusal(&desk.journal, Some(&id), &why, false),
+            };
+            return tell(&mut stream, &answer);
+        }
         Err(Refused { id, why }) => {
             return tell(
                 &mut stream,
@@ -168,23 +180,8 @@ fn answer(mut stream: UnixStream, desk: &Desk) -> std::io::Result<()> {
             );
         }
     };
-    let id = intent.id.clone();
-    // A request that is known is taken up again whatever the limits say now.
-    let known = desk.journal.get(&id).is_some();
-    let within = if known {
-        Ok(())
-    } else {
-        let plan = plan(&intent, &desk.manner, &desk.wallet);
-        desk.limits
-            .check(&intent)
-            .and_then(|()| plan.check().map_err(crate::text))
-            .map_err(NotAdmitted::Refused)
-    };
-    let admitted = within.and_then(|()| {
-        desk.journal
-            .admit(intent, desk.limits.opens_per_day, unix_now())
-    });
-    match admitted {
+    let id = intent.id().clone();
+    match take_on(desk, intent) {
         Ok(()) => {}
         Err(NotAdmitted::Refused(why)) => {
             return tell(&mut stream, &refusal(&desk.journal, Some(&id), &why, true));
@@ -212,6 +209,47 @@ fn answer(mut stream: UnixStream, desk: &Desk) -> std::io::Result<()> {
     }
 }
 
+/// Take on `intent`, if this daemon's limits allow it. One that is known is taken up again whatever they say now.
+fn take_on(desk: &Desk, intent: Intent) -> Result<(), NotAdmitted> {
+    let now = unix_now();
+    if desk.journal.get(intent.id()).is_none() {
+        let entry = Entry::new(intent.clone(), now);
+        // A mix that starts from a coin has no plan until that is found: its rounds are planned like any other mix's.
+        let sound = plan(&entry, &desk.manner, &desk.wallet)
+            .map_or(Ok(()), |plan| plan.check().map_err(crate::text));
+        let in_time = match &intent {
+            Intent::Mix(mix) if mix.is_too_long(now) => {
+                Err("a mix's `deadline_unix` is at most a week away".to_string())
+            }
+            _ => Ok(()),
+        };
+        desk.limits
+            .check(&intent)
+            .and(in_time)
+            .and(sound)
+            .map_err(NotAdmitted::Refused)?;
+    }
+    desk.journal.admit(intent, &desk.limits, now)
+}
+
+/// The address for `id`: the one it was given before, or a new one, written down before it is told.
+fn address(desk: &Desk, id: &IntentId, pit: Pit) -> Result<String, String> {
+    if let Some(known) = desk.journal.address(id, pit, unix_now())? {
+        return Ok(known);
+    }
+    let fresh = desk
+        .fresh_address
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    // The same request may have come twice, and the other one been first.
+    if let Some(known) = desk.journal.address(id, pit, unix_now())? {
+        return Ok(known);
+    }
+    let address = fresh(pit)?;
+    desk.journal.issue(id, pit, &address, unix_now())?;
+    Ok(address)
+}
+
 /// Whether the other end has closed the connection. One that only ended its own sending is still there to be told.
 fn hung_up(stream: &UnixStream) -> bool {
     let mut fds = [PollFd::new(stream, PollFlags::empty())];
@@ -233,11 +271,12 @@ mod tests {
 
     use super::*;
     use crate::journal::State;
-    use crate::journal::tests::{Stuck, done, other, wallet};
-    use crate::request::tests::{ID, example, intent, limits};
+    use crate::journal::tests::{Stuck, address_of, done, other, wallet};
+    use crate::request::tests::{ID, MIX_ID, example, intent, limits, mix_example};
 
     fn desk(wallet: &Path) -> Arc<Desk> {
-        desk_of(Arc::new(Journal::open(wallet).unwrap()), wallet, limits())
+        let journal = Arc::new(Journal::open(wallet).unwrap());
+        desk_of(journal, wallet, limits(1, 3))
     }
 
     fn desk_of(journal: Arc<Journal>, wallet: &Path, limits: Limits) -> Arc<Desk> {
@@ -256,6 +295,7 @@ mod tests {
                 avoid_used: false,
             },
             wallet: wallet.to_owned(),
+            fresh_address: Mutex::new(Box::new(|pit| Ok(address_of(pit)))),
         })
     }
 
@@ -368,8 +408,7 @@ mod tests {
         ] {
             let limits = Limits {
                 max_capacity_sat: most_sat,
-                opens_per_day: 3,
-                ..limits()
+                ..limits(3, 0)
             };
             let desk = desk_of(Arc::clone(&desk.journal), &wallet, limits);
             assert_eq!(ask(&desk, request)().unwrap()["state"], state);
@@ -403,9 +442,10 @@ mod tests {
         let strange = Arc::new(Desk {
             owner: Uid::from_raw(geteuid().as_raw() + 1),
             journal: Arc::clone(&desk.journal),
-            limits: limits(),
+            limits: limits(1, 3),
             manner: desk.manner.clone(),
             wallet: wallet.clone(),
+            fresh_address: Mutex::new(Box::new(|_| Err("nobody is told one".into()))),
         });
         let (mut ours, served) = connect(&strange, &example());
         // Closed with the request unread, which can show as an error here.
@@ -444,6 +484,118 @@ mod tests {
             .collect();
         assert_eq!(lines.len(), 2, "{lines:?}");
         assert!(lines[1].contains("failed"), "{lines:?}");
+        done(&wallet);
+    }
+
+    #[test]
+    fn a_mix_is_taken_on_like_a_channel_and_an_address_told_at_once() {
+        let wallet = wallet("mixing");
+        let desk = desk(&wallet);
+        let mut soon = mix_example();
+        soon["deadline_unix"] = json!(unix_now() + 3_600);
+        let with = |name: &str, value: Value| {
+            let mut request = soon.clone();
+            request[name] = value;
+            request
+        };
+        for (request, why) in [
+            (with("from_mixdepth", json!(5)), "mixdepth"),
+            (with("max_fee_sat", json!(18_003)), "limit of 6000 sat"),
+            (with("rounds", json!(4)), "limit of 3 mix round(s)"),
+            (with("deadline_unix", json!(unix_now() + 700_000)), "week"),
+        ] {
+            let answer = ask(&desk, &request)().unwrap();
+            assert_eq!(answer["state"], "failed", "{request}");
+            let reason = answer["reason"].as_str().unwrap();
+            assert!(reason.contains(why), "{reason}");
+        }
+        assert_eq!(ask(&desk, &soon)().unwrap()["state"], "accepted");
+
+        let address = |id: &str, pit: &str| json!({"type": "address", "version": 1, "intent_id": id, "pit": pit});
+        let new = MIX_ID.replace("0b9d", "1b9d");
+        for _ in 0..2 {
+            let mut answers = ask(&desk, &address(&new, "tr0"));
+            let told = address_of(Pit::Tr0);
+            assert_eq!(answers(), Some(json!({"intent_id": new, "address": told})));
+            assert_eq!(answers(), None);
+        }
+        // There is no `failed` here: under a used id something else may be going on.
+        for request in [address(MIX_ID, "tr0"), address(&new, "sw0")] {
+            let answer = ask(&desk, &request)().unwrap();
+            assert_eq!((answer.get("state"), answer.get("address")), (None, None));
+            assert!(answer["error"].is_string(), "{answer}");
+        }
+        done(&wallet);
+    }
+
+    #[test]
+    fn an_address_is_told_only_once_it_is_written_down() {
+        let wallet = wallet("told");
+        let mut desk = desk(&wallet);
+        let made = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&made);
+        // Reading the wallet's chain takes its time.
+        let slow = move |pit| {
+            count.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(200));
+            Ok(address_of(pit))
+        };
+        Arc::get_mut(&mut desk).unwrap().fresh_address = Mutex::new(Box::new(slow));
+        let request = json!({"type": "address", "version": 1, "intent_id": MIX_ID, "pit": "tr0"});
+        let stuck = Stuck::new(&wallet, &MIX_ID.parse().unwrap());
+        let answer = ask(&desk, &request)().unwrap();
+        assert!(answer["error"].is_string() && answer.get("address").is_none());
+        drop(stuck);
+        // Asked for twice at once, it is made once.
+        let [mut one, mut two] = [ask(&desk, &request), ask(&desk, &request)];
+        let told = Some(json!({"intent_id": MIX_ID, "address": address_of(Pit::Tr0)}));
+        assert_eq!((one(), two()), (told.clone(), told));
+        assert_eq!(made.load(Ordering::SeqCst), 2);
+        done(&wallet);
+    }
+
+    #[test]
+    fn a_request_that_is_too_long_is_not_read() {
+        let read = |long: usize| {
+            let (mut ours, mut theirs) = UnixStream::pair().unwrap();
+            let mut line = vec![b' '; long];
+            line.push(b'\n');
+            ours.write_all(&line).unwrap();
+            request(&mut theirs).ok().map(|line| line.len())
+        };
+        assert_eq!(read(MAX_REQUEST), Some(MAX_REQUEST));
+        assert_eq!(read(MAX_REQUEST + 1), None);
+    }
+
+    #[test]
+    fn whoever_follows_every_open_request_can_still_send_another() {
+        let wallet = wallet("many");
+        let journal = Arc::new(Journal::open(&wallet).unwrap());
+        let desk = desk_of(journal, &wallet, limits(99, 99));
+        let path = wallet.with_file_name("vortexd.sock");
+        let listener = bind(&path).unwrap();
+        std::thread::spawn(move || serve(&listener, &desk));
+        let send = |request: &Value| {
+            let mut stream = UnixStream::connect(&path).unwrap();
+            let patience = Some(Duration::from_secs(20));
+            stream.set_read_timeout(patience).unwrap();
+            stream.write_all(format!("{request}\n").as_bytes()).unwrap();
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            (stream, line)
+        };
+        let mut followed = Vec::new();
+        for n in 0..2 * MAX_OPEN {
+            let mut request = if n % 2 == 0 { example() } else { mix_example() };
+            request["intent_id"] = format!("00000000-0000-4000-8000-{n:012}").into();
+            request["deadline_unix"] = json!(unix_now() + 3_600);
+            let (stream, line) = send(&request);
+            assert!(line.contains("accepted"), "{n}: {line}");
+            followed.push(stream);
+        }
+        let address = json!({"type": "address", "version": 1, "intent_id": MIX_ID, "pit": "tr0"});
+        let (_, line) = send(&address);
+        assert!(line.contains("\"address\""), "{line}");
         done(&wallet);
     }
 

@@ -14,8 +14,11 @@ use vortex_ng_wallet::file::WalletFile;
 use vortex_ng_wallet::{MIXDEPTHS, PitWallet, WalletError};
 
 use crate::avoid::{AVOID_FOR_SECS, AvoidLog};
-use crate::coins::{Pick, open_pit_wallet, spendable_coins};
+use crate::coins::{open_pit_wallet, to_sweep};
 use crate::{Failure, failed};
+
+/// How deep a coin is before a round of a mix spends it: the confirmations makers want of the coin a round commits to.
+pub const DEPTH: u32 = PODLE_MIN_CONFIRMATIONS;
 
 /// How often a mix looks at the node while it waits for a round's coin to confirm, or for the node itself.
 const MIX_POLL: Duration = Duration::from_secs(10);
@@ -168,8 +171,8 @@ impl<C: Fn() -> Result<CoreRpc, Failure>> MixNode<C> {
     }
 }
 
-/// The coins a mix round's sweep takes from `mixdepth` now, chosen as a round that sweeps it chooses them:
-/// confirmed, of the pit, held by no other command, and no young mining reward.
+/// The coins a mix round's sweep takes from `mixdepth` now, chosen as a round that sweeps it chooses them
+/// ([`to_sweep`]).
 fn round_coins(
     path: &Path,
     file: &WalletFile,
@@ -180,14 +183,7 @@ fn round_coins(
     let (mut pit_wallet, claims) = open_pit_wallet(path, file, pit)?;
     let height = node.sync(&mut pit_wallet, file.birthday())?;
     let held = claims.held_by_others().map_err(failed)?;
-    let any = Pick {
-        least: 1,
-        closes_only: false,
-    };
-    Ok(spendable_coins(any, &pit_wallet, mixdepth, height, &held)?
-        .into_iter()
-        .map(|coin| coin.utxo.outpoint)
-        .collect())
+    to_sweep(&pit_wallet, &held, mixdepth, height)
 }
 
 /// A mix, as asked for.

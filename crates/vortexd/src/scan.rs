@@ -30,8 +30,8 @@ impl Blocks for CoreRpc {
 pub(crate) enum Fate {
     /// Neither it nor a conflict is in a block.
     Open,
-    /// It is in a block.
-    Confirmed,
+    /// It is in a block, with this many confirmations.
+    Confirmed { confirmations: u32 },
     /// `by` spends one of its inputs, in a block with this many confirmations.
     Conflict { by: Txid, confirmations: u32 },
 }
@@ -89,12 +89,15 @@ impl Scan {
                 }
             }
             if self.read_to(tip, chain)? {
+                let deep = |at: u32| tip.saturating_sub(at).saturating_add(1);
                 return Ok(match self.found {
                     None => Fate::Open,
-                    Some((_, Found::Itself)) => Fate::Confirmed,
+                    Some((at, Found::Itself)) => Fate::Confirmed {
+                        confirmations: deep(at),
+                    },
                     Some((at, Found::Conflict(by))) => Fate::Conflict {
                         by,
-                        confirmations: tip.saturating_sub(at).saturating_add(1),
+                        confirmations: deep(at),
                     },
                 });
             }
@@ -237,6 +240,10 @@ pub(crate) mod tests {
         }
     }
 
+    fn confirmed(confirmations: u32) -> Fate {
+        Fate::Confirmed { confirmations }
+    }
+
     #[test]
     fn a_transaction_is_found_where_it_confirms_and_lost_with_its_block() {
         let chain = Chain::new();
@@ -245,7 +252,7 @@ pub(crate) mod tests {
         let mut scan = Scan::new(&ours, 1);
         assert_eq!(scan.look(&chain).unwrap(), Fate::Open);
         chain.mine(vec![tx(&[8], 1), ours.clone()]);
-        assert_eq!(scan.look(&chain).unwrap(), Fate::Confirmed);
+        assert_eq!(scan.look(&chain).unwrap(), confirmed(1));
         chain.reorg(1);
         assert_eq!(scan.look(&chain).unwrap(), Fate::Open);
         // Two blocks in its block's place, without it, then one with it.
@@ -253,11 +260,15 @@ pub(crate) mod tests {
         chain.mine(vec![]);
         assert_eq!(scan.look(&chain).unwrap(), Fate::Open);
         chain.mine(vec![ours]);
-        assert_eq!(scan.look(&chain).unwrap(), Fate::Confirmed);
+        assert_eq!(scan.look(&chain).unwrap(), confirmed(1));
         // Only what is new is read.
         let asked = chain.asked.get();
-        assert_eq!(scan.look(&chain).unwrap(), Fate::Confirmed);
+        assert_eq!(scan.look(&chain).unwrap(), confirmed(1));
         assert_eq!(chain.asked.get(), asked);
+        // It gets deeper with every block.
+        chain.mine(vec![]);
+        chain.mine(vec![]);
+        assert_eq!(scan.look(&chain).unwrap(), confirmed(3));
     }
 
     type Change<'a> = &'a dyn Fn(&Chain);
@@ -308,7 +319,8 @@ pub(crate) mod tests {
             at: 2,
             change: Cell::new(Some(&change)),
         };
-        assert_eq!(scan.look(&changing).unwrap(), Fate::Confirmed);
+        let confirmed = Fate::Confirmed { confirmations: 2 };
+        assert_eq!(scan.look(&changing).unwrap(), confirmed);
         assert!(changing.change.take().is_none());
     }
 
@@ -334,8 +346,8 @@ pub(crate) mod tests {
         // Or ours does, instead of it.
         chain.reorg(1);
         chain.mine(vec![ours.clone()]);
-        assert_eq!(scan.look(&chain).unwrap(), Fate::Confirmed);
+        assert_eq!(scan.look(&chain).unwrap(), confirmed(1));
         // A look that starts late, after a restart, sees the same.
-        assert_eq!(Scan::new(&ours, 0).look(&chain).unwrap(), Fate::Confirmed);
+        assert_eq!(Scan::new(&ours, 0).look(&chain).unwrap(), confirmed(1));
     }
 }

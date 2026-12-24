@@ -1123,6 +1123,7 @@ fn coinjoin_round(
         pays,
         spends: from,
         broadcast_by: None,
+        holder: None,
     };
 
     let file = wallet::open(&args)?;

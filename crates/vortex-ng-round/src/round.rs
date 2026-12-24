@@ -24,7 +24,10 @@ use vortex_ng_wallet::MIXDEPTHS;
 use vortex_ng_wallet::file::WalletFile;
 
 use crate::avoid::{AVOID_FOR_SECS, AvoidLog};
-use crate::coins::{Pick, open_pit_wallet, spendable_coins, taker_failed, wallet_coins};
+use crate::coins::{
+    Pick, confirmed_coins, open_pit_wallet, spendable_coins, spent_meanwhile, taker_failed,
+    wallet_coins,
+};
 use crate::podle_log::PodleLog;
 use crate::{Failure, Host, Pays, Plan, Source, Stage, failed, lnd, network_name, warn};
 
@@ -46,9 +49,15 @@ fn round_time(wait: u32) -> Duration {
     Duration::from_secs(u64::from(wait) + 300)
 }
 
+/// The last Unix second at which a round that gathers offers for `wait` seconds starts, if it may broadcast nothing
+/// after `by` ([`Plan::broadcast_by`]).
+pub fn last_start(by: u64, wait: u32) -> u64 {
+    by.saturating_sub(round_time(wait).as_secs())
+}
+
 /// Whether a round that may broadcast nothing after `by` still has its whole time at `now_unix`.
 fn time_left(by: Option<u64>, wait: u32, now_unix: u64) -> Result<(), Failure> {
-    if by.is_some_and(|by| now_unix.saturating_add(round_time(wait).as_secs()) > by) {
+    if by.is_some_and(|by| now_unix > last_start(by, wait)) {
         return Err(failed(
             "too little time is left before the round's transaction would have to be out: nothing was sent",
         ));
@@ -235,7 +244,7 @@ fn channel_words(request: &OpenRequest) -> String {
 }
 
 /// Where `tx` pays `script`.
-fn funding_at(tx: &Transaction, script: &Script) -> Option<OutPoint> {
+fn paid_at(tx: &Transaction, script: &Script) -> Option<OutPoint> {
     let vout = tx
         .output
         .iter()
@@ -313,7 +322,7 @@ impl<'a> Opening<'a> {
         let copy = funding_copy(&self.wallet, &tx.compute_txid());
         let host = self.host;
         let open = self.channel()?;
-        if let Some(at) = funding_at(tx, open.funding_script()) {
+        if let Some(at) = paid_at(tx, open.funding_script()) {
             // Killed from here on, the command cannot let the channel go, and the node may hold it before this
             // command hears of it: so whoever stops the command knows by now where to look, and what to do.
             host.say(format_args!(
@@ -333,14 +342,19 @@ impl<'a> Opening<'a> {
     }
 
     /// The signed transaction `tx` leaves the round here, to be broadcast next: from now on the channel stays, whatever
-    /// happens. The program that runs the round hears of it first ([`Stage::Broadcasting`]), then it is kept beside the
-    /// wallet. An error from either means that nothing may be broadcast. The channel stays then too: a disk that failed
-    /// to write a file cannot be trusted to say that there is none, and whoever finds the transaction may send it.
-    fn sending(&mut self, tx: &Transaction) -> Result<(), String> {
+    /// happens. `paid` is the output of it that stays in the wallet, if one does. The program that runs the round hears
+    /// of it first ([`Stage::Broadcasting`]), then it is kept beside the wallet. An error from either means that nothing
+    /// may be broadcast. The channel stays then too: a disk that failed to write a file cannot be trusted to say that
+    /// there is none, and whoever finds the transaction may send it.
+    fn sending(&mut self, tx: &Transaction, paid: Option<OutPoint>) -> Result<(), String> {
         self.sending = true;
-        let funding = self.funding();
+        let stage = Stage::Broadcasting {
+            tx,
+            funding: self.funding(),
+            kept: paid,
+        };
         self.host
-            .reached(Stage::Broadcasting { tx, funding })
+            .reached(stage)
             .map_err(|e| format!("{e}: the round did not broadcast its transaction"))?;
         if self.open.is_none() {
             return Ok(());
@@ -362,9 +376,10 @@ impl<'a> Opening<'a> {
     fn send<T>(
         &mut self,
         tx: &Transaction,
+        kept: Option<OutPoint>,
         send: impl FnOnce() -> Result<T, Failure>,
     ) -> Result<T, Failure> {
-        self.sending(tx).map_err(failed)?;
+        self.sending(tx, kept).map_err(failed)?;
         send()
     }
 
@@ -495,7 +510,7 @@ impl RoundSteps for Steps<'_, '_> {
             return Ok(());
         };
         // Without an output for the channel there is nothing to tell, and `verify` refuses the transaction.
-        let funding = funding_at(unsigned, channel.channel()?.funding_script());
+        let funding = paid_at(unsigned, channel.channel()?.funding_script());
         if let Some(funding) = funding {
             (self.reached)(Stage::AskingPeer { funding })?;
         }
@@ -546,6 +561,10 @@ pub fn coinjoin(
     let pick = Pick {
         least: plan.min_confirmations,
         closes_only: plan.source == Source::Closes,
+        only: match plan.source {
+            Source::Coin(coin) => Some(coin),
+            _ => None,
+        },
     };
     let wallet_path = plan.wallet.as_path();
     let network = file.network();
@@ -553,6 +572,10 @@ pub fn coinjoin(
     chain.require(network).map_err(failed)?;
     let own_lnd = || lnd::on_network(host.lnd()?, network);
     let (mut pit_wallet, claims) = open_pit_wallet(wallet_path, file, pit)?;
+    let claims = match &plan.holder {
+        Some(name) => claims.held_as(name).map_err(failed)?,
+        None => claims,
+    };
     let height = pit_wallet.sync(&chain, file.birthday()).map_err(failed)?;
     let fee_rate_sat_per_kwu = match plan.fee_rate {
         Some(sat_per_vb) => u64::from(sat_per_vb) * 250,
@@ -566,7 +589,9 @@ pub fn coinjoin(
         },
     };
     // Coins another command on this wallet holds (a maker's round, a joinstr pool) are not ours to spend.
-    let held = claims.held_by_others().map_err(failed)?;
+    let mut held = claims.held_by_others().map_err(failed)?;
+    // Nor are those that a transaction in no block yet spends: chosen, they would only end the round further down.
+    held.extend(spent_meanwhile(&chain, &pit_wallet, mixdepth, height)?);
     // A sweep's coins: all of the mixdepth it may spend. The amount the offers are chosen for is what is left
     // after the most the makers may charge and the mining fee estimate; the round itself pays that or less.
     let swept = if sweep {
@@ -575,9 +600,15 @@ pub fn coinjoin(
             sum.saturating_add(coin.utxo.txout.value.to_sat())
         });
         if coins.is_empty() {
-            return Err(failed(format!(
-                "nothing confirmed to sweep in mixdepth {mixdepth}"
-            )));
+            let there = confirmed_coins(&pit_wallet, mixdepth, height)?.len();
+            let mut why = format!("nothing confirmed to sweep in mixdepth {mixdepth}");
+            if there > 0 {
+                why += &format!(
+                    " now: each of the {there} coin(s) there is spent by a transaction in no block yet, held by \
+                     another command on this wallet, or not deep enough"
+                );
+            }
+            return Err(failed(why));
         }
         Some((coins.len(), total))
     } else {
@@ -732,8 +763,12 @@ pub fn coinjoin(
     let total: u64 = inputs.iter().map(|(_, out)| out.value.to_sat()).sum();
     if sweep {
         host.say(format_args!(
-            "Sweep of mixdepth {mixdepth} ({} coin(s), {total} sat) in the {pit_name} pit with {makers} makers, to \
-             {to}, with no change: the amount is what is left once the chosen makers and the mining fee are paid.",
+            "Sweep of {} ({} coin(s), {total} sat) in the {pit_name} pit with {makers} makers, to {to}, with no \
+             change: the amount is what is left once the chosen makers and the mining fee are paid.",
+            match pick.only {
+                Some(coin) => format!("{coin} in mixdepth {mixdepth}"),
+                None => format!("mixdepth {mixdepth}"),
+            },
             inputs.len()
         ));
     } else {
@@ -1013,7 +1048,8 @@ pub fn coinjoin(
     // round funds stays on its node for the same reason. All of this holds from the moment somebody else may have the
     // transaction, broadcast or not, since whoever finds it may send it. Not kept, it is not broadcast: the channel
     // could open only with this transaction, and whoever finds no copy takes the channel for one to abandon.
-    let broadcast = pending.send(&tx, || {
+    let kept = cj_kept.and_then(|script| paid_at(&tx, &script));
+    let broadcast = pending.send(&tx, kept, || {
         let sent = ask_through_restart(&mut chain, network, log_in_again, ran_out, |chain| {
             chain.broadcast(&tx)
         });
@@ -1034,16 +1070,7 @@ pub fn coinjoin(
     }
     let txid = broadcast?;
     let amount = taker.amount();
-    let ours = cj_kept.and_then(|kept| {
-        tx.output
-            .iter()
-            .position(|out| out.script_pubkey == kept)
-            .map(|vout| OutPoint {
-                txid,
-                vout: vout as u32,
-            })
-    });
-    let kept: u64 = tx
+    let left: u64 = tx
         .output
         .iter()
         .filter(|out| out.script_pubkey == change)
@@ -1063,12 +1090,12 @@ pub fn coinjoin(
     }
     // What the round cost, and how much of it the miners got: their part includes what the makers put towards it.
     host.say(format_args!(
-        "{amount} sat to {to}; {} sat in maker and mining fees; {kept} sat change. The transaction pays {} sat \
+        "{amount} sat to {to}; {} sat in maker and mining fees; {left} sat change. The transaction pays {} sat \
          to the miners.",
-        total.saturating_sub(amount).saturating_sub(kept),
+        total.saturating_sub(amount).saturating_sub(left),
         taker.mining_fee().unwrap_or(0)
     ));
-    Ok((ours, used))
+    Ok((kept, used))
 }
 
 /// Outside regtest a round uses only channels that may leave it (ADR 0007).
@@ -1174,6 +1201,7 @@ mod tests {
             pays: Pays::Wallet,
             spends: None,
             broadcast_by: None,
+            holder: None,
         };
         let file = WalletFile::generate(Network::Signet, 12, 0).unwrap();
         let node = RestartingNode::start(0, false);
@@ -1478,6 +1506,7 @@ mod tests {
             let Stage::Broadcasting {
                 tx: signed,
                 funding: at,
+                kept: None,
             } = stage
             else {
                 unreachable!()
@@ -1522,7 +1551,7 @@ mod tests {
         assert!(
             after(true, &|pending| {
                 pending.verify(&tx, &[]).unwrap();
-                assert!(pending.send(&tx, || Ok(())).is_ok());
+                assert!(pending.send(&tx, None, || Ok(())).is_ok());
                 let kept = std::fs::read_to_string(&copy).unwrap();
                 assert_eq!(kept.trim_end(), serialize_hex(&tx));
             })
@@ -1533,7 +1562,7 @@ mod tests {
         assert!(
             after(true, &|pending| {
                 pending.verify(&tx, &[]).unwrap();
-                assert!(pending.send(&tx, || Ok(())).is_ok());
+                assert!(pending.send(&tx, None, || Ok(())).is_ok());
                 assert_eq!(pending.funded(), Some((funding, 1_000_000)));
             })
             .is_empty()
@@ -1541,7 +1570,7 @@ mod tests {
         std::fs::remove_file(&copy).unwrap();
         let refused = |pending: &mut Opening| {
             let sent = || -> Result<(), Failure> { panic!("it was sent all the same") };
-            match pending.send(&tx, sent) {
+            match pending.send(&tx, None, sent) {
                 Err(Failure::Failed(why)) => why,
                 _ => panic!("no reason is given"),
             }
@@ -1573,17 +1602,26 @@ mod tests {
         assert!(after(true, &no_directory).is_empty());
         std::fs::create_dir(format!("{}.new", copy.display())).unwrap();
         assert!(after(true, &not_kept).is_empty());
-        // A round without a channel has none to verify for and nothing to keep. Its program hears of the transaction.
+        // A round without a channel has none to verify for and nothing to keep. Its program hears of the transaction, and
+        // of what that pays the wallet.
         std::fs::remove_dir(format!("{}.new", copy.display())).unwrap();
         let heard = AtomicUsize::new(0);
         let program = Program(|stage| {
-            assert!(matches!(stage, Stage::Broadcasting { funding: None, .. }));
+            let Stage::Broadcasting {
+                funding: None,
+                kept,
+                ..
+            } = stage
+            else {
+                unreachable!()
+            };
+            assert_eq!(kept, Some(funding));
             heard.fetch_add(1, Ordering::SeqCst);
             Ok(())
         });
         let mut none = Opening::none(&wallet, &program);
         assert!(none.verify(&tx, &[]).is_err());
-        assert!(none.send(&tx, || Ok(())).is_ok());
+        assert!(none.send(&tx, Some(funding), || Ok(())).is_ok());
         assert_eq!(heard.load(Ordering::SeqCst), 1);
         assert_eq!(none.funded(), None);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
