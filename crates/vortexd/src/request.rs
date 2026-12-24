@@ -9,8 +9,9 @@ use vortex_ng_core::bitcoin::secp256k1::PublicKey;
 use vortex_ng_ln::funding::ChannelKind;
 use vortex_ng_round::round::channel_kind_name;
 
-/// How long before a request's deadline its round comes to no broadcast any more. Whoever asked takes an earlier state
-/// told after the deadline for the end of it: nothing went out, and nothing will.
+/// How long before a request's deadline its round comes to no broadcast any more: as long as the call that sends the
+/// transaction may take. Whoever asked takes an earlier state told after the deadline for the end of it: nothing went
+/// out, and nothing will.
 const BEFORE_DEADLINE: u64 = 60;
 
 /// The name a request goes by, chosen by whoever sends it: a UUID v4 in its usual lower-case form. It names a file
