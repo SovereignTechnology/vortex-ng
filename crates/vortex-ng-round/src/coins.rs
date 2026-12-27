@@ -260,6 +260,7 @@ mod tests {
 
     use super::*;
 
+    /// The first of BIP39's published test vectors.
     const WORDS: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
 
     /// A node that has this coin unspent, and no other.

@@ -100,7 +100,8 @@ one in another way. A transaction that went out after bipnip was told "not yet" 
   - What a mix is to sweep from a mixdepth is not held before its first round, nor what is to pay for a channel before
     the round that opens it. That round takes what is left there by then.
   - A round also leaves out every coin of its mixdepth that the Bitcoin node knows as spent, by whatever program.
-- **An address is written down before it is told**, and the same `intent_id` gets the same one again. A new one is not
+- **An address is written down before it is told**, and the same `intent_id` gets the same one again. No other one does,
+  even if the wallet's claims file, which counts them, was lost: the journal is asked as well. A new one is not
   given out while the Bitcoin node is still reading blocks, which may pay it. There are at most 20 new ones in any 24
   hours: a wallet restored from its words alone looks 25 unpaid ones ahead, so one day of a program that asks for one
   after another by mistake hides no coin from it.

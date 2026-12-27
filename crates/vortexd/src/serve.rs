@@ -269,7 +269,14 @@ fn address(desk: &Desk, id: &IntentId, pit: Pit) -> Result<String, String> {
     if let Some(known) = desk.journal.address(id, pit, unix_now())? {
         return Ok(known);
     }
-    let address = fresh(pit)?;
+    // The wallet's claims file says which ones were given out. If that was lost, or an older one was put back, the wallet
+    // makes some of them again, one after another. The journal still knows who was told them.
+    let address = loop {
+        let address = fresh(pit)?;
+        if !desk.journal.gave_out(&address) {
+            break address;
+        }
+    };
     desk.journal.issue(id, pit, &address, unix_now())?;
     Ok(address)
 }
@@ -623,6 +630,25 @@ mod tests {
         let told = Some(json!({"intent_id": MIX_ID, "address": address_of(Pit::Tr0)}));
         assert_eq!((one(), two()), (told.clone(), told));
         assert_eq!(made.load(Ordering::SeqCst), 2);
+        done(&wallet);
+    }
+
+    #[test]
+    fn no_two_requests_are_told_the_same_address() {
+        let wallet = wallet("twice");
+        let mut desk = desk(&wallet);
+        // The wallet makes one of them again.
+        let made = Mutex::new([Pit::Tr0, Pit::Tr0, Pit::Sw0].into_iter());
+        let again = move |_| Ok(address_of(made.lock().unwrap().next().unwrap()));
+        Arc::get_mut(&mut desk).unwrap().fresh_address = Mutex::new(Box::new(again));
+        for (id, told) in [
+            (MIX_ID.to_string(), Pit::Tr0),
+            (MIX_ID.replace("0b9d", "1b9d"), Pit::Sw0),
+        ] {
+            let request = json!({"type": "address", "version": 1, "intent_id": id, "pit": "tr0"});
+            let answer = ask(&desk, &request)().unwrap();
+            assert_eq!(answer["address"], address_of(told));
+        }
         done(&wallet);
     }
 

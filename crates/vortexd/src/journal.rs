@@ -788,6 +788,15 @@ impl Journal {
         Ok(None)
     }
 
+    /// Whether somebody was told `address`.
+    pub(crate) fn gave_out(&self, address: &str) -> bool {
+        let inner = self.inner();
+        inner
+            .addresses
+            .values()
+            .any(|known| known.address == address)
+    }
+
     /// Write down that `address` is the one for `id`, before anybody is told.
     pub(crate) fn issue(
         &self,

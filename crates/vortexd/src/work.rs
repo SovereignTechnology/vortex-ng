@@ -367,7 +367,7 @@ fn round_at(tip: u32) -> Round {
 
 /// What came of one look at a request that waits for a round.
 enum Step {
-    /// Its round ran, or it is known now where its coin is: there may be more to do at once.
+    /// Its round ran, or it is known now where its coin is, or a channel goes first: there may be more to do at once.
     Ran,
     /// Its round cannot start yet, for this reason.
     Waits(String),
@@ -409,6 +409,9 @@ fn one_step(
     let chain = chain?;
     let plan = plan(entry, manner, wallet).ok_or("it is not known where its coins are")?;
     let tip = chain.tip_height().map_err(|e| e.to_string())?;
+    if let Some(instead) = overtaken(journal, entry, manner.wait, unix_now()) {
+        return instead;
+    }
     journal.runs(id);
     journal.update(id, |entry| entry.round = Some(round_at(tip)))?;
     let running = Running {
@@ -420,6 +423,23 @@ fn one_step(
     coinjoin(&plan, session.file(), chain, &running).map_err(text)?;
     journal.ran();
     Ok(Step::Ran)
+}
+
+/// What happens instead of a mix's round, which gathers offers for `wait` seconds and could start at `now`. To find that
+/// out can have taken a while, and its time may be up since, or a channel may have been asked for.
+fn overtaken(
+    journal: &Journal,
+    entry: &Entry,
+    wait: u32,
+    now: u64,
+) -> Option<Result<Step, String>> {
+    if matches!(entry.intent, Intent::Open(_)) {
+        return None;
+    }
+    if mix::too_late(entry, wait, now) {
+        return Some(Err(mix::DEADLINE.into()));
+    }
+    journal.channel_waits().then_some(Ok(Step::Ran))
 }
 
 /// Change the request `id`. With its last word its coins are let go: whoever asked may ask for more as soon as they
@@ -830,11 +850,12 @@ impl<'a> Follower<'a> {
 #[cfg(test)]
 mod tests {
     use std::cell::{Cell, RefCell};
-    use std::io::Write;
-    use std::net::TcpListener;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
     use std::os::unix::fs::OpenOptionsExt;
     use std::sync::{Arc, mpsc};
 
+    use serde_json::{Value, json};
     use vortex_ng_cli::args::Args;
     use vortex_ng_cli::session;
     use vortex_ng_core::bitcoin::consensus::encode::serialize_hex;
@@ -1746,6 +1767,124 @@ mod tests {
         let _next = node.accept().unwrap();
         assert_eq!(journal.get(open().id()).unwrap().state, State::Failed);
         done(&wallet);
+    }
+
+    /// A Bitcoin node that has every coin it is asked for, six blocks deep, and does `first` before it says so.
+    fn rich_node(first: impl Fn() + Send + Sync + 'static) -> String {
+        let node = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", node.local_addr().unwrap());
+        let first = Arc::new(first);
+        std::thread::spawn(move || {
+            for stream in node.incoming() {
+                let first = Arc::clone(&first);
+                std::thread::spawn(move || answer_calls(stream.unwrap(), &*first));
+            }
+        });
+        url
+    }
+
+    fn answer_calls(stream: TcpStream, first: &dyn Fn()) {
+        let mut stream = BufReader::new(stream);
+        loop {
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                if stream.read_line(&mut line).unwrap_or(0) == 0 {
+                    return;
+                }
+                if line.trim().is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            let mut call = vec![0; length];
+            stream.read_exact(&mut call).unwrap();
+            let call: Value = serde_json::from_slice(&call).unwrap();
+            let result = match call["method"].as_str().unwrap() {
+                "getblockchaininfo" => {
+                    json!({"chain": "regtest", "blocks": 200, "headers": 200, "initialblockdownload": false})
+                }
+                "gettxout" => {
+                    first();
+                    json!({"value": 0.01, "confirmations": 6, "coinbase": false, "scriptPubKey": {"hex": "51"}})
+                }
+                _ => Value::Null,
+            };
+            let answer = json!({"id": call["id"], "result": result, "error": null}).to_string();
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                answer.len()
+            );
+            let whole = head + &answer;
+            if stream.get_mut().write_all(whole.as_bytes()).is_err() {
+                return;
+            }
+        }
+    }
+
+    #[test]
+    fn a_mix_starts_no_round_if_something_came_up_while_its_coin_was_looked_at() {
+        let channel_comes = |journal: &Journal, _: &IntentId| {
+            if journal.get(open().id()).is_some() {
+                // The test is over.
+                loop {
+                    std::thread::park();
+                }
+            }
+            journal.admit(open(), &limits(1, 9), ASKED).unwrap();
+        };
+        let time_runs_out = |journal: &Journal, id: &IntentId| {
+            while !mix::too_late(&journal.get(id).unwrap(), 15, unix_now()) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        type Meanwhile = fn(&Journal, &IntentId);
+        for (meanwhile, left, ends, why) in [
+            (channel_comes as Meanwhile, 24 * 3600, open(), "opens no channel"),
+            // A round needs 315 seconds here.
+            (time_runs_out, 318, rounds(remix_example()), mix::DEADLINE),
+        ] {
+            let wallet = wallet("overtaken");
+            let journal = Arc::new(Journal::open(&wallet).unwrap());
+            let id = rounds(remix_example()).id().clone();
+            let (its, mix_id) = (Arc::clone(&journal), id.clone());
+            let node = rich_node(move || meanwhile(&its, &mix_id));
+            let session = session(&wallet, &node);
+            let mut mix = remix_example();
+            mix["deadline_unix"] = (unix_now() + left).into();
+            let place = Place {
+                pit: Pit::Tr0,
+                mixdepth: 1,
+                coin: Some(mix["outpoint"].as_str().unwrap().parse().unwrap()),
+                rounds: 0,
+                next_unix: 0,
+            };
+            journal.admit(rounds(mix), &limits(1, 9), ASKED).unwrap();
+            journal.update(&id, |e| e.place = Some(place)).unwrap();
+            // It opens no channel any more, which is said without asking the node.
+            let none = limits(0, 9);
+            let (path, running) = (wallet.clone(), Arc::clone(&journal));
+            std::thread::spawn(move || {
+                run_rounds(&session, &running, &none, &manner(true), &path);
+            });
+            let by = Instant::now() + Duration::from_secs(30);
+            let over = || {
+                let entry = journal.get(ends.id());
+                entry.filter(|entry| entry.state == State::Failed)
+            };
+            while over().is_none() {
+                assert!(Instant::now() < by, "nothing came of it");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let reason = over().unwrap().reason.unwrap();
+            assert!(reason.contains(why), "{reason}");
+            assert!(journal.get(&id).unwrap().round.is_none(), "{why}");
+            done(&wallet);
+        }
     }
 
     #[test]
