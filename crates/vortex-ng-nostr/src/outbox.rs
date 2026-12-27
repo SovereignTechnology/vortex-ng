@@ -588,6 +588,7 @@ fn verdict(said: &Message) -> Option<(EventId, bool)> {
 mod tests {
     use std::collections::HashSet;
 
+    use futures::FutureExt;
     use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Kind};
     use tokio::net::{TcpListener, TcpStream};
     use tokio_tungstenite::WebSocketStream;
@@ -935,7 +936,7 @@ mod tests {
     async fn a_relay_is_not_connected_to_again_for_events_nobody_wants() {
         let relay = Relay::start().await;
         let outbox = outbox(&[], PATIENT);
-        let events: Vec<Event> = (0..3).map(event).collect();
+        let events: Vec<Event> = (0..10).map(event).collect();
         let given: Vec<Delivery> = events
             .iter()
             .map(|event| outbox.gives(&[&relay], std::slice::from_ref(event)))
@@ -960,7 +961,7 @@ mod tests {
         timeout(WAIT, over).await.expect("still connected to");
         assert!(tries <= 2, "{tries}");
         // One that comes later finds its way.
-        let late = event(3);
+        let late = event(10);
         let given = outbox.gives(&[&relay], std::slice::from_ref(&late));
         let mut conn = relay.accept().await;
         assert_eq!(conn.given().await, Some(late.id));
@@ -1004,7 +1005,8 @@ mod tests {
         let _filling = outbox.gives(&[&full], &fill);
         let next = event(1);
         let next = std::slice::from_ref(&next);
-        assert!(!outbox.gives(&[&full], next).taken().await);
+        let refused = outbox.gives(&[&full], next).taken().now_or_never();
+        assert_eq!(refused, Some(false), "it waits");
         let given = outbox.gives(&[&full, &live], next);
         let mut conn = live.accept().await;
         assert_eq!(conn.given().await, Some(next[0].id));
@@ -1098,6 +1100,40 @@ mod tests {
             }
         };
         timeout(WAIT, every_one).await.expect("some had no turn");
+    }
+
+    #[tokio::test]
+    async fn an_onion_that_failed_late_lets_the_others_go_first() {
+        // These are found, and their relays hang up after two and a half pauses.
+        let relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = relay.local_addr().unwrap().port();
+        let pause = Duration::from_millis(400);
+        tokio::spawn(async move {
+            while let Ok((conn, _)) = relay.accept().await {
+                tokio::spawn(async move {
+                    sleep(pause * 5 / 2).await;
+                    drop(conn);
+                });
+            }
+        });
+        let (names, urls): (Vec<_>, Vec<_>) =
+            (0..2 * MAX_ONIONS_SOUGHT).map(|n| onion(n, port)).unzip();
+        let here = std::net::Ipv4Addr::LOCALHOST.into();
+        let names = names.into_iter().map(|name| (name, here)).collect();
+        let proxy = AuthSocks::start_with_onions(names).await.unwrap();
+        let way = NickConnector::Socks(UpstreamSocks::isolated(proxy.addr()));
+        let mut outbox = Outbox::new(way, Vec::new()).sparing();
+        outbox.limits = Limits { pause, ..PATIENT };
+        let _sought = outbox.hand_over(&urls, &[event(0)], Instant::now() + 3 * WAIT);
+        let two_rounds = async {
+            while proxy.seen().len() < urls.len() {
+                sleep(Duration::from_millis(20)).await;
+            }
+        };
+        timeout(WAIT, two_rounds).await.expect("no second round");
+        let seen = proxy.seen().into_iter().take(urls.len());
+        let sought: HashSet<String> = seen.map(|(_, onion)| onion).collect();
+        assert_eq!(sought.len(), urls.len(), "some went twice before others");
     }
 
     #[tokio::test]
