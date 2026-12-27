@@ -112,9 +112,14 @@ impl RelativeFee {
             digits.parse().ok()?
         };
         let mut scale = i64::try_from(frac_part.len()).ok()? - i64::from(exponent);
-        while scale < 0 {
-            mantissa = mantissa.checked_mul(10)?;
-            scale += 1;
+        if mantissa == 0 {
+            // Zero stays zero under any exponent.
+            scale = scale.max(0);
+        } else if scale < 0 {
+            // Computed, not counted up to: the text can name an exponent of two billion.
+            let shift = u32::try_from(-scale).ok()?;
+            mantissa = mantissa.checked_mul(10u128.checked_pow(shift)?)?;
+            scale = 0;
         }
         let scale = u32::try_from(scale).ok().filter(|s| *s <= MAX_SCALE)?;
         Some(RelativeFee {
@@ -267,6 +272,23 @@ mod tests {
         ] {
             assert!(RelativeFee::parse(bad).is_none(), "{bad}");
         }
+    }
+
+    /// Zero is zero however large its exponent. Any other number that large, and more than [`MAX_SCALE`]
+    /// decimals even of zero, are refused. None may take longer for a larger exponent.
+    #[test]
+    fn relative_fee_parsing_with_extreme_exponents() {
+        for zero in ["0e2147483647", "0.0E2147483647", "0e5", "0E-8", "0"] {
+            let fee = RelativeFee::parse(zero).unwrap();
+            assert_eq!(fee.fee_for(1_000_000), Some(0), "{zero}");
+        }
+        let args = "0 50000 10000000 0 0e2147483647";
+        let offer = Offer::parse("sw0reloffer", args).unwrap();
+        assert_eq!(offer.fee_for(1_000_000), Some(0));
+        assert_eq!(offer.to_command(), format!("!sw0reloffer {args}"));
+        assert!(RelativeFee::parse("1e2147483647").is_none());
+        assert!(RelativeFee::parse("0e-31").is_none());
+        assert!(RelativeFee::parse("0e-2147483648").is_none());
     }
 
     #[test]

@@ -158,8 +158,9 @@ a day; one that goes away during a round can end it, and the mix with it.
 Commands on one wallet share <wallet>.claims: a coin held by a maker's round, a coinjoin or a pool is never put
 into another, and no address is handed out twice, so `maker` and `pool` can run on one wallet at once.
 
-node: --rpc-url <url> with --rpc-cookie-file <file>, or with --rpc-user <name> [--rpc-password-file <file>].
-A Bitcoin Core compatible node on the wallet's network. `orderbook` verifies fidelity bonds when given one.
+node: --rpc-url http://<host>:<port> with --rpc-cookie-file <file>, or with --rpc-user <name>
+[--rpc-password-file <file>]. A Bitcoin Core compatible node on the wallet's network, asked over plain HTTP only.
+`orderbook` verifies fidelity bonds when given one.
 
 lnd: --lnd-rest <host:port> --lnd-tls-cert <file> --lnd-macaroon <file>. The node's `tls.cert` is pinned. The
 macaroon must be in a file only you can read (mode 600): one that may sign can spend every coin of the node's

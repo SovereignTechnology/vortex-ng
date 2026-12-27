@@ -1110,6 +1110,7 @@ fn coinjoin_round(
         wait,
         fee_rate,
         max_maker_fee: args.sats("max-maker-fee").map_err(Failure::Usage)?,
+        max_cost: None,
         allow_bondless_fees: args.flag("allow-bondless-fees"),
         strict_routes: args.flag("strict-routes"),
         avoid_used: args.flag("avoid-used"),
@@ -1121,6 +1122,7 @@ fn coinjoin_round(
         source,
         pays,
         spends: from,
+        broadcast_by: None,
     };
 
     let file = wallet::open(&args)?;
@@ -1213,7 +1215,7 @@ pub(crate) fn mix(rest: &[String]) -> Result<(), Failure> {
     let file = wallet::open(&args)?;
     let network = file.network();
     meeting.allowed_on(network, Way::of(&args, Some(network))?.is_proxied())?;
-    let mut node = MixNode::new(|| node(&args, network))?;
+    let mut node = MixNode::new(network, || node(&args, network))?;
     let (pit, _) = wallet::pit(&args)?;
     let plan = MixPlan {
         wallet: args.required("wallet").map_err(Failure::Usage)?.into(),

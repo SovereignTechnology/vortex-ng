@@ -225,8 +225,10 @@ A maker's single nick, and the nick key its private lines carry, link its presen
 JoinMarket. A taker's nicks differ per channel, so they cannot be linked from one round to the next; within
 one round the makers can link them, since every one of them sees the round's commitment and transaction.
 
-`node` is `--rpc-url <url>` with `--rpc-cookie-file <file>` (or `--rpc-user <name>` and
-`--rpc-password-file <file>`): a Bitcoin Core compatible node on the wallet's network.
+`node` is `--rpc-url http://<host>:<port>` with `--rpc-cookie-file <file>` (or `--rpc-user <name>` and
+`--rpc-password-file <file>`): a Bitcoin Core compatible node on the wallet's network. It is asked over plain HTTP
+only, and its login does not go into the URL. A proxy in front of it has to say how long each answer is, and to leave
+the connection open after it.
 
 - The wallet file holds the seed words encrypted under a password (Argon2id, AES-256-GCM-SIV; the format is
   in `crates/vortex-ng-wallet/src/file.rs`). It is created with mode 0600 and never overwritten.
