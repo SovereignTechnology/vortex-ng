@@ -33,8 +33,9 @@ use crate::{text, warn};
 /// How often what is not over yet is looked after.
 const POLL: Duration = Duration::from_secs(10);
 /// Blocks before the round's start that are read too: a reorganised chain can put its transaction, or a conflict,
-/// lower than the tip was.
-const BLOCKS_BEFORE: u32 = 10;
+/// lower than the tip was. As many as a miner has to wait for its coins, since no deeper change of the chain is reckoned
+/// with there either.
+const BLOCKS_BEFORE: u32 = 100;
 /// How long the coins of an open request are held in `<wallet>.claims` at a time, in seconds: for as long as this
 /// daemon may be down, over a weekend, while other commands use the wallet.
 const HOLD: u64 = 3 * 24 * 3600;
@@ -589,6 +590,8 @@ pub(crate) struct Follower<'a> {
     journal: &'a Journal,
     wallet: PathBuf,
     scans: HashMap<Txid, Scan>,
+    /// The requests whose transaction this daemon has kept beside the wallet.
+    kept: HashSet<IntentId>,
     said: Said,
 }
 
@@ -602,6 +605,7 @@ impl<'a> Follower<'a> {
             journal,
             wallet: wallet.to_owned(),
             scans: HashMap::new(),
+            kept: HashSet::new(),
             said: Said::default(),
         }
     }
@@ -626,7 +630,9 @@ impl<'a> Follower<'a> {
             let sent = open.iter().filter_map(Entry::tx);
             let txids: HashSet<Txid> = sent.map(Transaction::compute_txid).collect();
             self.scans.retain(|txid, _| txids.contains(txid));
-            self.said.only(open.iter().map(|entry| entry.intent.id()));
+            let ids: HashSet<&IntentId> = open.iter().map(|entry| entry.intent.id()).collect();
+            self.kept.retain(|id| ids.contains(id));
+            self.said.only(ids.into_iter());
             if open.is_empty() {
                 self.journal.wait(seen, POLL);
             } else {
@@ -737,21 +743,24 @@ impl<'a> Follower<'a> {
             .scans
             .entry(paid.txid)
             .or_insert_with(|| Scan::new(tx, from_height));
-        // How deep the transaction has to be, and how deep one that conflicts with it. Only a channel's transaction is
-        // kept beside the wallet, and only a channel is there to be let go.
-        let (deep, conflict_deep, opens) = match &entry.intent {
-            Intent::Open(open) => (1, open.conflict_confirmations, true),
-            Intent::Mix(_) => (DEPTH, DEPTH, false),
+        // Whoever asked for a channel says how deep a transaction has to be for no other to take its place; for a mix it
+        // is as deep as makers want a coin. That goes for this one and for one that conflicts with it. Only a channel's
+        // transaction is kept beside the wallet, and only a channel is there to be let go.
+        let (deep, opens) = match &entry.intent {
+            Intent::Open(open) => (open.conflict_confirmations, true),
+            Intent::Mix(_) => (DEPTH, false),
         };
-        let send = || {
-            if nodes.knows(&paid).map_err(|e| node(&e))? {
-                return Ok(());
-            }
-            // The round may have stopped before it kept it. Without that file a person may take the channel for one to
-            // abandon.
-            if opens && !funding_copy(&self.wallet, &paid.txid).is_file() {
+        let mut send = || {
+            // The round may have stopped before it kept it, or before that was on the disk for sure: a file that is
+            // there proves nothing. Without it a person may take the channel for one to abandon. Whoever asked has the
+            // transaction too and may have sent it, so it is kept also when the node has it.
+            if opens && !self.kept.contains(id) {
                 keep_funding(&self.wallet, tx)
                     .map_err(|e| format!("{e}: it is not sent before"))?;
+                self.kept.insert(id.clone());
+            }
+            if nodes.knows(&paid).map_err(|e| node(&e))? {
+                return Ok(());
             }
             let sent = nodes.send(tx);
             sent.map(|_| ())
@@ -761,7 +770,7 @@ impl<'a> Follower<'a> {
             Ok(Fate::Confirmed { confirmations }) if confirmations >= deep => {
                 self.confirmed(entry, paid, now)
             }
-            Ok(Fate::Conflict { by, confirmations }) if confirmations >= conflict_deep => {
+            Ok(Fate::Conflict { by, confirmations }) if confirmations >= deep => {
                 if opens {
                     // First the channel, then the word: whoever asked may open another one as soon as it is given.
                     nodes.abandon_waiting(paid).map_err(|e| {
@@ -1308,7 +1317,17 @@ mod tests {
         open(&nodes, &[]);
         nodes.knows.set(Some(false));
         open(&nodes, &["sent"]);
+        // In a block, but not deep enough yet: that block can still go, and then it is sent again.
         nodes.chain.mine(vec![tx.clone()]);
+        nodes.chain.mine(vec![]);
+        open(&nodes, &[]);
+        nodes.chain.reorg(2);
+        nodes.knows.set(Some(false));
+        open(&nodes, &["sent"]);
+        nodes.chain.mine(vec![tx.clone()]);
+        nodes.chain.mine(vec![]);
+        open(&nodes, &[]);
+        nodes.chain.mine(vec![]);
         assert_eq!(look(&journal, &wallet, &nodes, ASKED), State::Confirmed);
         assert!(nodes.did().is_empty() && journal.to_follow().is_empty());
         done(&wallet);
@@ -1332,6 +1351,16 @@ mod tests {
         assert_eq!(follower.look_at(&entry, &nodes, ASKED), Ok(()));
         assert_eq!(nodes.did(), ["sent"]);
         assert!(copy.is_file());
+        // A file that is there may be one whose name never reached the disk. A daemon that has not kept it itself does
+        // so, also when somebody else has sent the transaction.
+        std::fs::write(&copy, "half").unwrap();
+        assert_eq!(follower.look_at(&entry, &nodes, ASKED), Ok(()));
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "half");
+        let mut next = Follower::new(&journal, &wallet);
+        assert_eq!(next.look_at(&entry, &nodes, ASKED), Ok(()));
+        let kept = std::fs::read_to_string(&copy).unwrap();
+        assert_eq!(kept.trim_end(), serialize_hex(&tx));
+        assert!(nodes.did().is_empty());
         done(&wallet);
     }
 
@@ -1826,11 +1855,11 @@ mod tests {
     #[test]
     fn it_is_found_though_a_reorganisation_put_it_below_the_tip_it_started_at() {
         let nodes = Fake::new();
-        for _ in 0..12 {
+        for _ in 0..102 {
             nodes.chain.mine(vec![]);
         }
         let round = round_at(nodes.tip().unwrap());
-        nodes.chain.reorg(9);
+        nodes.chain.reorg(99);
         nodes.chain.mine(vec![ours()]);
         let fate = Scan::new(&ours(), round.from_height).look(&nodes);
         assert_eq!(fate.unwrap(), Fate::Confirmed { confirmations: 1 });

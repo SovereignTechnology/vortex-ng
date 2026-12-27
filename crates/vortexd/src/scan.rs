@@ -76,19 +76,17 @@ impl Scan {
     /// Read what is new in the chain.
     pub(crate) fn look(&mut self, chain: &impl Blocks) -> Result<Fate, ChainError> {
         for _ in 0..TRIES {
-            let tip = chain.tip()?;
             // The blocks read that are no longer in the chain.
-            while let Some(last) = self.read.last() {
-                let height = self.next() - 1;
-                if height <= tip && chain.hash(height)? == *last {
-                    break;
-                }
+            while !self.stands(chain)? {
                 self.read.pop();
+                let height = self.next();
                 if self.found.is_some_and(|(at, _)| at >= height) {
                     self.found = None;
                 }
             }
-            if self.read_to(tip, chain)? {
+            let tip = chain.tip()?;
+            // The node also gives a block that has left the chain since its hash was asked for.
+            if self.read_to(tip, chain)? && self.stands(chain)? {
                 let deep = |at: u32| tip.saturating_sub(at).saturating_add(1);
                 return Ok(match self.found {
                     None => Fate::Open,
@@ -104,6 +102,15 @@ impl Scan {
         }
         // The next look goes on from here.
         Ok(Fate::Open)
+    }
+
+    /// Whether the last block read is in the chain, and so all of them.
+    fn stands(&self, chain: &impl Blocks) -> Result<bool, ChainError> {
+        let Some(last) = self.read.last() else {
+            return Ok(true);
+        };
+        let height = self.next() - 1;
+        Ok(height <= chain.tip()? && chain.hash(height)? == *last)
     }
 
     /// Read the blocks up to `tip`; `false` when one does not follow the one before it: the chain has changed.
@@ -188,6 +195,8 @@ pub(crate) mod tests {
     /// A chain made of blocks that follow each other.
     pub(crate) struct Chain {
         pub(crate) blocks: RefCell<Vec<Block>>,
+        /// Those that left it. A node still gives them to whoever names one.
+        gone: RefCell<Vec<Block>>,
         made: Cell<u32>,
         pub(crate) asked: Cell<usize>,
     }
@@ -196,6 +205,7 @@ pub(crate) mod tests {
         pub(crate) fn new() -> Chain {
             Chain {
                 blocks: RefCell::new(vec![genesis_block(Network::Regtest)]),
+                gone: RefCell::new(Vec::new()),
                 made: Cell::new(0),
                 asked: Cell::new(0),
             }
@@ -213,7 +223,7 @@ pub(crate) mod tests {
         pub(crate) fn reorg(&self, count: usize) {
             let mut blocks = self.blocks.borrow_mut();
             let left = blocks.len() - count;
-            blocks.truncate(left);
+            self.gone.borrow_mut().extend(blocks.drain(left..));
         }
     }
 
@@ -231,8 +241,11 @@ pub(crate) mod tests {
         }
         fn block(&self, hash: &BlockHash) -> Result<Block, ChainError> {
             self.asked.set(self.asked.get() + 1);
-            let blocks = self.blocks.borrow();
-            let block = blocks.iter().find(|b| b.block_hash() == *hash);
+            let (blocks, gone) = (self.blocks.borrow(), self.gone.borrow());
+            let block = blocks
+                .iter()
+                .chain(gone.iter())
+                .find(|b| b.block_hash() == *hash);
             block.cloned().ok_or(ChainError::Rpc {
                 code: -5,
                 message: "Block not found".into(),
@@ -321,6 +334,25 @@ pub(crate) mod tests {
         };
         let confirmed = Fate::Confirmed { confirmations: 2 };
         assert_eq!(scan.look(&changing).unwrap(), confirmed);
+        assert!(changing.change.take().is_none());
+    }
+
+    #[test]
+    fn a_block_that_leaves_the_chain_while_it_is_read_does_not_count() {
+        let chain = Chain::new();
+        chain.mine(vec![tx(&[7, 2], 5)]);
+        // Its hash was asked for, and another block has its place when it is read.
+        let change = |chain: &Chain| {
+            chain.reorg(1);
+            chain.mine(vec![]);
+        };
+        let changing = Changing {
+            chain: &chain,
+            at: 1,
+            change: Cell::new(Some(&change)),
+        };
+        let mut scan = Scan::new(&tx(&[1, 2], 1_000), 1);
+        assert_eq!(scan.look(&changing).unwrap(), Fate::Open);
         assert!(changing.change.take().is_none());
     }
 

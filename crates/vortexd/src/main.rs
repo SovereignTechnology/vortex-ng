@@ -205,6 +205,7 @@ fn run(given: &[String]) -> Result<(), Failure> {
             manner,
             wallet,
             fresh_address: Mutex::new(Box::new(move |pit| work::fresh_address(&session, pit))),
+            undecided: Arc::default(),
         }),
     );
     Ok(())

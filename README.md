@@ -447,9 +447,10 @@ vortexd --socket <path> --wallet <file> where node lnd
   looks 25 addresses past the last one that was paid, so ask for no more than you use.
 - **It can be stopped or killed at any moment.** What it has been asked to do is in `<wallet>.intents/`, one file each,
   and the next start goes by them: it lets go of every channel whose transaction never went out, and sends every
-  transaction that may be out, until it confirms or another one has taken one of its inputs for good. A mix goes on with
-  its next round, but has failed if it was stopped in the middle of one, before that had a transaction. A
-  `<wallet>.funding-<txid>.hex` may go once its channel is open.
+  transaction that may be out, until it has the number of confirmations that the request gives as
+  `conflict_confirmations`, or another one that spends one of its inputs has. For a mix that number is five. A mix goes
+  on with its next round, but has failed if it was stopped in the middle of one, before that had a transaction. A
+  `<wallet>.funding-<txid>.hex` may go once its request's file says `confirmed`.
 - **Never delete one of the files in `<wallet>.intents/`, nor put back an older one.** If the log says that a request's
   file is older than what happened, there was a transaction that the file does not have. Nobody is told a state of that
   request then, and no round starts. Stop the daemon and put the newest file back. If there is none, write the
