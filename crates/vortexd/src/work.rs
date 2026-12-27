@@ -1448,10 +1448,16 @@ mod tests {
         maker.release_all().unwrap();
         assert_eq!(held(&wallet), spent());
         journal.ran();
-        // They are let go with the last word, and whoever was slower than that does not hold them again.
-        let open = journal.at_stake();
+        // One block is not the last word yet.
         let nodes = Fake::new();
         nodes.chain.mine(vec![tx]);
+        assert_eq!(look(&journal, &wallet, &nodes, ASKED), State::Broadcast);
+        keeper.look();
+        assert_eq!(held(&wallet), spent());
+        // They are let go with it, and whoever was slower than that does not hold them again.
+        let open = journal.at_stake();
+        nodes.chain.mine(vec![]);
+        nodes.chain.mine(vec![]);
         assert_eq!(look(&journal, &wallet, &nodes, ASKED), State::Confirmed);
         assert!(held(&wallet).is_empty());
         keeper.hold(&open);
@@ -1505,6 +1511,8 @@ mod tests {
         std::fs::create_dir(&in_the_way).unwrap();
         let nodes = Fake::new();
         nodes.chain.mine(vec![tx]);
+        nodes.chain.mine(vec![]);
+        nodes.chain.mine(vec![]);
         assert_eq!(look(&journal, &wallet, &nodes, ASKED), State::Confirmed);
         keeper.look();
         assert_eq!(held(&wallet), spent());
