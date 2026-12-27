@@ -620,7 +620,7 @@ mod tests {
 
     use futures::FutureExt;
     use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Kind};
-    use tokio::net::{TcpListener, TcpStream};
+    use tokio::net::{TcpListener, TcpSocket, TcpStream};
     use tokio_tungstenite::WebSocketStream;
 
     use super::*;
@@ -647,7 +647,11 @@ mod tests {
 
     impl Relay {
         async fn start() -> Relay {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let socket = TcpSocket::new_v4().unwrap();
+            // Little is on its way to a relay that does not read, so a large event holds up its sender.
+            socket.set_recv_buffer_size(64 * 1024).unwrap();
+            socket.bind(([127, 0, 0, 1], 0).into()).unwrap();
+            let listener = socket.listen(1024).unwrap();
             let addr = listener.local_addr().unwrap();
             let url = RelayUrl::parse(&format!("ws://{addr}")).unwrap();
             Relay { listener, url }
