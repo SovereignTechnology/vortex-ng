@@ -160,8 +160,46 @@ impl Accepted {
             }
         }
         // Only ASCII comes out of the box an `!ioauth` is in.
-        if text.is_ascii() && Ioauth::parse(text).is_some() {
+        if text.is_ascii()
+            && let Some(parsed) = Ioauth::parse(text)
+        {
             self.ioauths += 1;
+
+            let fields: Vec<_> = text.split(' ').collect();
+            let [utxos, auth, cj, change, signature, hold @ ..] = fields.as_slice() else {
+                panic!("missing !ioauth fields: {text:?}");
+            };
+            let expected_utxos: Vec<_> = utxos
+                .split(',')
+                .map(|utxo| {
+                    // The optional script and height aren't part of the outpoint.
+                    let mut parts = utxo.split(':');
+                    OutPoint {
+                        txid: parts.next().unwrap().parse().unwrap(),
+                        vout: parts.next().unwrap().parse().unwrap(),
+                    }
+                })
+                .collect();
+            let (key, cosigner) = auth.split_at(66);
+            assert_eq!(parsed.utxos, expected_utxos, "{text:?}");
+            assert_eq!(
+                parsed.auth_pubkey,
+                key.parse::<PublicKey>().unwrap(),
+                "{text:?}"
+            );
+            assert_eq!(
+                parsed.auth_cosigner,
+                (!cosigner.is_empty()).then(|| cosigner.parse().unwrap()),
+                "{text:?}"
+            );
+            assert_eq!(parsed.cj_address, *cj, "{text:?}");
+            assert_eq!(parsed.change_address, *change, "{text:?}");
+            assert_eq!(parsed.btc_signature, *signature, "{text:?}");
+            assert_eq!(
+                parsed.hold_seconds,
+                hold.first().map(|value| value.parse().unwrap()),
+                "{text:?}"
+            );
         }
         if let Ok(coin) = parse_utxo(text) {
             assert_eq!(parse_utxo(&coin.to_string()), Ok(coin));
