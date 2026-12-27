@@ -68,6 +68,9 @@ one in another way. A transaction that went out after bipnip was told "not yet" 
 - **A state is told only when it is true of the disk**: `broadcast` before the call that sends, since from there on the
   answer is unknown; `failed` and `conflicted` after the channel is gone, since whoever asked may open another one the
   moment it reads them.
+- **That a transaction is given up is written down before its channel is let go.** From then on it is never sent again,
+  not by the next start either, even if the other transaction that took its place has left the chain by then: LND may
+  have let go of the channel already, and what the transaction pays would be lost.
 - **A mix is rounds in a row, and each spends what the one before it paid this wallet, and nothing else.** The first
   sweeps the mixdepth it is given, or spends the one coin a `RemixIntent` names; from there on the journal says where
   the coin is, how many rounds are behind it, and when the next one may start. That time is drawn once and written
@@ -130,6 +133,8 @@ Some things the contract left open are settled here, and bipnip's copy is to say
   has no `intent_id` if none could be read, or if a request of a kind that has no states is wrong in itself. For an
   `Address` it is the only answer besides the address. A request that is refused while another connection's is still
   being read gets one too, since that may be the same request, sent before and given up on: whoever asked asks again.
+  Whoever sends a request again while an earlier connection still waits for its answer goes by the answer on the later
+  one: `failed` on the earlier one does not speak for that.
 - **`confirmed` comes at the depth at which a conflict ends the request**: `conflict_confirmations`, or five blocks for a
   mix. Until then the daemon goes on: if the block goes, it sends the transaction again, and it holds the coins all the
   while.

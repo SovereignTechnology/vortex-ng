@@ -147,6 +147,9 @@ pub(crate) struct Entry {
     /// It was told at the end of its time that nothing had gone out. Whoever asked relies on it that nothing will, so
     /// nothing does, whatever the clock says later: it may be set back, or be behind after a restart.
     pub(crate) late: bool,
+    /// Another transaction took the place of its own, as deep as the request asks for. That is written here before the
+    /// channel is let go, and from then on its own is never sent again, whatever becomes of the other one.
+    pub(crate) given_up: bool,
     /// Why it failed or was given up; before that, why its round stopped.
     pub(crate) reason: Option<String>,
 }
@@ -173,6 +176,7 @@ impl Entry {
             round: None,
             place,
             late: false,
+            given_up: false,
             reason: None,
         }
     }
@@ -298,6 +302,7 @@ impl Entry {
             "received_unix": self.received_unix,
             "state": self.state.name(),
             "late": self.late,
+            "given_up": self.given_up,
             "reason": self.reason,
         });
         let tx = |round: &Round| round.tx.as_ref().map(serialize_hex);
@@ -366,6 +371,7 @@ impl Entry {
             round,
             place,
             late: fields.truth("late")?,
+            given_up: fields.truth("given_up")?,
             reason,
         };
         fields.end()?;
@@ -378,35 +384,41 @@ impl Entry {
     /// What must have happened by its state has, or the request would be run again, or followed by nobody.
     fn is_sound(&self) -> bool {
         let has_tx = self.tx().is_some();
-        match &self.intent {
-            Intent::Open(_) => match self.state {
-                State::Accepted | State::Failed => !has_tx,
-                State::PendingChannel => self.funding().is_some() && !has_tx,
-                State::Broadcast | State::Confirmed | State::Conflicted => has_tx,
-                State::Done => false,
-            },
-            Intent::Mix(mix) => {
-                let (rounds, coin) = self.place.map_or((0, None), |p| (p.rounds, p.coin));
-                let placed = match &self.place {
-                    Some(place) => place.follows_from(&mix.origin),
-                    // Only one that starts from a coin has to find out where that is, before its first round.
-                    None => matches!(mix.origin, Origin::Coin(_)) && self.round.is_none(),
-                };
-                placed
-                    && match self.state {
-                        State::Accepted => !has_tx && rounds == 0,
-                        State::Broadcast | State::Conflicted => has_tx && rounds < mix.rounds,
-                        State::Confirmed => {
-                            !has_tx && coin.is_some() && (1..mix.rounds).contains(&rounds)
+        let given_up = match self.state {
+            State::Broadcast => true,
+            State::Conflicted => self.given_up,
+            _ => !self.given_up,
+        };
+        given_up
+            && match &self.intent {
+                Intent::Open(_) => match self.state {
+                    State::Accepted | State::Failed => !has_tx,
+                    State::PendingChannel => self.funding().is_some() && !has_tx,
+                    State::Broadcast | State::Confirmed | State::Conflicted => has_tx,
+                    State::Done => false,
+                },
+                Intent::Mix(mix) => {
+                    let (rounds, coin) = self.place.map_or((0, None), |p| (p.rounds, p.coin));
+                    let placed = match &self.place {
+                        Some(place) => place.follows_from(&mix.origin),
+                        // Only one that starts from a coin has to find out where that is, before its first round.
+                        None => matches!(mix.origin, Origin::Coin(_)) && self.round.is_none(),
+                    };
+                    placed
+                        && match self.state {
+                            State::Accepted => !has_tx && rounds == 0,
+                            State::Broadcast | State::Conflicted => has_tx && rounds < mix.rounds,
+                            State::Confirmed => {
+                                !has_tx && coin.is_some() && (1..mix.rounds).contains(&rounds)
+                            }
+                            State::Done => {
+                                self.round.is_none() && coin.is_some() && rounds == mix.rounds
+                            }
+                            State::Failed => !has_tx && rounds < mix.rounds,
+                            State::PendingChannel => false,
                         }
-                        State::Done => {
-                            self.round.is_none() && coin.is_some() && rounds == mix.rounds
-                        }
-                        State::Failed => !has_tx && rounds < mix.rounds,
-                        State::PendingChannel => false,
-                    }
+                }
             }
-        }
     }
 }
 
@@ -1195,8 +1207,9 @@ pub(crate) mod tests {
         // Each may tell of a channel, or of a transaction that is out: what is missing must not read as "that did not
         // happen", nor may a request be followed by nobody.
         type Damage = fn(&mut Value);
-        let always: [Damage; 7] = [
+        let always: [Damage; 8] = [
             |v| lose(v, "late"),
+            |v| lose(v, "given_up"),
             |v| lose(&mut v["round"], "asked"),
             |v| lose(&mut v["round"], "tx"),
             |v| lose(v, "round"),
@@ -1212,7 +1225,12 @@ pub(crate) mod tests {
         does_not_start(&wallet, &id, &pending, |v| {
             v["round"]["asked"] = Value::Null;
         });
-        let once_sent: [Damage; 6] = [
+        for whole in [&asked, &pending] {
+            does_not_start(&wallet, &id, whole, |v| v["given_up"] = true.into());
+        }
+        let once_sent: [Damage; 7] = [
+            // Its channel may still be there.
+            |v| v["state"] = "conflicted".into(),
             |v| v["round"] = Value::Null,
             |v| v["round"]["tx"] = Value::Null,
             |v| v["round"]["tx"] = serialize_hex(&tx(&[2], 7)).into(),
@@ -1443,6 +1461,7 @@ pub(crate) mod tests {
                 e.round.as_mut().unwrap().tx = Some(tx(&[1], 7));
                 e.state = State::Broadcast;
             }),
+            Box::new(|e| e.given_up = true),
             Box::new(|e| {
                 e.state = State::Conflicted;
                 e.reason = Some("a \"reason\"\nof two lines".into());
@@ -1461,6 +1480,8 @@ pub(crate) mod tests {
                 |v| v["state"] = "failed".into(),
                 |v| v["state"] = "pending_channel".into(),
                 |v| v["state"] = "done".into(),
+                |v| v["state"] = "confirmed".into(),
+                |v| v["given_up"] = false.into(),
                 |v| v["version"] = 2.into(),
                 |v| *v = json!({}),
             ],

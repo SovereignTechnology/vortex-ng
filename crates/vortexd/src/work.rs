@@ -759,10 +759,6 @@ impl<'a> Follower<'a> {
         now: u64,
     ) -> Result<(), String> {
         let id = entry.intent.id();
-        let scan = self
-            .scans
-            .entry(paid.txid)
-            .or_insert_with(|| Scan::new(tx, from_height));
         // Whoever asked for a channel says how deep a transaction has to be for no other to take its place; for a mix it
         // is as deep as makers want a coin. That goes for this one and for one that conflicts with it. Only a channel's
         // transaction is kept beside the wallet, and only a channel is there to be let go.
@@ -770,15 +766,29 @@ impl<'a> Follower<'a> {
             Intent::Open(open) => (open.conflict_confirmations, true),
             Intent::Mix(_) => (DEPTH, false),
         };
-        let mut send = || {
-            // The round may have stopped before it kept it, or before that was on the disk for sure: a file that is
-            // there proves nothing. Without it a person may take the channel for one to abandon. Whoever asked has the
-            // transaction too and may have sent it, so it is kept also when the node has it.
-            if opens && !self.kept.contains(id) {
-                keep_funding(&self.wallet, tx)
-                    .map_err(|e| format!("{e}: it is not sent before"))?;
+        // The round may have stopped before it kept it, or before that was on the disk for sure: a file that is there
+        // proves nothing. Without it a person may take the channel for one to abandon. Whoever asked has the transaction
+        // too and may have sent it, so it is kept wherever that is by now.
+        let kept = if !opens || self.kept.contains(id) {
+            Ok(())
+        } else {
+            keep_funding(&self.wallet, tx).map(|_| {
                 self.kept.insert(id.clone());
-            }
+            })
+        };
+        if entry.given_up {
+            return self.give_up(entry, paid, nodes);
+        }
+        let scan = self
+            .scans
+            .entry(paid.txid)
+            .or_insert_with(|| Scan::new(tx, from_height));
+        let send = || {
+            kept.clone()
+                .map_err(|e| format!("{e}: it is not sent before"))?;
+            // If it could not be written for sure that it is given up, the disk may say so, and the next start would let
+            // the channel go.
+            self.journal.settle(id)?;
             if nodes.knows(&paid).map_err(|e| node(&e))? {
                 return Ok(());
             }
@@ -788,25 +798,26 @@ impl<'a> Follower<'a> {
         };
         match scan.look(nodes) {
             Ok(Fate::Confirmed { confirmations }) if confirmations >= deep => {
+                // The channel is funded. Nobody waits for the copy any more.
+                if let Err(e) = kept {
+                    warn(format_args!("{id}: {e}"));
+                }
                 self.confirmed(entry, paid, now)
             }
             Ok(Fate::Conflict { by, confirmations }) if confirmations >= deep => {
-                if opens {
-                    // First the channel, then the word: whoever asked may open another one as soon as it is given.
-                    nodes.abandon_waiting(paid).map_err(|e| {
-                        format!("the pending channel {paid} is still to be abandoned: {e}")
-                    })?;
-                }
-                change(self.journal, &self.wallet, id, |entry| {
-                    entry.state = State::Conflicted;
+                // First the disk, then the channel. If the daemon stopped in between and the conflict left the chain,
+                // the next start would send the transaction for a channel that is gone.
+                self.journal.update(id, |entry| {
+                    entry.given_up = true;
                     entry.reason = Some(format!(
                         "{by} spends one of the inputs of {}, {confirmations} confirmation(s) deep",
                         paid.txid
                     ));
-                })
+                })?;
+                self.give_up(entry, paid, nodes)
             }
             // Not deep enough: either may still be the one that stays.
-            Ok(Fate::Confirmed { .. } | Fate::Conflict { .. }) => Ok(()),
+            Ok(Fate::Confirmed { .. } | Fate::Conflict { .. }) => kept,
             Ok(Fate::Open) => send(),
             // The node answers, but does not have every block (it may have pruned some). Whether the transaction is in
             // one of those stays open, so it is sent all the same.
@@ -816,6 +827,20 @@ impl<'a> Follower<'a> {
             }),
             Err(e) => Err(node(&e)),
         }
+    }
+
+    /// The transaction of `entry`'s round is given up, and the disk says so: let go of the channel it was to fund with
+    /// `paid`, if it was to fund one, and tell.
+    fn give_up(&self, entry: &Entry, paid: OutPoint, nodes: &impl Nodes) -> Result<(), String> {
+        if matches!(entry.intent, Intent::Open(_)) {
+            // First the channel, then the word: whoever asked may open another one as soon as it is given.
+            nodes
+                .abandon_waiting(paid)
+                .map_err(|e| format!("the pending channel {paid} is still to be abandoned: {e}"))?;
+        }
+        change(self.journal, &self.wallet, entry.intent.id(), |entry| {
+            entry.state = State::Conflicted
+        })
     }
 
     /// The transaction of `entry`'s round is deep enough: a channel's request is over, and a mix goes on from `paid`.
@@ -1352,6 +1377,69 @@ mod tests {
         assert_eq!(look(&journal, &wallet, &nodes, ASKED), State::Confirmed);
         assert!(nodes.did().is_empty() && journal.to_follow().is_empty());
         done(&wallet);
+    }
+
+    #[test]
+    fn what_was_given_up_is_never_sent_again() {
+        let wallet = wallet("given_up");
+        let journal = stopped_after(&wallet, &all(&ours()));
+        let nodes = Fake::new();
+        let conflict = || {
+            nodes.chain.mine(vec![crate::scan::tests::tx(&[2, 9], 1)]);
+            nodes.chain.mine(vec![]);
+            nodes.chain.mine(vec![]);
+        };
+        conflict();
+        // The disk may have it by now, or not. The channel stays until that is known, and nothing is sent.
+        let stuck = Stuck::new(&wallet, &intent().id);
+        assert_eq!(look(&journal, &wallet, &nodes, ASKED), State::Broadcast);
+        nodes.chain.reorg(3);
+        assert_eq!(look(&journal, &wallet, &nodes, ASKED), State::Broadcast);
+        assert!(nodes.did().is_empty());
+        drop(stuck);
+        // The daemon is stopped before it knows whether the channel is gone, and then the conflict is.
+        conflict();
+        nodes.waits.set(None);
+        assert_eq!(look(&journal, &wallet, &nodes, ASKED), State::Broadcast);
+        drop(journal);
+        nodes.chain.reorg(3);
+        let journal = Journal::open(&wallet).unwrap();
+        assert_eq!(look(&journal, &wallet, &nodes, ASKED), State::Broadcast);
+        nodes.waits.set(Some(false));
+        assert_eq!(look(&journal, &wallet, &nodes, ASKED), State::Conflicted);
+        assert!(nodes.did().is_empty());
+        let line = told(&journal, &intent().id).0;
+        assert!(
+            line["reason"]
+                .as_str()
+                .unwrap()
+                .contains("3 confirmation(s) deep")
+        );
+        done(&wallet);
+    }
+
+    #[test]
+    fn a_transaction_that_is_in_the_chain_already_is_kept_too_if_it_can_be() {
+        for can in [true, false] {
+            let wallet = wallet("mined");
+            let tx = ours();
+            let journal = stopped_after(&wallet, &all(&tx));
+            let copy = funding_copy(&wallet, &tx.compute_txid());
+            let in_the_way = PathBuf::from(format!("{}.new", copy.display()));
+            if !can {
+                std::fs::create_dir(&in_the_way).unwrap();
+            }
+            let nodes = Fake::new();
+            nodes.chain.mine(vec![tx]);
+            nodes.chain.mine(vec![]);
+            nodes.chain.mine(vec![]);
+            assert_eq!(look(&journal, &wallet, &nodes, ASKED), State::Confirmed);
+            assert_eq!(copy.is_file(), can);
+            if !can {
+                std::fs::remove_dir(&in_the_way).unwrap();
+            }
+            done(&wallet);
+        }
     }
 
     #[test]
