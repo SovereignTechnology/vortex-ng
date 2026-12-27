@@ -1463,8 +1463,8 @@ mod tests {
         let us = pool.public_key();
         let requests = pool.subscribe_direct().await.unwrap();
         pool.subscribe_channel().await.unwrap();
-        // Two of these fit. None is read before the pool says something.
-        let large = "x".repeat(40 << 10);
+        // Two of these fit, and nothing beside them. None is read before the pool says something.
+        let large = "x".repeat(48_900);
         let stranger = connect(Keys::generate(), &url).await;
         for _ in 0..4 {
             stranger.send(&us, &large).await.unwrap();

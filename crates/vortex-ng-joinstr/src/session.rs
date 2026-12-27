@@ -1846,6 +1846,9 @@ mod tests {
         };
         // Another one is not.
         assert_eq!(showing(1, previous(2)).previous, None);
+        let mut alike = previous(1);
+        alike.lock_time = bitcoin::absolute::LockTime::from_consensus(1);
+        assert_eq!(showing(1, alike).previous, None);
         let mut peers: Vec<Peer> = (1..=2).map(|i| showing(i, previous(i))).collect();
         let mut signed = Vec::new();
         for recovering in [false, true] {
@@ -2153,6 +2156,7 @@ mod tests {
         let coins = &finished[0].as_ref().expect("a transaction").coins;
         assert_eq!(coins.len(), 3);
         assert!(coins.contains(one.our_coin()));
+        assert_eq!(one.registered_coins()[0], *one.our_coin());
     }
 
     #[test]

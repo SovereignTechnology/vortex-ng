@@ -1058,7 +1058,7 @@ mod tests {
                 asked: Arc::clone(&asked),
                 open: Arc::clone(&open),
             };
-            node.restart("first");
+            node.restart();
             let cookie = node.cookie();
             std::thread::spawn(move || {
                 for stream in listener.incoming() {
@@ -1127,9 +1127,10 @@ mod tests {
             self.dir.join(".cookie")
         }
 
-        /// From here on it takes another password only. Whoever was connected is cut off.
-        fn restart(&self, password: &str) {
-            std::fs::write(self.cookie(), format!("__cookie__:{password}")).unwrap();
+        /// From here on it takes a new password only, as Bitcoin Core does. Whoever was connected is cut off.
+        fn restart(&self) {
+            let login = format!("__cookie__:{:016x}", random_u64());
+            std::fs::write(self.cookie(), login).unwrap();
             for stream in self.open.lock().unwrap().drain(..) {
                 let _ = stream.shutdown(Shutdown::Both);
             }
@@ -1201,7 +1202,7 @@ mod tests {
         let coin = OutPoint::new(Txid::all_zeros(), 0);
         assert_eq!(node.utxo(&coin), Ok(None));
         assert_eq!(fake.asked(), [COIN]);
-        fake.restart("second");
+        fake.restart();
         for asked in [vec!["refused", COIN], vec![COIN]] {
             assert_eq!(node.utxo(&coin), Ok(None));
             assert_eq!(fake.asked(), asked);
@@ -1209,7 +1210,7 @@ mod tests {
         // One that is not back yet is not waited for here: the round goes on, and asks again.
         std::fs::remove_file(fake.cookie()).unwrap();
         assert!(node.utxo(&coin).unwrap_err().contains("unreachable"));
-        fake.restart("third");
+        fake.restart();
         assert_eq!(node.utxo(&coin), Ok(None));
         // A password typed at the start is not asked for again.
         let given = ["--rpc-url", &fake.url, "--rpc-user", "me"].map(String::from);
@@ -1349,9 +1350,9 @@ mod tests {
             (0, vec!["refused"]),
             (60, vec!["refused", COIN, TEST, SEND]),
         ] {
-            fake.restart(&format!("before {held}"));
+            fake.restart();
             let mut node = round_node(&args);
-            fake.restart(&format!("after {held}"));
+            fake.restart();
             let done = node.publish(&finished, &our_coin, unix_now() + held);
             assert_eq!(fake.asked(), asked);
             assert_eq!(done.is_ok(), held > 0);
