@@ -314,7 +314,7 @@ async fn admission(
 /// Answer the join requests of the pool we host, one after another: with the credentials, or, in an aut-ct pool, with
 /// a `reject` when the proof is missing, does not verify, or reuses a key image. This runs beside the round and not in
 /// it: a proof takes seconds to verify, anybody can send one, and the pool's own messages must not wait for that. It
-/// never ends by itself.
+/// never ends by itself. When it is dropped, credentials that are still on their way go no further.
 ///
 /// Nobody is let in without a place that is free ([`until_free`]). If all who ask were, there would soon be more
 /// outputs than places, and the round would be over ([`Peer::has_surplus`]). `came` is how many outputs of the others
@@ -380,11 +380,13 @@ async fn keep_the_door(
                         }
                         tokio::time::sleep(wait).await;
                     }
-                    if !host.pool.open_at(now()) {
+                    let left = u64::try_from(host.pool.timeout - now()).unwrap_or(0);
+                    if left == 0 {
                         continue;
                     }
                     admitted.push((joiner.clone(), Instant::now()));
-                    answers.admit(&joiner, &host.pool.credentials(host.key))
+                    let credentials = host.pool.credentials(host.key);
+                    answers.admit(&joiner, &credentials, Duration::from_secs(left))
                 }
                 // Takes no place from those with a proof: anybody can send a request without one.
                 Err(reason) => {
@@ -442,25 +444,25 @@ fn false_coins(chain: &impl ChainLookup, coins: &[Coin]) -> Result<Vec<Coin>, St
     Ok(found)
 }
 
-/// What stands in the way of returning a transaction that spends `coins` and pays us at `ours`: nothing when `chain`
-/// has every coin as it was registered, or already has the transaction (our output is there); else the coins it does
-/// not have.
+/// What stands in the way of returning the transaction of `finished`: nothing when `chain` has every coin it spends as
+/// it was registered, or already has the transaction ([`Finished::is_out`]); else the coins it does not have.
 ///
 /// The coins are asked first and the transaction second, and the order matters. Every peer finishes the round
 /// at the same moment, and any of them may broadcast it. Asked the other way round, a peer finds the
 /// transaction absent, a second peer broadcasts it, and the peer then finds its coins spent and fails a round
 /// that is done. Asked in this order, a coin that is seen spent was spent by something that was already on the
 /// node, and the transaction is looked for after that: if it is ours, it is there.
-fn coins_in_the_way(
-    chain: &impl ChainLookup,
-    ours: &OutPoint,
-    coins: &[Coin],
-) -> Result<Vec<Coin>, String> {
-    let found = false_coins(chain, coins)?;
-    if found.is_empty() || chain.utxo(ours)?.is_some() {
+fn coins_in_the_way(chain: &impl ChainLookup, finished: &Finished) -> Result<Vec<Coin>, String> {
+    let found = false_coins(chain, &finished.coins)?;
+    if found.is_empty() || is_out(chain, finished)? {
         return Ok(Vec::new());
     }
     Ok(found)
+}
+
+/// Whether `chain` has the transaction of `finished`.
+fn is_out(chain: &impl ChainLookup, finished: &Finished) -> Result<bool, String> {
+    finished.is_out(|output| Ok(chain.utxo(output)?.is_some()))
 }
 
 /// What became of our coin, once the others can spend it.
@@ -485,7 +487,7 @@ fn our_coin<'a>(
         return Ok(OurCoin::There);
     }
     for finished in transactions {
-        if chain.utxo(&finished.ours)?.is_some() {
+        if is_out(chain, finished)? {
             return Ok(OurCoin::SpentBy(finished.clone()));
         }
     }
@@ -595,7 +597,7 @@ impl Unsettled {
             Err(why) => return self.unanswered(&why),
         }
         while let Some((finished, since)) = self.finished.pop_front() {
-            match coins_in_the_way(chain, &finished.ours, &finished.coins) {
+            match coins_in_the_way(chain, &finished) {
                 Ok(none) if none.is_empty() => return Ok(Some(finished)),
                 Ok(missing) => {
                     self.put_aside(finished);
@@ -958,7 +960,7 @@ async fn drive(
     let (ask_to_join, to_answer) = mpsc::channel(JOINS_WAITING);
     let came = AtomicUsize::new(0);
     let door = keep_the_door(hosting, client.answers(), to_answer, &came);
-    tokio::pin!(door);
+    let mut door = Some(Box::pin(door));
     let mut actions = VecDeque::new();
     let mut started = false;
     // Whether others may count an output too many, and not one that we count.
@@ -1067,14 +1069,23 @@ async fn drive(
         if start || recover || !actions.is_empty() {
             left = Duration::ZERO;
         }
-        // Once every output is in, the pool is full, and nobody else is let in.
+        // Once every output is in, the pool is full, and nobody else is let in, nor gets the credentials.
         let open = !peer.has_registered();
-        if !open && let Some(requests) = requests.take() {
-            client.unsubscribe(requests).await;
+        if !open {
+            door = None;
+            if let Some(requests) = requests.take() {
+                client.unsubscribe(requests).await;
+            }
         }
+        let answering = async {
+            match &mut door {
+                Some(door) => door.await,
+                None => std::future::pending().await,
+            }
+        };
         let incoming = tokio::select! {
             incoming = client.next(left) => incoming,
-            never = &mut door, if open => match never {},
+            never = answering => match never {},
         };
         times.catch_up(Instant::now(), unix_now(), &mut inputs_until, &mut there);
         // The relay may have gone away meanwhile.
@@ -1740,6 +1751,20 @@ mod tests {
         assert_eq!(gone, Ok(OurCoin::Spent));
         let knows_none = our_coin(&AlreadyBroadcast, &ours, &[]);
         assert_eq!(knows_none, Ok(OurCoin::Spent));
+        // What the second one pays us is spent already. What it pays another peer is there.
+        let mut two = some_finished(2);
+        two.tx.output.push(coin(5).1);
+        let mut theirs = two.ours;
+        theirs.vout = 1;
+        let left = chain().0[&coin(1).0].clone();
+        let node = Coins(Arc::new(HashMap::from([(theirs, left)])));
+        let known = [transactions[0].clone(), two.clone()];
+        assert_eq!(
+            our_coin(&node, &ours, &known),
+            Ok(OurCoin::SpentBy(two.clone()))
+        );
+        two.coins = vec![coin(1)];
+        assert_eq!(coins_in_the_way(&node, &two), Ok(Vec::new()));
     }
 
     #[test]
@@ -3524,8 +3549,8 @@ mod tests {
         }
     }
 
-    /// The output of a round of the coins `coin(1)` to `coin(3)`.
-    fn round_of_three() -> OutPoint {
+    /// A round of the coins `coin(1)` to `coin(3)`.
+    fn round_of_three() -> Finished {
         let tx = Transaction {
             version: Version::TWO,
             lock_time: LockTime::ZERO,
@@ -3539,16 +3564,16 @@ mod tests {
                 .collect(),
             output: vec![coin(4).1],
         };
-        OutPoint {
-            txid: tx.compute_txid(),
-            vout: 0,
+        Finished {
+            ours: OutPoint::new(tx.compute_txid(), 0),
+            tx,
+            coins: (1..=3u8).map(coin).collect(),
         }
     }
 
     #[test]
     fn a_broadcast_landing_between_the_questions_does_not_fail_the_round() {
-        let ours = round_of_three();
-        let coins: Vec<_> = (1..=3u8).map(coin).collect();
+        let round = round_of_three();
         // Three coins and then the transaction are asked at most: the other peer's broadcast may land before
         // any of those four, or after all of them.
         for before in 0..=4 {
@@ -3557,7 +3582,7 @@ mod tests {
                 before,
             };
             assert_eq!(
-                coins_in_the_way(&chain, &ours, &coins),
+                coins_in_the_way(&chain, &round),
                 Ok(Vec::new()),
                 "the broadcast landed after {before} questions"
             );
@@ -3566,19 +3591,19 @@ mod tests {
 
     #[test]
     fn a_coin_that_is_not_there_as_registered_stands_in_the_way() {
-        let coins: Vec<_> = (1..=3u8).map(coin).collect();
-        let ours = round_of_three();
+        let round = round_of_three();
+        let coins = &round.coins;
         // `Coins::default()` holds nothing: the coins are spent and the round's own output was never there.
         assert_eq!(
-            coins_in_the_way(&Coins::default(), &ours, &coins),
+            coins_in_the_way(&Coins::default(), &round),
             Ok(coins.clone())
         );
-        assert_eq!(coins_in_the_way(&chain(), &ours, &coins), Ok(Vec::new()));
+        assert_eq!(coins_in_the_way(&chain(), &round), Ok(Vec::new()));
         // One coin is not what its registration says, in each way there is.
         let with = |change: &dyn Fn(&mut Utxo)| {
             let mut utxos = chain().0.as_ref().clone();
             change(utxos.get_mut(&coins[1].0).unwrap());
-            coins_in_the_way(&Coins(Arc::new(utxos)), &ours, &coins)
+            coins_in_the_way(&Coins(Arc::new(utxos)), &round)
         };
         let second = Ok(vec![coins[1].clone()]);
         assert_eq!(with(&|u| u.value -= Amount::from_sat(1)), second);
@@ -3597,9 +3622,9 @@ mod tests {
         assert_eq!(mined(COINBASE_MATURITY - 1), second);
         assert_eq!(mined(COINBASE_MATURITY), Ok(Vec::new()));
         // A node that does not answer is no evidence against a coin, nor one that answers only at first.
-        assert_eq!(coins_in_the_way(&Down, &ours, &coins), Err("down".into()));
+        assert_eq!(coins_in_the_way(&Down, &round), Err("down".into()));
         let stops = Changes::after(3, Coins::default(), Down);
-        assert_eq!(coins_in_the_way(&stops, &ours, &coins), Err("down".into()));
+        assert_eq!(coins_in_the_way(&stops, &round), Err("down".into()));
         // One with a number no output can have is not there, whatever a node makes of the question.
         let mut impossible = coin(2);
         impossible.0.vout = MOST_OUTPUTS;
@@ -3760,6 +3785,95 @@ mod tests {
         let late = join_pool(&pool, &Outbound::Direct, wait, None).await;
         assert_eq!(late, Err(NodeError::Pool(NO_ANSWER.into())));
         creator.abort();
+    }
+
+    /// A relay in memory that does not take what a pool's key sends to another key, the credentials, before it `takes`
+    /// them. It counts how often they were offered.
+    #[derive(Clone, Debug)]
+    struct Withholds {
+        pool_key: String,
+        offered: Arc<AtomicUsize>,
+        takes: Arc<AtomicBool>,
+    }
+
+    impl WritePolicy for Withholds {
+        fn admit_event<'a>(
+            &'a self,
+            event: &'a Event,
+            _: &'a SocketAddr,
+        ) -> Pin<Box<dyn Future<Output = WritePolicyResult> + Send + 'a>> {
+            Box::pin(async move {
+                let mut others = event.tags.public_keys().map(|to| to.to_hex());
+                if event.pubkey.to_hex() != self.pool_key || !others.any(|to| to != self.pool_key) {
+                    return WritePolicyResult::Accept;
+                }
+                self.offered.fetch_add(1, Ordering::SeqCst);
+                if self.takes.load(Ordering::SeqCst) {
+                    WritePolicyResult::Accept
+                } else {
+                    WritePolicyResult::reject(MachineReadablePrefix::RateLimited, "later")
+                }
+            })
+        }
+    }
+
+    /// What a joiner gets, within twice the time between two tries, of credentials that the relay takes only once
+    /// something has come of the pool: it is `full`, or it has closed. Without either they arrive.
+    async fn credentials_held_up(byte: u8, full: bool, closes: Option<i64>) -> Option<String> {
+        let pool_key = key(byte);
+        let policy = Withholds {
+            pool_key: vortex_ng_joinstr::pool::public_key_hex(&pool_key),
+            offered: Arc::default(),
+            takes: Arc::default(),
+        };
+        let relay = local_relay(|| LocalRelayBuilder::default().write_policy(policy.clone())).await;
+        let url = relay.url().await.to_string();
+        let mut joiner = {
+            let pool = Pool::create(&pool_key, "p", 0.001, 2, now() + 3600, &url, 2.5).unwrap();
+            stranger(&pool).await
+        };
+        let timeout = now() + closes.unwrap_or(3600);
+        let pool = Pool::create(&pool_key, "p", 0.001, 2, timeout, &url, 2.5).unwrap();
+        let mut member = Member::of(&pool, &pool_key).await;
+        let creator = tokio::spawn(host(pool.clone(), pool_key, WAIT));
+        let join = PoolMessage::JoinPool {
+            autct_proof: None,
+            autct_token: None,
+        };
+        let request = join.to_plaintext();
+        joiner.send(&pool.public_key, &request).await.unwrap();
+        let offered = async {
+            while policy.offered.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let offered = tokio::time::timeout(WAIT, offered).await;
+        offered.expect("the credentials were not offered");
+        if full {
+            member.says(&output(150)).await;
+            member.hears_an_input().await;
+        }
+        while closes.is_some() && pool.open_at(now()) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        policy.takes.store(true, Ordering::SeqCst);
+        let got = joiner.next(Duration::from_secs(7)).await;
+        creator.abort();
+        match got {
+            Some(PoolIncoming::Direct { plaintext, .. }) => Some(plaintext),
+            _ => None,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn credentials_on_their_way_stop_when_the_pool_is_full_or_has_closed() {
+        let (open, full, closed) = tokio::join!(
+            credentials_held_up(231, false, None),
+            credentials_held_up(232, true, None),
+            credentials_held_up(233, false, Some(8)),
+        );
+        assert!(open.is_some_and(|text| text.contains("private_key")));
+        assert_eq!((full, closed), (None, None));
     }
 
     #[tokio::test(flavor = "multi_thread")]

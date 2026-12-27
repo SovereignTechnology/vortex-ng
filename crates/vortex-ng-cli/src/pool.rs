@@ -187,8 +187,8 @@ impl RoundNode<'_> {
     }
 
     /// Broadcast the transaction of a finished round, if the node does not have it already: every peer may broadcast
-    /// it. The node shows that it does by the output that pays us, which nobody else can have spent since. One that
-    /// does not answer is waited for until `held_until`, when `our_coin` is no longer held.
+    /// it. The node shows that it does by an output of it ([`Finished::is_out`]). One that does not answer is waited
+    /// for until `held_until`, when `our_coin` is no longer held.
     fn publish(
         &mut self,
         finished: &Finished,
@@ -201,8 +201,8 @@ impl RoundNode<'_> {
                  transaction",
             )
         };
-        let paid = |node: &CoreRpc| node.utxo(&finished.ours).map(|output| output.is_some());
-        let there = self.ask_until(held_until, paid);
+        let is_out = |node: &CoreRpc| finished.is_out(|output| Ok(node.utxo(output)?.is_some()));
+        let there = self.ask_until(held_until, is_out);
         if there.ok_or_else(over)?.map_err(failed)? {
             return Ok(());
         }
@@ -212,7 +212,8 @@ impl RoundNode<'_> {
                 Some(Ok(_)) => return Ok(()),
                 // It says no, and no try before that was lost.
                 Some(Err(e @ ChainError::Rpc { .. })) => e.to_string(),
-                // The node may have taken it and passed it on. Only our output shows that: its absence proves nothing.
+                // The node may have taken it and passed it on. Only an output of it shows that: that there is none
+                // proves nothing.
                 Some(Err(e)) => format!(
                     "{e}: the transaction {} may be out all the same",
                     finished.tx.compute_txid()
@@ -224,7 +225,7 @@ impl RoundNode<'_> {
             }
         };
         // Another peer may have been quicker, with this transaction or with the other one the round can end in.
-        match self.ask_until(held_until, paid) {
+        match self.ask_until(held_until, is_out) {
             Some(Ok(true)) => return Ok(()),
             Some(Ok(false)) => {}
             _ => return Err(failed(why)),
@@ -468,8 +469,31 @@ fn hold_and_confirm(
     still_stands(pool, &coin, &setup.node)
 }
 
-/// Run our peer in `pool` to the end, check and broadcast the transaction. The coin's hold stays until it runs
-/// out when the transaction went out (by then the node shows the coin spent), and goes at once otherwise.
+/// Let go of `coin` when the `round` it was for has failed, unless our signed input `may_be_out`. Then whoever has
+/// those of all the others can still spend the coin, and nothing on this wallet may put it into another transaction
+/// while the round can go on without us.
+fn let_go_after<T>(
+    claims: &Claims,
+    coin: OutPoint,
+    may_be_out: bool,
+    round: Result<T, Failure>,
+) -> Result<T, Failure> {
+    if !may_be_out {
+        return or_let_go(claims, coin, round);
+    }
+    if round.is_err() {
+        eprintln!(
+            "vortex-ng: our signed input may be with the other peers, and one of them can still finish the round: the \
+             other commands on this wallet leave the coin alone until {} minutes after the pool closes.",
+            AFTER_CLOSE / 60
+        );
+    }
+    round
+}
+
+/// Run our peer in `pool` to the end, check and broadcast the transaction. The coin's hold stays until it runs out when
+/// the transaction went out (by then the node shows the coin spent), or when it still may ([`let_go_after`]), and goes
+/// at once otherwise.
 fn run_and_broadcast(
     mut setup: Setup,
     pool: &Pool,
@@ -478,8 +502,9 @@ fn run_and_broadcast(
     coin: (OutPoint, vortex_ng_core::bitcoin::TxOut, SecretKey),
 ) -> Result<(), Failure> {
     let outpoint = coin.0;
-    let done = round(&mut setup, pool, pool_key, hosting, coin);
-    let (txid, outputs, paid) = or_let_go(&setup.claims, outpoint, done)?;
+    let mut may_be_out = false;
+    let done = round(&mut setup, pool, pool_key, hosting, coin, &mut may_be_out);
+    let (txid, outputs, paid) = let_go_after(&setup.claims, outpoint, may_be_out, done)?;
     println!(
         "Broadcast {txid}: {outputs} peers, {} sat each",
         paid.to_sat()
@@ -487,13 +512,15 @@ fn run_and_broadcast(
     Ok(())
 }
 
-/// One pool round, from our registration to the broadcast: the txid, the number of outputs, and what each pays.
+/// One pool round, from our registration to the broadcast: the txid, the number of outputs, and what each pays. It
+/// notes when our signed input `may_be_out`.
 fn round(
     setup: &mut Setup,
     pool: &Pool,
     pool_key: SecretKey,
     hosting: bool,
     coin: (OutPoint, vortex_ng_core::bitcoin::TxOut, SecretKey),
+    may_be_out: &mut bool,
 ) -> Result<(Txid, usize, Amount), Failure> {
     let (outpoint, txout, key) = coin;
     let next = (setup.mixdepth + 1) % MIXDEPTHS;
@@ -537,7 +564,9 @@ fn round(
             .map_err(failed);
         client.shutdown().await;
         round
-    })?;
+    });
+    *may_be_out = peer.has_registered();
+    let finished = finished?;
     setup.node.publish(&finished, &outpoint, held_until(pool))?;
     let Finished { tx, ours, .. } = finished;
     let paid = tx.output.first().map_or(Amount::ZERO, |o| o.value);
@@ -1020,6 +1049,21 @@ mod tests {
         let failure = or_let_go::<()>(&ours, coin, Err(failed("a step")));
         assert_eq!(why(failure), "a step");
         assert!(other.held_by_others().unwrap().is_empty());
+        // Nor when the others may have our input, whatever became of the round.
+        assert!(ours.hold_until(&[coin], unix_now() + 60).unwrap());
+        for (may_be_out, done, held) in [
+            (true, Ok(()), true),
+            (true, Err(failed("a round")), true),
+            (false, Ok(()), true),
+            (false, Err(failed("a round")), false),
+        ] {
+            let failure = done.is_err();
+            assert_eq!(
+                let_go_after(&ours, coin, may_be_out, done).is_err(),
+                failure
+            );
+            assert_eq!(other.held_by_others().unwrap().contains(&coin), held);
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1271,6 +1315,26 @@ mod tests {
                 Some(told) => assert!(why(done).contains(told)),
             }
         }
+    }
+
+    #[test]
+    fn a_round_whose_payment_is_spent_already_is_done_all_the_same() {
+        let mut finished = a_finished_round();
+        let theirs = finished.tx.output[0].clone();
+        finished.tx.output.push(theirs);
+        // Ours is not there, and the next one is.
+        let fake = FakeNode::start(|method, n| {
+            Ok(match method {
+                INFO => regtest(),
+                _ if n == 0 => Value::Null,
+                _ => there(),
+            })
+        });
+        let args = fake.args();
+        let our_coin = OutPoint::new(Txid::all_zeros(), 1);
+        let done = round_node(&args).publish(&finished, &our_coin, unix_now() + 60);
+        assert!(done.is_ok());
+        assert_eq!(fake.asked(), [COIN, COIN]);
     }
 
     #[test]

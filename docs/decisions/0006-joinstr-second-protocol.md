@@ -150,7 +150,8 @@ the trust model and the signatures differ. There is nothing to bridge.
   round and not in it, one request at a time, because an aut-ct proof takes seconds to check and anybody can send one.
   It lets in no more at a time than there are places left, and nobody while the relay is away. Whoever is let in has a
   minute and a half for an output, and then the place is another one's. In all it lets in no more than four for each
-  peer of the pool. After that nobody gets in any more, though the pool stays open.
+  peer of the pool. After that nobody gets in any more, though the pool stays open. Credentials that the relay has not
+  taken by the time the pool is full, or has closed, go no further.
 - As a joiner it believes a refusal only when no credentials came while it waited: every peer has the pool's key, and
   can refuse in the pool's name.
 - vortex-ng follows joinstr's wire rules even where it would choose differently, and reports disagreements
@@ -171,7 +172,8 @@ so both would start at the same next address.
   for ten minutes once it has signed, when the taker can send the transaction at any time; a `coinjoin` holds
   its coins for its round, a pool for the pool's. Coins someone else holds are not offered, counted in a
   maker's liquidity, or chosen. A coin whose round reached the node stays held until its hold runs out, by
-  when the node shows it spent.
+  when the node shows it spent. So does one whose pool round has failed after our signed input may have gone
+  out: another peer can still finish it.
 - The maker crate still does no I/O: it reaches the file through a `WalletClaims` trait.
 - No mixdepth is reserved for pools: a pool takes a coin of the right size from the mixdepth it is told, and
   pays the next one, as a JoinMarket round does. A coin of the right size comes from a `coinjoin` of that

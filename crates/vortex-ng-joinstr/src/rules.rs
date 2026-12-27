@@ -293,6 +293,14 @@ mod tests {
         )
     }
 
+    /// An address on another network.
+    fn elsewhere() -> String {
+        use bitcoin::secp256k1::{Secp256k1, SecretKey};
+        let key = SecretKey::from_slice(&[7; 32]).unwrap();
+        let public = bitcoin::CompressedPublicKey(key.public_key(&Secp256k1::new()));
+        Address::p2wpkh(&public, Network::Bitcoin).to_string()
+    }
+
     #[test]
     fn dust_follows_the_largest_output_type() {
         let (p2wpkh, p2tr, p2pkh) = addresses();
@@ -346,8 +354,7 @@ mod tests {
             format!(r#"{{"type":"output","address":"{upper}","version":"1"}}"#), // same script
             "not json".to_string(),
             r#"["type", "output"]"#.to_string(),
-            r#"{"type": "output", "address": "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4"}"#
-                .to_string(), // mainnet
+            format!(r#"{{"type": "output", "address": "{}"}}"#, elsewhere()),
             r#"{"type": "output", "address": 5}"#.to_string(),
             r#"{"type": "input", "psbt": "x"}"#.to_string(),
             format!(r#"{{"type": "output", "address": "{p2tr}"}}"#),
@@ -364,8 +371,8 @@ mod tests {
         let mut outputs = Vec::new();
         let mut late = |address: &str| register_output(&mut outputs, address, 2, Network::Regtest);
         assert!(!late(&p2wpkh) && !late(&p2tr));
-        let mainnet = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
-        for known in [&p2wpkh, &p2wpkh.to_uppercase(), &p2tr, mainnet, "none"] {
+        let elsewhere = elsewhere();
+        for known in [&p2wpkh, &p2wpkh.to_uppercase(), &p2tr, &elsewhere, "none"] {
             assert!(!late(known), "{known}");
         }
         assert!(late(&p2pkh) && late(&p2pkh));

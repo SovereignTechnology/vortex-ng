@@ -43,7 +43,7 @@ pub enum TxError {
     Key(&'static str),
     /// The PSBT cannot be read, or is not a registration (R6.1, R6.2, R6.4).
     Registration(&'static str),
-    /// The registration signs other outputs than the pool's template (R7.2).
+    /// The registration signs other outputs than the pool's template (R7.2). Nothing else is wrong with it.
     Outputs,
     /// The registration's signature does not verify.
     Signature,
@@ -324,9 +324,6 @@ pub fn read_registration(
     if tx.version != Version::TWO || tx.lock_time != LockTime::ZERO {
         return Err(TxError::Registration("not version 2 with locktime 0"));
     }
-    if template.is_some_and(|t| tx.output != t) {
-        return Err(TxError::Outputs);
-    }
     let outputs = tx.output.as_slice();
     let coin = input
         .witness_utxo
@@ -373,6 +370,10 @@ pub fn read_registration(
             secp.verify_schnorr(&signature.signature, &digest, &output_key)
                 .map_err(|_| TxError::Signature)?;
         }
+    }
+    // Last: only somebody who could sign the coin says anything about the outputs that others count.
+    if template.is_some_and(|t| outputs != t) {
+        return Err(TxError::Outputs);
     }
     Ok(Registration {
         outpoint: txin.previous_output,
@@ -909,6 +910,16 @@ mod tests {
         assert_eq!(
             read_registration("cHNidP8=", Some(&pool.template)),
             Err(TxError::Registration("unreadable PSBT"))
+        );
+        // One that would count nowhere is not one for other outputs, whatever it says.
+        assert_eq!(
+            read_registration(&psbt.to_string(), Some(&other)),
+            Err(TxError::Registration("not finalized"))
+        );
+        psbt.inputs[0].final_script_witness = Some(Witness::from_slice(&items));
+        assert_eq!(
+            read_registration(&psbt.to_string(), Some(&other)),
+            Err(TxError::Signature)
         );
         // A registration without the empty final scriptSig is accepted too (R6.5).
         let mut bare = Psbt::from_str(&texts[1]).unwrap();

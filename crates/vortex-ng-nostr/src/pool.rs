@@ -234,14 +234,19 @@ impl PoolAnswers {
     }
 
     /// Send the joiner `to` (a public key, hex) the pool's `credentials` as a NIP-04 message. `Ok` says that they are on
-    /// their way: they are offered to the relay as a message of the pool is, for up to a minute, while the next joiner
-    /// is answered.
-    pub fn admit(&mut self, to: &str, credentials: &str) -> Result<(), ChannelError> {
+    /// their way: they are offered to the relay as a message of the pool is, for up to a minute, but for no longer than
+    /// `open`, while the next joiner is answered.
+    pub fn admit(
+        &mut self,
+        to: &str,
+        credentials: &str,
+        open: Duration,
+    ) -> Result<(), ChannelError> {
         let event = direct(&self.poster.keys, to, credentials)?;
         while self.admitting.try_join_next().is_some() {}
         let poster = self.poster.clone();
         self.admitting.spawn(async move {
-            let _ = poster.post(&event, PATIENCE).await;
+            let _ = poster.post(&event, PATIENCE.min(open)).await;
         });
         Ok(())
     }
@@ -1613,14 +1618,14 @@ mod tests {
             joiner.subscribe_direct().await.unwrap();
             let to = joiner.public_key();
             if admitted {
-                answers.admit(&to, "credentials").unwrap();
+                answers.admit(&to, "credentials", WAIT).unwrap();
             } else {
                 answers.refuse(&to, "no").unwrap();
             }
             assert!(joiner.next(WAIT).await.is_some());
             assert_eq!(sets(), 5 + n.min(2));
         }
-        assert!(answers.admit("not a key", "credentials").is_err());
+        assert!(answers.admit("not a key", "credentials", WAIT).is_err());
         assert!(answers.refuse("not a key", "no").is_err());
         // One connection for each set.
         assert_eq!(proxy.seen().len(), 7);
@@ -1648,7 +1653,9 @@ mod tests {
         let mut joiner = connect(Keys::generate(), &url).await;
         joiner.subscribe_direct().await.unwrap();
         let mut answers = peer.answers();
-        answers.admit(&joiner.public_key(), "credentials").unwrap();
+        answers
+            .admit(&joiner.public_key(), "credentials", WAIT)
+            .unwrap();
         let told = read(&mut joiner, WAIT).await;
         assert_eq!(told, Some(("credentials".into(), false)));
         assert_eq!(proxy.usernames().len(), 5);

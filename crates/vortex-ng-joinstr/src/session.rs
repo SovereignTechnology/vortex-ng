@@ -75,10 +75,31 @@ pub struct Finished {
     /// The transaction. Without the witnesses, which its txid does not depend on, if it is one that another peer may
     /// have finished ([`Peer::awaited`]).
     pub tx: Transaction,
-    /// Its output that pays us. Nobody else can spend that, so a node that has the transaction shows it.
+    /// Its output that pays us. Nobody else can spend that.
     pub ours: OutPoint,
     /// The coins it spends, as they were registered.
     pub coins: Vec<Coin>,
+}
+
+impl Finished {
+    /// Whether a node has this transaction: it shows one of its outputs, by what it says is `unspent`. It is asked
+    /// for ours first. Another command on our wallet may have spent that one since, so if it is not there, the node
+    /// is asked for two of the others' too.
+    pub fn is_out<E>(
+        &self,
+        mut unspent: impl FnMut(&OutPoint) -> Result<bool, E>,
+    ) -> Result<bool, E> {
+        let OutPoint { txid, vout: ours } = self.ours;
+        let others = (0..)
+            .take(self.tx.output.len())
+            .filter(|vout| *vout != ours);
+        for vout in std::iter::once(ours).chain(others.take(2)) {
+            if unspent(&OutPoint { txid, vout })? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
 
 /// What the transport must do next.
@@ -975,6 +996,13 @@ mod tests {
         first.flatten().collect()
     }
 
+    /// The registration of an output to an address on another network.
+    fn elsewhere() -> String {
+        let public = CompressedPublicKey(key(9).public_key(&Secp256k1::new()));
+        let address = Address::p2wpkh(&public, Network::Bitcoin).to_string();
+        PoolMessage::Output { address }.to_plaintext()
+    }
+
     /// The registration of an output to the address of `key(k)`.
     fn output(k: u8) -> String {
         let address = address(&key(k)).to_string();
@@ -1583,9 +1611,8 @@ mod tests {
             one.start().unwrap();
             assert!(one.on_message(&output(151)).unwrap().is_empty());
             // The same again, and ones that are not of this network, take nobody's place.
-            let elsewhere =
-                r#"{"type": "output", "address": "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4"}"#;
-            for text in [&output(151), &output(150), elsewhere] {
+            let elsewhere = elsewhere();
+            for text in [&output(151), &output(150), &elsewhere] {
                 assert!(one.on_message(text).unwrap().is_empty());
             }
             one
@@ -1634,6 +1661,16 @@ mod tests {
                 ]
             );
         }
+        // One that would count nowhere says nothing about what somebody counts.
+        let (mut none, _) = spoiled(|_| {
+            let mut unsigned = elsewhere(&template_for(&[101, 102, 151]));
+            unsigned[0].inputs[0].final_script_witness = None;
+            let mut signed_by_another = elsewhere(&template_for(&[101, 102, 151]));
+            signed_by_another[0].inputs[0].witness_utxo = Some(coin(4, 101_000, 4).1);
+            [unsigned, signed_by_another].concat()
+        });
+        assert!(!none.iter().any(Peer::is_split));
+        assert!(none[0].on_timeout(|| Ok(fresh(1))).is_ok());
         // The first round can still be finished by one that is for ours.
         let sound = registration(
             &theirs,
@@ -2182,6 +2219,29 @@ mod tests {
     }
 
     #[test]
+    fn a_transaction_is_out_when_one_of_its_outputs_is_there() {
+        let mut peers: Vec<Peer> = (1..=4).map(|i| peer(i, 4)).collect();
+        let queue = start(&mut peers);
+        let finished = finish(&mut peers, queue).pop().flatten().unwrap();
+        let ours = finished.ours.vout;
+        let asked = |there: Option<u32>| {
+            let mut asked = Vec::new();
+            let out = finished.is_out(|output| {
+                assert_eq!(output.txid, finished.tx.compute_txid());
+                asked.push(output.vout);
+                Ok::<bool, ()>(Some(output.vout) == there)
+            });
+            (out, asked)
+        };
+        let others: Vec<u32> = (0..4).filter(|vout| *vout != ours).collect();
+        assert_eq!(asked(Some(ours)), (Ok(true), vec![ours]));
+        // A command on our wallet has spent it already.
+        assert_eq!(asked(Some(others[0])), (Ok(true), vec![ours, others[0]]));
+        assert_eq!(asked(None), (Ok(false), vec![ours, others[0], others[1]]));
+        assert_eq!(finished.is_out(|_| Err("no answer")), Err("no answer"));
+    }
+
+    #[test]
     fn junk_and_repeats_do_not_disturb_a_round() {
         let mut peers: Vec<Peer> = (1..=2).map(|i| peer(i, 2)).collect();
         let mut queue = vec![
@@ -2193,10 +2253,7 @@ mod tests {
             queue.extend(sent.clone());
             queue.extend(sent); // the relay echoes, or a peer repeats itself
         }
-        queue.push(
-            r#"{"type": "output", "address": "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4"}"#
-                .to_string(),
-        );
+        queue.push(elsewhere());
         let txs = run(&mut peers, queue);
         assert!(txs[0].is_some() && txs[0] == txs[1]);
     }
