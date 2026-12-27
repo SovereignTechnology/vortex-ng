@@ -1,0 +1,41 @@
+# Short fuzz smoke: deterministic wire-text parser mutation corpus
+# (revelation/utxo/bond/offer/command/ioauth/line/nick). Nightly + dispatch +
+# PRs touching the target or core. Known RelativeFee huge-exponent test is
+# #[ignore]d until the offer-fee fix is on main. Actions pinned by SHA; read-only.
+name: fuzz
+
+on:
+  schedule:
+    - cron: "37 7 * * *"
+  pull_request:
+    paths:
+      - ".github/workflows/fuzz.yml"
+      - "crates/vortex-ng-core/src/**"
+      - "crates/vortex-ng-core/tests/fuzz_wire_text.rs"
+      - "Cargo.toml"
+      - "Cargo.lock"
+  workflow_dispatch:
+
+concurrency:
+  group: fuzz-${{ github.event_name == 'schedule' && 'schedule-' || '' }}${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  fuzz-wire-text:
+    name: cargo test fuzz_wire_text
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: cargo test -p vortex-ng-core --test fuzz_wire_text
+        run: cargo test --locked -p vortex-ng-core --test fuzz_wire_text
