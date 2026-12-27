@@ -39,6 +39,11 @@ use crate::{CONNECT_TIMEOUT, NodeError, blocking};
 
 /// Most pools kept from one listing.
 pub const MAX_POOLS: usize = 500;
+/// The longest that a pool may be open for us to take part, in seconds. joinstr sets no maximum (R1.6), but our coin is
+/// held until the pool has closed, and anybody can announce any time.
+pub const LONGEST_OPEN: u32 = 86_400;
+/// How much later than that a pool may close by our clock: its creator's may be ahead.
+const CLOCKS_APART: i64 = 600;
 /// A pool's creator admits at most this many joiners per peer slot, one after another when they do not come.
 pub const JOINS_PER_SLOT: usize = 4;
 /// Joiners refused that a pool's creator remembers, so as to answer each of them once.
@@ -121,10 +126,10 @@ pub fn same_relay(one: &str, other: &str) -> bool {
     }
 }
 
-/// The pools announced on `relay` since `since` that we could join now: well-formed, signed by their own
-/// key, still open and over Tor; those with an aut-ct requirement only with `with_autct` (we have a server
-/// to prove with). A pool on a relay of our own machine or network counts only when that is `relay` itself: anybody
-/// can announce one, and joining it would make us knock there. Listens for `wait`.
+/// The pools announced on `relay` since `since` that we could join now: well-formed, signed by their own key, still
+/// open, for a day at the most, and over Tor; those with an aut-ct requirement only with `with_autct` (we have a
+/// server to prove with). A pool on a relay of our own machine or network counts only when that is `relay` itself:
+/// anybody can announce one, and joining it would make us knock there. Listens for `wait`.
 pub async fn list_pools(
     relay: &str,
     outbound: &Outbound,
@@ -155,6 +160,7 @@ pub async fn list_pools(
             continue;
         }
         let joinable = pool.open_at(now())
+            && pool.timeout <= now() + i64::from(LONGEST_OPEN) + CLOCKS_APART
             && pool.peers <= MAX_PEERS
             && pool.transport == Transport::Tor
             && (with_autct || pool.autct.is_none());
@@ -380,12 +386,14 @@ async fn keep_the_door(
                         }
                         tokio::time::sleep(wait).await;
                     }
-                    let left = u64::try_from(host.pool.timeout - now()).unwrap_or(0);
-                    if left == 0 {
+                    let now = now();
+                    if !host.pool.open_at(now) {
                         continue;
                     }
                     admitted.push((joiner.clone(), Instant::now()));
                     let credentials = host.pool.credentials(host.key);
+                    // Part of the second we are in is over.
+                    let left = u64::try_from(host.pool.timeout - now - 1).unwrap_or(0);
                     answers.admit(&joiner, &credentials, Duration::from_secs(left))
                 }
                 // Takes no place from those with a proof: anybody can send a request without one.
@@ -1499,12 +1507,18 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_pool_for_too_many_peers_is_not_listed() {
+    async fn a_pool_for_too_many_peers_or_for_too_long_is_not_listed() {
         let relay = mock_relay().await;
         let url = relay.url().await.to_string();
         let since = unix_now() - 60;
-        for (byte, id, peers) in [(207, "most", MAX_PEERS), (208, "more", MAX_PEERS + 1)] {
-            let pool = Pool::create(&key(byte), id, 0.001, peers, now() + 3600, &url, 2.5).unwrap();
+        let day = i64::from(LONGEST_OPEN);
+        for (byte, id, peers, open) in [
+            (207, "most", MAX_PEERS, day),
+            (208, "more", MAX_PEERS + 1, day),
+            (209, "too long", MAX_PEERS, day + CLOCKS_APART + 60),
+            (210, "for ever", MAX_PEERS, i64::MAX / 2),
+        ] {
+            let pool = Pool::create(&key(byte), id, 0.001, peers, now() + open, &url, 2.5).unwrap();
             let client = pool_client(&key(byte), &url, &Outbound::Direct)
                 .await
                 .unwrap();
@@ -3290,16 +3304,23 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_node_that_was_behind_does_not_cost_its_peer_the_round() {
+        // A transaction is looked for by both of its outputs. This picks the second one of each look.
+        let looked = || {
+            let asked = AtomicUsize::new(0);
+            move |outpoint: &OutPoint| {
+                is_an_output(outpoint) && asked.fetch_add(1, Ordering::SeqCst) % 2 == 1
+            }
+        };
         // When the round is finished it lacks the joiner's coin, and the transaction when it is asked for that first.
-        let broadcast = Changes::at(is_an_output, without_the_joiners(), AlreadyBroadcast);
-        let nobody_did = Changes::at(is_an_output, without_the_joiners(), chain());
+        let broadcast = Changes::at(looked(), without_the_joiners(), AlreadyBroadcast);
+        let nobody_did = Changes::at(looked(), without_the_joiners(), chain());
         // Our own coin was spent before, by a transaction it does not have when it is asked for that first.
-        let spent = Changes::at(is_an_output, Coins::default(), AlreadyBroadcast);
+        let spent = Changes::at(looked(), Coins::default(), AlreadyBroadcast);
         // The same, and it does not have it before we have given up on it.
-        let since = Mutex::new(None);
+        let (since, looked) = (Mutex::new(None), looked());
         let given_up = move |outpoint: &OutPoint| {
             let since = *since.lock().unwrap().get_or_insert_with(Instant::now);
-            is_an_output(outpoint) && since.elapsed() >= SPENT_PATIENCE
+            looked(outpoint) && since.elapsed() >= SPENT_PATIENCE
         };
         let just_now = Changes::at(given_up, Coins::default(), AlreadyBroadcast);
         tokio::join!(
@@ -3817,8 +3838,8 @@ mod tests {
         }
     }
 
-    /// What a joiner gets, within twice the time between two tries, of credentials that the relay takes only once
-    /// something has come of the pool: it is `full`, or it has closed. Without either they arrive.
+    /// What a joiner gets of credentials that the relay takes only once something has come of the pool: it is `full`,
+    /// or it has closed. Without either they arrive. There are three seconds between two tries.
     async fn credentials_held_up(byte: u8, full: bool, closes: Option<i64>) -> Option<String> {
         let pool_key = key(byte);
         let policy = Withholds {
@@ -3857,7 +3878,9 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         policy.takes.store(true, Ordering::SeqCst);
-        let got = joiner.next(Duration::from_secs(7)).await;
+        let over = full || closes.is_some();
+        let got = joiner.next(if over { Duration::from_secs(7) } else { WAIT });
+        let got = got.await;
         creator.abort();
         match got {
             Some(PoolIncoming::Direct { plaintext, .. }) => Some(plaintext),
@@ -3870,7 +3893,7 @@ mod tests {
         let (open, full, closed) = tokio::join!(
             credentials_held_up(231, false, None),
             credentials_held_up(232, true, None),
-            credentials_held_up(233, false, Some(8)),
+            credentials_held_up(233, false, Some(15)),
         );
         assert!(open.is_some_and(|text| text.contains("private_key")));
         assert_eq!((full, closed), (None, None));

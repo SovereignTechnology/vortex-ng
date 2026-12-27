@@ -43,7 +43,8 @@ pub enum TxError {
     Key(&'static str),
     /// The PSBT cannot be read, or is not a registration (R6.1, R6.2, R6.4).
     Registration(&'static str),
-    /// The registration signs other outputs than the pool's template (R7.2). Nothing else is wrong with it.
+    /// The registration is for other outputs than the pool's template (R7.2). It has a signature, which is not a false
+    /// one as far as it can be checked here. Another client may count the coin, whatever we make of it.
     Outputs,
     /// The registration's signature does not verify.
     Signature,
@@ -334,11 +335,9 @@ pub fn read_registration(
         .clone()
         .filter(|w| !w.is_empty())
         .ok_or(TxError::Registration("not finalized"))?;
-    if input
-        .final_script_sig
-        .as_ref()
-        .is_some_and(|s| !s.is_empty())
-    {
+    let elsewhere = template.is_some_and(|t| outputs != t);
+    let script_sig = input.final_script_sig.as_ref();
+    if !elsewhere && script_sig.is_some_and(|s| !s.is_empty()) {
         return Err(TxError::Registration("a scriptSig on a segwit coin"));
     }
 
@@ -371,8 +370,8 @@ pub fn read_registration(
                 .map_err(|_| TxError::Signature)?;
         }
     }
-    // Last: only somebody who could sign the coin says anything about the outputs that others count.
-    if template.is_some_and(|t| outputs != t) {
+    // Last: one that is not signed, or falsely, counts nowhere and says nothing about the outputs that others count.
+    if elsewhere {
         return Err(TxError::Outputs);
     }
     Ok(Registration {
@@ -921,6 +920,19 @@ mod tests {
             read_registration(&psbt.to_string(), Some(&other)),
             Err(TxError::Signature)
         );
+        // Others may count a coin of a kind that we do not take, and then they count its outputs.
+        let mut nested = Psbt::from_str(&texts[0]).unwrap();
+        nested.inputs[0].final_script_sig = Some(ScriptBuf::from_bytes(vec![0x51]));
+        for (template, why) in [
+            (
+                &pool.template,
+                TxError::Registration("a scriptSig on a segwit coin"),
+            ),
+            (&other, TxError::Outputs),
+        ] {
+            let read = read_registration(&nested.to_string(), Some(template));
+            assert_eq!(read, Err(why));
+        }
         // A registration without the empty final scriptSig is accepted too (R6.5).
         let mut bare = Psbt::from_str(&texts[1]).unwrap();
         bare.inputs[0].final_script_sig = None;

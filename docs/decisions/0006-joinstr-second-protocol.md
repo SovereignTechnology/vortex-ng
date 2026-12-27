@@ -144,7 +144,8 @@ the trust model and the signatures differ. There is nothing to bridge.
   limit (R7.4), or when all the others have begun the round with a ring of all the coins it counts but its own: they
   would not take its signature. The first round stays open then as well.
 - vortex-ng takes no part in a pool for more than 100 peers, where joinstr sets no maximum (R1.4): the work of a
-  recovery round grows with the square of the peers.
+  recovery round grows with the square of the peers. Nor does it in one that closes more than a day from now (R1.6 has
+  no maximum either), because the coin is held until then.
 - As a pool's creator it answers no join request once every output is registered, because the pool is full then, nor
   once the pool has closed (R1.6). R2.2 says whom a creator answers, not until when. Until then it answers beside the
   round and not in it, one request at a time, because an aut-ct proof takes seconds to check and anybody can send one.

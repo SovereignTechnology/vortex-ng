@@ -23,7 +23,8 @@ use vortex_ng_joinstr::rules;
 use vortex_ng_joinstr::session::{Finished, Peer, SessionError, can_be_shown};
 use vortex_ng_node::NodeError;
 use vortex_ng_node::joinstr::{
-    Hosting, RoundTimes, join_pool, list_pools, pool_client, run_pool, same_relay, shown,
+    Hosting, LONGEST_OPEN, RoundTimes, join_pool, list_pools, pool_client, run_pool, same_relay,
+    shown,
 };
 use vortex_ng_nostr::client::unix_now;
 use vortex_ng_nostr::socks::Outbound;
@@ -40,7 +41,7 @@ use crate::wallet::{failed, network_name, parse};
 use crate::{Failure, secret, wallet};
 
 /// How far back announcements are read: a pool that is open now was announced within this.
-const LOOKBACK: u64 = 86_400;
+const LOOKBACK: u64 = LONGEST_OPEN as u64;
 /// How long a joiner waits for the pool's credentials. A creator may keep the last place for somebody else for a minute
 /// and a half, more than once, and answers one request after another, each through Tor.
 const JOIN_WAIT: Duration = Duration::from_secs(300);
@@ -53,6 +54,8 @@ const INPUT_WAIT: Duration = Duration::from_secs(1_800);
 const SPREAD: Duration = Duration::from_secs(10);
 /// How long after a pool closes its round may still finish.
 const AFTER_CLOSE: u64 = 600;
+/// How much longer than that its coin is held: the others' clocks may be behind ours, and their rounds end later then.
+const HELD_LONGER: u64 = 300;
 /// How old the best block of a node that has caught up may be, in seconds. Three hours without a block are not to be
 /// expected in the life of the chain.
 const BEHIND: u64 = 3 * 3_600;
@@ -186,6 +189,22 @@ impl RoundNode<'_> {
         ask_through_restart(self.rpc.get_mut(), self.network, log_in, ran_out, ask)
     }
 
+    /// Whether the node has the transaction of `finished` ([`Finished::is_out`]). Each question is one of its own for
+    /// [`RoundNode::ask_until`].
+    fn has(&mut self, finished: &Finished, held_until: u64) -> Option<Result<bool, ChainError>> {
+        let found =
+            finished.is_out(
+                |output| match self.ask_until(held_until, |node| node.utxo(output)) {
+                    Some(answer) => answer.map(|output| output.is_some()).map_err(Some),
+                    None => Err(None),
+                },
+            );
+        match found {
+            Ok(found) => Some(Ok(found)),
+            Err(why) => why.map(Err),
+        }
+    }
+
     /// Broadcast the transaction of a finished round, if the node does not have it already: every peer may broadcast
     /// it. The node shows that it does by an output of it ([`Finished::is_out`]). One that does not answer is waited
     /// for until `held_until`, when `our_coin` is no longer held.
@@ -201,8 +220,7 @@ impl RoundNode<'_> {
                  transaction",
             )
         };
-        let is_out = |node: &CoreRpc| finished.is_out(|output| Ok(node.utxo(output)?.is_some()));
-        let there = self.ask_until(held_until, is_out);
+        let there = self.has(finished, held_until);
         if there.ok_or_else(over)?.map_err(failed)? {
             return Ok(());
         }
@@ -225,7 +243,7 @@ impl RoundNode<'_> {
             }
         };
         // Another peer may have been quicker, with this transaction or with the other one the round can end in.
-        match self.ask_until(held_until, is_out) {
+        match self.has(finished, held_until) {
             Some(Ok(true)) => return Ok(()),
             Some(Ok(false)) => {}
             _ => return Err(failed(why)),
@@ -400,7 +418,7 @@ fn coin_for(
 
 /// Until when a coin that goes into `pool` is held.
 fn held_until(pool: &Pool) -> u64 {
-    u64::try_from(pool.timeout).unwrap_or(0) + AFTER_CLOSE
+    u64::try_from(pool.timeout).unwrap_or(0) + AFTER_CLOSE + HELD_LONGER
 }
 
 /// Refuse to go on when `pool` has closed, because nobody can join it any more (R1.6), or when our `coin` is gone. The
@@ -423,7 +441,7 @@ fn or_let_go<T>(claims: &Claims, coin: OutPoint, step: Result<T, Failure>) -> Re
         eprintln!(
             "vortex-ng: the coin's hold could not be ended ({why}): the other commands on this wallet leave it alone \
              until {} minutes after the pool closes.",
-            AFTER_CLOSE / 60
+            (AFTER_CLOSE + HELD_LONGER) / 60
         );
     }
     step
@@ -471,11 +489,12 @@ fn hold_and_confirm(
 
 /// Let go of `coin` when the `round` it was for has failed, unless our signed input `may_be_out`. Then whoever has
 /// those of all the others can still spend the coin, and nothing on this wallet may put it into another transaction
-/// while the round can go on without us.
+/// while the round can go on without us. It is held `until` then.
 fn let_go_after<T>(
     claims: &Claims,
     coin: OutPoint,
     may_be_out: bool,
+    until: u64,
     round: Result<T, Failure>,
 ) -> Result<T, Failure> {
     if !may_be_out {
@@ -484,8 +503,8 @@ fn let_go_after<T>(
     if round.is_err() {
         eprintln!(
             "vortex-ng: our signed input may be with the other peers, and one of them can still finish the round: the \
-             other commands on this wallet leave the coin alone until {} minutes after the pool closes.",
-            AFTER_CLOSE / 60
+             other commands on this wallet leave the coin alone for {} more minutes.",
+            until.saturating_sub(unix_now()).div_ceil(60)
         );
     }
     round
@@ -504,7 +523,8 @@ fn run_and_broadcast(
     let outpoint = coin.0;
     let mut may_be_out = false;
     let done = round(&mut setup, pool, pool_key, hosting, coin, &mut may_be_out);
-    let (txid, outputs, paid) = let_go_after(&setup.claims, outpoint, may_be_out, done)?;
+    let (txid, outputs, paid) =
+        let_go_after(&setup.claims, outpoint, may_be_out, held_until(pool), done)?;
     println!(
         "Broadcast {txid}: {outputs} peers, {} sat each",
         paid.to_sat()
@@ -684,7 +704,7 @@ pub(crate) fn create(rest: &[String]) -> Result<(), Failure> {
         .number("fee-rate", 1, 1..=1_000)
         .map_err(Failure::Usage)?;
     let expires = args
-        .number("expires", 3_600, 60..=86_400)
+        .number("expires", 3_600, 60..=LONGEST_OPEN)
         .map_err(Failure::Usage)?;
     let setup = setup(&args)?;
     let coin = coin_for(&setup, i64::try_from(denomination).unwrap_or(i64::MAX))?;
@@ -1058,10 +1078,8 @@ mod tests {
             (false, Err(failed("a round")), false),
         ] {
             let failure = done.is_err();
-            assert_eq!(
-                let_go_after(&ours, coin, may_be_out, done).is_err(),
-                failure
-            );
+            let round = let_go_after(&ours, coin, may_be_out, unix_now() + 60, done);
+            assert_eq!(round.is_err(), failure);
             assert_eq!(other.held_by_others().unwrap().contains(&coin), held);
         }
         std::fs::remove_dir_all(&dir).unwrap();
@@ -1323,18 +1341,31 @@ mod tests {
         let theirs = finished.tx.output[0].clone();
         finished.tx.output.push(theirs);
         // Ours is not there, and the next one is.
-        let fake = FakeNode::start(|method, n| {
-            Ok(match method {
-                INFO => regtest(),
-                _ if n == 0 => Value::Null,
-                _ => there(),
-            })
-        });
-        let args = fake.args();
-        let our_coin = OutPoint::new(Txid::all_zeros(), 1);
-        let done = round_node(&args).publish(&finished, &our_coin, unix_now() + 60);
-        assert!(done.is_ok());
-        assert_eq!(fake.asked(), [COIN, COIN]);
+        let found: Says = |method, n| match method {
+            INFO => Ok(regtest()),
+            _ if n == 0 => Ok(Value::Null),
+            _ => Ok(there()),
+        };
+        // Neither is. When the second answer is lost, only that question is asked again.
+        let lost: Says = |method, n| match method {
+            INFO => Ok(regtest()),
+            TEST => Ok(json!([{"allowed": true}])),
+            SEND => Ok(json!(Txid::all_zeros().to_string())),
+            _ if n == 1 => Err(HANGS_UP),
+            _ if n < 3 => Ok(Value::Null),
+            _ => Ok(there()),
+        };
+        for (says, asked) in [
+            (found, vec![COIN; 2]),
+            (lost, vec![COIN, COIN, COIN, TEST, SEND]),
+        ] {
+            let fake = FakeNode::start(says);
+            let args = fake.args();
+            let our_coin = OutPoint::new(Txid::all_zeros(), 1);
+            let done = round_node(&args).publish(&finished, &our_coin, unix_now() + 60);
+            assert!(done.is_ok());
+            assert_eq!(fake.asked(), asked);
+        }
     }
 
     #[test]
