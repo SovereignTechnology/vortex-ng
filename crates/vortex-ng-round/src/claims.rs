@@ -203,21 +203,42 @@ impl Claims {
         Ok(result)
     }
 
-    /// Hold `coins` until `until` (unix time) for this process, unless another holds one of them now.
+    /// Hold `coins` until `until` (unix time) for this process, unless another holds one of them now. A hold this
+    /// process has already is never cut short: [`Claims::release`] ends one early.
     pub fn hold_until(&self, coins: &[OutPoint], until: u64) -> Result<bool, String> {
+        Ok(self.hold_to(coins, |_| until)?.is_some())
+    }
+
+    /// [`Claims::hold_until`] the time that `end` makes of the time the file is ours: another process can have it
+    /// for a while first. Returns when the hold ends, which is later where this process had one of `coins` for longer
+    /// already, or `None` when nothing is held.
+    fn hold_to(
+        &self,
+        coins: &[OutPoint],
+        end: impl FnOnce(u64) -> u64,
+    ) -> Result<Option<u64>, String> {
         let holder = self.holder.clone();
         self.with_lock(true, |state, now| {
             let elsewhere = state.held_elsewhere(&holder, now);
             if coins.iter().any(|coin| elsewhere.contains(coin)) {
-                return (false, false);
+                return (None, false);
             }
-            state
-                .coins
-                .retain(|(coin, who, _)| !(who == &holder && coins.contains(coin)));
-            state
-                .coins
-                .extend(coins.iter().map(|coin| (*coin, holder.clone(), until)));
-            (true, true)
+            let until = end(now);
+            let mut kept = until;
+            for coin in coins {
+                let own = state
+                    .coins
+                    .iter_mut()
+                    .find(|(held, who, _)| held == coin && *who == holder);
+                match own {
+                    Some((_, _, end)) => {
+                        *end = until.max(*end);
+                        kept = kept.max(*end);
+                    }
+                    None => state.coins.push((*coin, holder.clone(), until)),
+                }
+            }
+            (Some(kept), true)
         })
     }
 
@@ -322,8 +343,8 @@ impl WalletClaims for Claims {
         self.held_by_others()
     }
 
-    fn hold(&self, coins: &[OutPoint], seconds: u64) -> Result<bool, String> {
-        self.hold_until(coins, unix_now().saturating_add(seconds))
+    fn hold(&self, coins: &[OutPoint], seconds: u64) -> Result<Option<u64>, String> {
+        self.hold_to(coins, |now| now.saturating_add(seconds))
     }
 
     fn fresh_address(
@@ -411,6 +432,50 @@ mod tests {
             std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
             0o600
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_hold_is_not_cut_short_by_a_later_one() {
+        let (dir, wallet) = wallet_in_new_dir("longest");
+        let claims = Claims::open(&wallet).unwrap();
+        let now = unix_now();
+        // A maker has signed for the first coin's round, and then shows its taker the coin again.
+        assert!(claims.hold_until(&[coin(1)], now + 600).unwrap());
+        assert!(claims.hold_until(&[coin(1), coin(2)], now + 300).unwrap());
+        // It signs for the second one too: that hold gets longer.
+        assert!(claims.hold_until(&[coin(2)], now + 900).unwrap());
+        let text = std::fs::read_to_string(dir.join("wallet.json.claims")).unwrap();
+        let ends: Vec<_> = text
+            .lines()
+            .map(|line| {
+                let fields: Vec<&str> = line.split(' ').collect();
+                (fields[1].to_string(), fields[3].parse::<u64>().unwrap())
+            })
+            .collect();
+        assert_eq!(
+            ends,
+            vec![
+                (coin(1).to_string(), now + 600),
+                (coin(2).to_string(), now + 900)
+            ]
+        );
+        // Letting go ends it at once all the same.
+        claims.release(&[coin(1)]).unwrap();
+        let other = Claims::open(&wallet).unwrap();
+        assert_eq!(other.held_by_others().unwrap(), HashSet::from([coin(2)]));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_hold_answers_with_the_end_the_file_keeps() {
+        let (dir, wallet) = wallet_in_new_dir("kept-end");
+        let claims = Claims::open(&wallet).unwrap();
+        // The clock was set back after the first hold, so the second one asks for an earlier end.
+        let kept = unix_now() + 900;
+        assert!(claims.hold_until(&[coin(1)], kept).unwrap());
+        let end = WalletClaims::hold(&claims, &[coin(1), coin(2)], 600).unwrap();
+        assert_eq!(end, Some(kept));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -571,6 +636,33 @@ mod tests {
         });
         let held = Claims::open(&wallet).unwrap().held_by_others().unwrap();
         assert_eq!(held, (0..80).map(coin).collect());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_hold_lasts_its_seconds_from_when_it_is_written() {
+        let (dir, wallet) = wallet_in_new_dir("waits");
+        let file = dir.join("wallet.json.claims");
+        let maker = Claims::open(&wallet).unwrap();
+        assert!(maker.hold_until(&[coin(1)], unix_now() + 600).unwrap());
+        // Another process has the file while the maker asks.
+        let other = std::fs::File::open(&file).unwrap();
+        other.lock().unwrap();
+        let freed = std::thread::scope(|scope| {
+            let held = scope.spawn(|| WalletClaims::hold(&maker, &[coin(2)], 60));
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            let freed = unix_now();
+            other.unlock().unwrap();
+            held.join().unwrap().unwrap();
+            freed
+        });
+        let text = std::fs::read_to_string(&file).unwrap();
+        let end = text
+            .lines()
+            .find(|line| line.contains(&coin(2).to_string()))
+            .and_then(|line| line.rsplit(' ').next()?.parse::<u64>().ok())
+            .unwrap();
+        assert!(end >= freed + 60, "{end} is less than 60 after {freed}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
