@@ -177,7 +177,9 @@ fn answer(mut stream: UnixStream, desk: &Desk, undecided: Counted) -> std::io::R
     let line = request(&mut stream)?;
     // Another connection may bring the same request, one that was given up on, say, and have it taken on after this one
     // was refused: what frees a place for it can come in between. So a refusal is the last word only if there is none.
-    // Those are counted before the journal is read, which has what they brought once they count no more.
+    // Those are counted before the journal is read, which has what they brought once they count no more. One that is not
+    // accepted yet is not counted: connections are accepted in the order they were made in, so whoever has this answer
+    // made it later, and has that one's answer to wait for.
     let refuse = |id: Option<&IntentId>, why: &str, sure: bool| {
         let sure = sure && undecided.alone();
         refusal(&desk.journal, id, why, sure)

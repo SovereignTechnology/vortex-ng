@@ -92,6 +92,9 @@ pub(crate) struct Entry {
     /// It was told at the end of its time that nothing had gone out. Whoever asked relies on it that nothing will, so
     /// nothing does, whatever the clock says later: it may be set back, or be behind after a restart.
     pub(crate) late: bool,
+    /// Another transaction took the place of its own, as deep as the request asks for. That is written here before the
+    /// channel is let go, and from then on its own is never sent again, whatever becomes of the other one.
+    pub(crate) given_up: bool,
     /// Why it failed or was given up; before that, why its round stopped.
     pub(crate) reason: Option<String>,
 }
@@ -104,6 +107,7 @@ impl Entry {
             state: State::Accepted,
             round: None,
             late: false,
+            given_up: false,
             reason: None,
         }
     }
@@ -150,6 +154,7 @@ impl Entry {
             "received_unix": self.received_unix,
             "state": self.state.name(),
             "late": self.late,
+            "given_up": self.given_up,
             "reason": self.reason,
             "round": self.round.as_ref().map(|round| json!({
                 "from_height": round.from_height,
@@ -221,15 +226,18 @@ impl Entry {
             state: State::named(&fields.text("state")?)?,
             round,
             late: fields.truth("late")?,
+            given_up: fields.truth("given_up")?,
             reason,
         };
         fields.end()?;
         // What must have happened by then, or the request would be run again, or followed by nobody.
         let has_tx = entry.tx().is_some();
         let sound = match entry.state {
-            State::Accepted | State::Failed => !has_tx,
-            State::PendingChannel => entry.funding().is_some() && !has_tx,
-            State::Broadcast | State::Confirmed | State::Conflicted => has_tx,
+            State::Accepted | State::Failed => !has_tx && !entry.given_up,
+            State::PendingChannel => entry.funding().is_some() && !has_tx && !entry.given_up,
+            State::Broadcast => has_tx,
+            State::Confirmed => has_tx && !entry.given_up,
+            State::Conflicted => has_tx && entry.given_up,
         };
         if !sound {
             return Err("its state does not go with what it tells of its round".into());
@@ -725,6 +733,7 @@ pub(crate) mod tests {
                 e.round.as_mut().unwrap().tx = Some(tx(&[1], 7));
                 e.state = State::Broadcast;
             }),
+            Box::new(|e| e.given_up = true),
             Box::new(|e| {
                 e.state = State::Conflicted;
                 e.reason = Some("a \"reason\"\nof two lines".into());
@@ -787,8 +796,9 @@ pub(crate) mod tests {
             std::fs::write(&path, damaged.to_string()).unwrap();
             assert!(Journal::open(&wallet).is_err(), "{damaged}");
         };
-        let loses: [Damage; 4] = [
+        let loses: [Damage; 5] = [
             |v| drop(v.as_object_mut().unwrap().remove("late")),
+            |v| drop(v.as_object_mut().unwrap().remove("given_up")),
             |v| drop(v["round"].as_object_mut().unwrap().remove("asked")),
             |v| drop(v["round"].as_object_mut().unwrap().remove("tx")),
             |v| drop(v.as_object_mut().unwrap().remove("round")),
@@ -802,6 +812,13 @@ pub(crate) mod tests {
             lose(whole, |v| *v = json!({}));
         }
         lose(&pending, |v| v["round"]["asked"] = Value::Null);
+        for whole in [&asked, &pending] {
+            lose(whole, |v| v["given_up"] = true.into());
+        }
+        lose(&sent, |v| v["state"] = "conflicted".into());
+        let mut given_up = sent.clone();
+        given_up["given_up"] = true.into();
+        lose(&given_up, |v| v["state"] = "confirmed".into());
         for change in [
             |v: &mut Value| v["round"] = Value::Null,
             |v: &mut Value| v["round"]["tx"] = Value::Null,
