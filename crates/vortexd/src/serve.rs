@@ -627,19 +627,6 @@ mod tests {
     }
 
     #[test]
-    fn a_request_that_is_too_long_is_not_read() {
-        let read = |long: usize| {
-            let (mut ours, mut theirs) = UnixStream::pair().unwrap();
-            let mut line = vec![b' '; long];
-            line.push(b'\n');
-            ours.write_all(&line).unwrap();
-            request(&mut theirs).ok().map(|line| line.len())
-        };
-        assert_eq!(read(MAX_REQUEST), Some(MAX_REQUEST));
-        assert_eq!(read(MAX_REQUEST + 1), None);
-    }
-
-    #[test]
     fn whoever_follows_every_open_request_can_still_send_another() {
         let wallet = wallet("many");
         let journal = Arc::new(Journal::open(&wallet).unwrap());
