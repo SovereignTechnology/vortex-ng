@@ -25,7 +25,9 @@ use vortex_ng_wallet::MIXDEPTHS;
 use vortex_ng_wallet::file::WalletFile;
 
 use crate::avoid::{AVOID_FOR_SECS, AvoidLog};
-use crate::coins::{Pick, open_pit_wallet, spendable_coins, taker_failed, wallet_coins};
+use crate::coins::{
+    Pick, open_pit_wallet, spendable_coins, spent_meanwhile, taker_failed, wallet_coins,
+};
 use crate::podle_log::PodleLog;
 use crate::{Failure, Host, Pays, Plan, Source, Stage, failed, lnd, network_name};
 
@@ -530,7 +532,17 @@ pub fn coinjoin(
         },
     };
     // Coins another command on this wallet holds (a maker's round, a joinstr pool) are not ours to spend.
-    let held = claims.held_by_others().map_err(failed)?;
+    let mut held = claims.held_by_others().map_err(failed)?;
+    // Nor are those that a transaction in no block yet spends: chosen, they would only end the round further down.
+    let mut spent = spent_meanwhile(&chain, &pit_wallet, mixdepth, height)?;
+    spent.retain(|coin| !held.contains(coin));
+    if !spent.is_empty() {
+        println!(
+            "Left out: {} coin(s) of mixdepth {mixdepth} that a transaction in no block yet has spent.",
+            spent.len()
+        );
+    }
+    held.extend(spent);
     // A sweep's coins: all of the mixdepth it may spend. The amount the offers are chosen for is what is left
     // after the most the makers may charge and the mining fee estimate; the round itself pays that or less.
     let swept = if sweep {

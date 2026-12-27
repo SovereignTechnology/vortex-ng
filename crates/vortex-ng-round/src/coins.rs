@@ -4,6 +4,7 @@ use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::path::Path;
 
+use vortex_ng_chain::ChainLookup;
 use vortex_ng_core::bitcoin::{OutPoint, TxOut};
 use vortex_ng_core::lnclose::CloseEvidence;
 use vortex_ng_core::offer::Pit;
@@ -87,7 +88,25 @@ fn confirmed_coins_with_origin(
         .collect())
 }
 
-/// The confirmed coins of `mixdepth` a round may spend: none another command holds, and only what `pick` takes.
+/// The coins of `mixdepth` that look unspent to the wallet and are not: a transaction spends them that is in no block
+/// yet, or in none of those the wallet has read.
+pub(crate) fn spent_meanwhile(
+    chain: &impl ChainLookup,
+    pit_wallet: &PitWallet,
+    mixdepth: u32,
+    height: u32,
+) -> Result<Vec<OutPoint>, Failure> {
+    let mut spent = Vec::new();
+    for coin in confirmed_coins(pit_wallet, mixdepth, height)? {
+        let outpoint = coin.utxo.outpoint;
+        if chain.utxo(&outpoint).map_err(failed)?.is_none() {
+            spent.push(outpoint);
+        }
+    }
+    Ok(spent)
+}
+
+/// The confirmed coins of `mixdepth` a round may spend: none of `held`, and only what `pick` takes.
 pub(crate) fn spendable_coins(
     pick: Pick,
     pit_wallet: &PitWallet,
@@ -96,9 +115,8 @@ pub(crate) fn spendable_coins(
     held: &HashSet<OutPoint>,
 ) -> Result<Vec<Coin>, Failure> {
     let mut candidates = confirmed_coins_with_origin(pit_wallet, mixdepth, height)?;
-    // Coins another command on this wallet holds are not ours to spend.
     candidates.retain(|(coin, _)| !held.contains(&coin.utxo.outpoint));
-    // Nor is a coinbase output under 100 blocks deep: it would make the round's whole transaction invalid, and a
+    // A coinbase output under 100 blocks deep is not taken: it would make the round's whole transaction invalid, and a
     // sweep takes every coin of the mixdepth, so each try would fail the same way.
     let mut mature = Vec::with_capacity(candidates.len());
     for (coin, origin) in candidates {
@@ -184,4 +202,93 @@ pub(crate) fn wallet_coins(
         .map(|coin| (coin.utxo.outpoint, coin.utxo.txout.clone()))
         .collect();
     Ok((inputs, podle))
+}
+
+#[cfg(test)]
+mod tests {
+    use vortex_ng_chain::Utxo;
+    use vortex_ng_core::bitcoin::blockdata::constants::genesis_block;
+    use vortex_ng_core::bitcoin::hashes::Hash;
+    use vortex_ng_core::bitcoin::{
+        Amount, Block, Network, ScriptBuf, Transaction, TxIn, Txid, absolute, transaction,
+    };
+    use vortex_ng_wallet::Seed;
+
+    use super::*;
+
+    /// The BIP39 test mnemonic (a public test vector, not anyone's wallet).
+    const WORDS: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+
+    /// A node that has this coin unspent, and no other.
+    struct Node(OutPoint);
+
+    impl ChainLookup for Node {
+        fn utxo(&self, outpoint: &OutPoint) -> Result<Option<Utxo>, String> {
+            Ok((*outpoint == self.0).then(|| Utxo {
+                value: Amount::from_sat(1_000_000),
+                script_pubkey: ScriptBuf::new(),
+                confirmations: 1,
+                coinbase: false,
+            }))
+        }
+        fn tip_height(&self) -> Result<u32, String> {
+            Ok(1)
+        }
+        fn block_time(&self, _: u32) -> Result<u32, String> {
+            Err("nobody asks for this".into())
+        }
+    }
+
+    /// A `tr0` wallet that has read a block with one transaction, which pays a coin to the receive address of each of
+    /// `to`, a mixdepth and an index; and those coins.
+    fn paid(to: &[(u32, u32)]) -> (PitWallet, Vec<OutPoint>) {
+        let seed = Seed::from_mnemonic(WORDS, "", Network::Regtest).unwrap();
+        let mut wallet = PitWallet::new(&seed, Pit::Tr0).unwrap();
+        let output = to.iter().map(|(mixdepth, index)| TxOut {
+            value: Amount::from_sat(1_000_000),
+            script_pubkey: wallet
+                .peek_address(*mixdepth, false, *index)
+                .unwrap()
+                .script_pubkey(),
+        });
+        let tx = Transaction {
+            version: transaction::Version::TWO,
+            lock_time: absolute::LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint {
+                    txid: Txid::from_byte_array([7; 32]),
+                    vout: 0,
+                },
+                ..TxIn::default()
+            }],
+            output: output.collect(),
+        };
+        let txid = tx.compute_txid();
+        let genesis = genesis_block(Network::Regtest);
+        let mut header = genesis.header;
+        header.prev_blockhash = genesis.block_hash();
+        let block = Block {
+            header,
+            txdata: vec![tx],
+        };
+        wallet.apply_block(&block, 1).unwrap();
+        let coins = (0..).take(to.len()).map(|vout| OutPoint { txid, vout });
+        (wallet, coins.collect())
+    }
+
+    #[test]
+    fn a_coin_that_a_transaction_in_no_block_yet_spends_is_left_alone() {
+        let (wallet, coins) = paid(&[(0, 0), (0, 1), (1, 0)]);
+        // The wallet has them all unspent, and the node one of them.
+        let node = Node(coins[1]);
+        let spent = spent_meanwhile(&node, &wallet, 0, 1).unwrap();
+        assert_eq!(spent, [coins[0]]);
+        let any = Pick {
+            least: 1,
+            closes_only: false,
+        };
+        let left = spendable_coins(any, &wallet, 0, 1, &HashSet::from_iter(spent)).unwrap();
+        let left: Vec<OutPoint> = left.into_iter().map(|coin| coin.utxo.outpoint).collect();
+        assert_eq!(left, [coins[1]]);
+    }
 }

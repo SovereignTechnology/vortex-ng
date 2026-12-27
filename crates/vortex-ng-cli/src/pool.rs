@@ -3,8 +3,8 @@
 //!
 //! A pool spends one coin of the wallet worth its denomination plus 500 to 5000 sats, and pays one output of
 //! the denomination less a share of the mining fee to the next mixdepth. The coin is held in
-//! `<wallet>.claims` for the pool's lifetime, so a maker or a `coinjoin` on the same wallet never puts it into
-//! a round of theirs, and the output address is taken there, so no other round pays it.
+//! `<wallet>.claims` until twenty minutes after the pool closes, so a maker or a `coinjoin` on the same wallet never
+//! puts it into a round of theirs, and the output address is taken there, so no other round pays it.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -21,6 +21,7 @@ use vortex_ng_core::tx::random_bytes;
 use vortex_ng_joinstr::pool::Pool;
 use vortex_ng_joinstr::rules;
 use vortex_ng_joinstr::session::{Finished, MAX_PEERS, Peer, SessionError, can_be_shown};
+use vortex_ng_maker::SIGNED_HOLD;
 use vortex_ng_node::NodeError;
 use vortex_ng_node::joinstr::{
     Hosting, LONGEST_OPEN, RoundTimes, join_pool, list_pools, pool_client, run_pool, same_relay,
@@ -56,8 +57,8 @@ const INPUT_WAIT: Duration = Duration::from_secs(1_800);
 const SPREAD: Duration = Duration::from_secs(10);
 /// How long after a pool closes its round may still finish.
 const AFTER_CLOSE: u64 = 600;
-/// How much longer than that its coin is held: the others' clocks may be behind ours, and their rounds end later then.
-const HELD_LONGER: u64 = 300;
+/// Seconds a coin is held while the user reads what is about to happen to it.
+const WHILE_ASKING: u64 = 600;
 /// How old the best block of a node that has caught up may be, in seconds. Three hours without a block are not to be
 /// expected in the life of the chain.
 const BEHIND: u64 = 3 * 3_600;
@@ -419,9 +420,21 @@ fn coin_for(
     Ok((utxo.outpoint, utxo.txout, *keys.auth()))
 }
 
-/// Until when a coin that goes into `pool` is held.
-fn held_until(pool: &Pool) -> u64 {
-    u64::try_from(pool.timeout).unwrap_or(0) + AFTER_CLOSE + HELD_LONGER
+/// Hold `coin` for this process until `until`, unless another command has it.
+fn hold(claims: &Claims, coin: OutPoint, until: u64) -> Result<(), Failure> {
+    if claims.hold_until(&[coin], until).map_err(failed)? {
+        return Ok(());
+    }
+    Err(failed(
+        "another command on this wallet has just taken that coin",
+    ))
+}
+
+/// Until when a coin that goes into `pool` is held: [`SIGNED_HOLD`] past the end of its round.
+fn held_for(pool: &Pool) -> u64 {
+    u64::try_from(pool.timeout)
+        .unwrap_or(0)
+        .saturating_add(AFTER_CLOSE + SIGNED_HOLD)
 }
 
 /// Refuse to go on when `pool` has closed, because nobody can join it any more (R1.6), or when our `coin` is gone. The
@@ -442,15 +455,18 @@ fn or_let_go<T>(claims: &Claims, coin: OutPoint, step: Result<T, Failure>) -> Re
         && let Err(why) = claims.release(&[coin])
     {
         eprintln!(
-            "vortex-ng: the coin's hold could not be ended ({why}): the other commands on this wallet leave it alone \
-             until {} minutes after the pool closes.",
-            (AFTER_CLOSE + HELD_LONGER) / 60
+            "vortex-ng: the coin's hold could not be ended ({why}): if it stands, the other commands on this wallet \
+             leave the coin alone until {} minutes after the pool closes at the latest.",
+            (AFTER_CLOSE + SIGNED_HOLD) / 60
         );
     }
     step
 }
 
-/// Hold `coin` for `pool`'s lifetime, show what is about to happen, and ask.
+/// Show what is about to happen to `coin`, ask, and hold it for as long as a peer may use the signed input that is
+/// to go out: from here on nothing has to run for that, so it stands when this command is stopped or killed too.
+/// While the question stands the hold is a short one, since a command ended there has sent nothing. Then the coin is
+/// looked at once more: another command may have had it meanwhile, and spent it.
 fn hold_and_confirm(
     setup: &Setup,
     args: &Args,
@@ -459,12 +475,7 @@ fn hold_and_confirm(
     value: u64,
     role: &str,
 ) -> Result<(), Failure> {
-    let until = held_until(pool);
-    if !setup.claims.hold_until(&[coin], until).map_err(failed)? {
-        return Err(failed(
-            "another command on this wallet has just taken that coin",
-        ));
-    }
+    hold(&setup.claims, coin, unix_now().saturating_add(WHILE_ASKING))?;
     let next = (setup.mixdepth + 1) % MIXDEPTHS;
     println!("{role} {}", describe(pool, now()));
     println!(
@@ -484,38 +495,64 @@ fn hold_and_confirm(
              pool to know which output is yours."
         );
     }
+    println!(
+        "If you go on, no other command on this wallet takes the coin until {} minutes after the pool closes, also \
+         when this one is stopped. It is free at once only when this one fails before the coin's signature is out.",
+        (AFTER_CLOSE + SIGNED_HOLD) / 60
+    );
     if !args.flag("yes") && !secret::confirm("Proceed?").map_err(failed)? {
         return Err(failed("not confirmed: nothing was sent"));
     }
+    hold(&setup.claims, coin, held_for(pool))?;
     still_stands(pool, &coin, &setup.node)
 }
 
-/// Let go of `coin` when the `round` it was for has failed, unless our signed input `may_be_out`. Then whoever has
-/// those of all the others can still spend the coin, and nothing on this wallet may put it into another transaction
-/// while the round can go on without us. It is held `until` then.
-fn let_go_after<T>(
+/// Let go of a failed round's coin at once, or, when our signed input may be out (`registered`), hold it for as long
+/// as `pool` asks for ([`held_for`]), and for [`SIGNED_HOLD`] from now at least: the other peers can still finish the
+/// round with it, and another transaction with the coin would be a second signed spend of it. Returns what to say about
+/// it.
+fn after_a_failed_round(
     claims: &Claims,
     coin: OutPoint,
-    may_be_out: bool,
-    until: u64,
-    round: Result<T, Failure>,
-) -> Result<T, Failure> {
-    if !may_be_out {
-        return or_let_go(claims, coin, round);
+    pool: &Pool,
+    registered: bool,
+) -> Result<Option<String>, String> {
+    if !registered {
+        return claims.release(&[coin]).map(|()| None);
     }
-    if round.is_err() {
-        eprintln!(
-            "vortex-ng: our signed input may be with the other peers, and one of them may finish the round, or has \
-             done so: the other commands on this wallet leave the coin alone for {} more minutes.",
-            until.saturating_sub(unix_now()).div_ceil(60)
-        );
+    let now = unix_now();
+    let until = held_for(pool).max(now.saturating_add(SIGNED_HOLD));
+    if !claims.hold_until(&[coin], until)? {
+        return Err("another command on this wallet has taken the coin already".into());
     }
-    round
+    Ok(Some(format!(
+        "vortex-ng: our signed input may be with the other peers, and one of them may finish the round, or has done \
+         so: no command on this wallet takes the coin for the next {} minutes.",
+        (until - now).div_ceil(60)
+    )))
 }
 
-/// Run our peer in `pool` to the end, check and broadcast the transaction. The coin's hold stays until it runs out when
-/// the transaction went out (by then the node shows the coin spent), or when it still may ([`let_go_after`]), and goes
-/// at once otherwise.
+/// Our peer in `pool`: `coin` in, shown with the transaction it comes from, a fresh address of the next mixdepth out.
+fn our_peer(
+    setup: &mut Setup,
+    pool: &Pool,
+    coin: (OutPoint, vortex_ng_core::bitcoin::TxOut, SecretKey),
+) -> Result<Peer, Failure> {
+    let (outpoint, txout, key) = coin;
+    let next = (setup.mixdepth + 1) % MIXDEPTHS;
+    let address = setup
+        .claims
+        .fresh_address(&mut setup.wallet, next, false)
+        .map_err(failed)?;
+    let previous = setup.wallet.created_by(setup.mixdepth, &outpoint);
+    let peer =
+        Peer::new(pool.clone(), setup.network, address, outpoint, txout, key).map_err(failed)?;
+    Ok(peer.showing(previous.map_err(failed)?))
+}
+
+/// Run our peer in `pool` to the end, check and broadcast the transaction. The coin's hold stays until it runs
+/// out when the transaction went out (by then the node shows the coin spent); for one that did not, see
+/// [`after_a_failed_round`].
 fn run_and_broadcast(
     mut setup: Setup,
     pool: &Pool,
@@ -524,37 +561,37 @@ fn run_and_broadcast(
     coin: (OutPoint, vortex_ng_core::bitcoin::TxOut, SecretKey),
 ) -> Result<(), Failure> {
     let outpoint = coin.0;
-    let mut may_be_out = false;
-    let done = round(&mut setup, pool, pool_key, hosting, coin, &mut may_be_out);
-    let (txid, outputs, paid) =
-        let_go_after(&setup.claims, outpoint, may_be_out, held_until(pool), done)?;
-    println!(
-        "Broadcast {txid}: {outputs} peers, {} sat each",
-        paid.to_sat()
-    );
-    Ok(())
+    let ours = our_peer(&mut setup, pool, coin);
+    let mut peer = or_let_go(&setup.claims, outpoint, ours)?;
+    match round(&mut setup, pool, pool_key, hosting, &mut peer) {
+        Ok((txid, outputs, paid)) => {
+            println!(
+                "Broadcast {txid}: {outputs} peers, {} sat each",
+                paid.to_sat()
+            );
+            Ok(())
+        }
+        Err(e) => {
+            match after_a_failed_round(&setup.claims, outpoint, pool, peer.has_registered()) {
+                Ok(None) => {}
+                Ok(Some(held)) => eprintln!("{held}"),
+                Err(why) => eprintln!("vortex-ng: the coin's hold could not be changed: {why}"),
+            }
+            Err(e)
+        }
+    }
 }
 
-/// One pool round, from our registration to the broadcast: the txid, the number of outputs, and what each pays. It
-/// notes when our signed input `may_be_out`.
+/// `peer`'s round in `pool`, from its registration to the broadcast: the txid, the number of outputs, and what each
+/// pays.
 fn round(
     setup: &mut Setup,
     pool: &Pool,
     pool_key: SecretKey,
     hosting: bool,
-    coin: (OutPoint, vortex_ng_core::bitcoin::TxOut, SecretKey),
-    may_be_out: &mut bool,
+    peer: &mut Peer,
 ) -> Result<(Txid, usize, Amount), Failure> {
-    let (outpoint, txout, key) = coin;
     let next = (setup.mixdepth + 1) % MIXDEPTHS;
-    let address = setup
-        .claims
-        .fresh_address(&mut setup.wallet, next, false)
-        .map_err(failed)?;
-    let previous = setup.wallet.created_by(setup.mixdepth, &outpoint);
-    let mut peer = Peer::new(pool.clone(), setup.network, address, outpoint, txout, key)
-        .map_err(failed)?
-        .showing(previous.map_err(failed)?);
     let closes = u64::try_from(pool.timeout).unwrap_or(0);
     let ends = closes + AFTER_CLOSE;
     let at = |time: u64| Instant::now() + Duration::from_secs(time.saturating_sub(unix_now()));
@@ -582,15 +619,14 @@ fn round(
             autct: None,
         });
         let fresh = || setup.claims.fresh_address(&mut setup.wallet, next, false);
-        let round = run_pool(&mut peer, &mut client, host, &setup.node, fresh, times)
+        let round = run_pool(peer, &mut client, host, &setup.node, fresh, times)
             .await
             .map_err(failed);
         client.shutdown().await;
         round
-    });
-    *may_be_out = peer.has_registered();
-    let finished = finished?;
-    setup.node.publish(&finished, &outpoint, held_until(pool))?;
+    })?;
+    let coin = peer.our_coin().0;
+    setup.node.publish(&finished, &coin, held_for(pool))?;
     let Finished { tx, ours, .. } = finished;
     let paid = tx.output.first().map_or(Amount::ZERO, |o| o.value);
     Ok((ours.txid, tx.output.len(), paid))
@@ -1075,19 +1111,6 @@ mod tests {
         let failure = or_let_go::<()>(&ours, coin, Err(failed("a step")));
         assert_eq!(why(failure), "a step");
         assert!(other.held_by_others().unwrap().is_empty());
-        // Nor when the others may have our input, whatever became of the round.
-        assert!(ours.hold_until(&[coin], unix_now() + 60).unwrap());
-        for (may_be_out, done, held) in [
-            (true, Ok(()), true),
-            (true, Err(failed("a round")), true),
-            (false, Ok(()), true),
-            (false, Err(failed("a round")), false),
-        ] {
-            let failure = done.is_err();
-            let round = let_go_after(&ours, coin, may_be_out, unix_now() + 60, done);
-            assert_eq!(round.is_err(), failure);
-            assert_eq!(other.held_by_others().unwrap().contains(&coin), held);
-        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1458,5 +1481,65 @@ mod tests {
             assert_eq!(fake.asked(), asked);
             assert_eq!(done.is_ok(), held > 0);
         }
+    }
+
+    #[test]
+    fn a_coin_we_signed_for_stays_held_after_a_failed_round() {
+        let dir = std::env::temp_dir().join(format!(
+            "vortex-ng-cli-pool-{}-{:016x}",
+            std::process::id(),
+            random_u64()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let wallet = dir.join("wallet.json");
+        let ours = Claims::open(&wallet).unwrap();
+        let other = Claims::open(&wallet).unwrap();
+        let coin = OutPoint {
+            txid: Txid::from_byte_array([1; 32]),
+            vout: 0,
+        };
+        let key = SecretKey::from_slice(&[1; 32]).unwrap();
+        let open_until =
+            |closes| Pool::create(&key, "p", 0.001, 2, closes, "wss://relay.example", 1.0).unwrap();
+        let closing = open_until(now() + 30);
+        // Our input never went out: the coin is free at once.
+        assert!(ours.hold_until(&[coin], unix_now() + 60).unwrap());
+        assert_eq!(after_a_failed_round(&ours, coin, &closing, false), Ok(None));
+        assert!(other.held_by_others().unwrap().is_empty());
+        // It did: held, and for longer than the round's own hold.
+        let until = || -> u64 {
+            let file = std::fs::read_to_string(dir.join("wallet.json.claims")).unwrap();
+            file.trim().rsplit(' ').next().unwrap().parse().unwrap()
+        };
+        assert!(ours.hold_until(&[coin], unix_now() + 60).unwrap());
+        let said = |pool: &Pool| {
+            let said = after_a_failed_round(&ours, coin, pool, true);
+            said.unwrap().unwrap()
+        };
+        let text = said(&closing);
+        assert!(text.contains("the next 21 minutes"), "{text}");
+        assert_eq!(until(), held_for(&closing));
+        assert!(other.held_by_others().unwrap().contains(&coin));
+        // A pool that is open for hours yet can finish until then, without us.
+        let closes = now() + 36_000;
+        let open = open_until(closes);
+        hold(&ours, coin, held_for(&open)).unwrap();
+        let text = said(&open);
+        assert!(text.contains("the next 620 minutes"), "{text}");
+        let ends = u64::try_from(closes).unwrap() + AFTER_CLOSE;
+        assert_eq!(until(), ends + SIGNED_HOLD);
+        // The broadcast took until long after the close.
+        ours.release(&[coin]).unwrap();
+        let mut closed = open_until(now() + 30);
+        closed.timeout = now() - 3_600;
+        let text = said(&closed);
+        assert!(text.contains("the next 10 minutes"), "{text}");
+        assert!(until() >= unix_now() + SIGNED_HOLD - 60);
+        // Our own hold had run out, and another command has the coin: nothing is said to be held.
+        ours.release(&[coin]).unwrap();
+        assert!(other.hold_until(&[coin], unix_now() + 60).unwrap());
+        assert!(after_a_failed_round(&ours, coin, &closing, true).is_err());
+        assert!(hold(&ours, coin, unix_now() + 60).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
