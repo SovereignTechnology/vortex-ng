@@ -1707,11 +1707,15 @@ mod tests {
         let relay = mock_relay().await;
         let url = relay.url().await.to_string();
         let keys = Keys::generate();
-        let pool = connect(keys.clone(), &url).await;
-        for kind in [Kind::EncryptedDirectMessage, Kind::EventDeletion] {
+        let mut pool = connect(keys.clone(), &url).await;
+        let output = direct(&keys, &pool.public_key(), "output").unwrap();
+        for (kind, content) in [
+            (output.kind, output.content.as_str()),
+            (Kind::EventDeletion, ""),
+        ] {
             // One more than the SDK lets through unless it is told otherwise.
             let many = (0..2_000).map(|_| Tag::parse(["x"]).unwrap());
-            let event = EventBuilder::new(kind, "")
+            let event = EventBuilder::new(kind, content)
                 .tag(Tag::public_key(keys.public_key()))
                 .tags(many);
             let event = event.finalize(&keys).unwrap();
@@ -1725,6 +1729,8 @@ mod tests {
             ..OwnMessages::default()
         };
         assert_eq!(pool.own_messages(), known);
+        // It is counted, and it is read as well.
+        assert_eq!(read(&mut pool, WAIT).await, Some(("output".into(), true)));
     }
 
     #[tokio::test(flavor = "multi_thread")]

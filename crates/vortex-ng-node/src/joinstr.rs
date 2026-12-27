@@ -2922,6 +2922,24 @@ mod tests {
     }
 
     #[test]
+    fn our_node_is_left_alone_for_a_while_after_its_answer() {
+        let ([mut peer, _], _) = both_registered(217, 2);
+        let mut unsettled = Unsettled::new();
+        // However long that took.
+        let answered = Arc::new(Mutex::new(Instant::now()));
+        let answers = Arc::clone(&answered);
+        let slow = move |_: &OutPoint| {
+            std::thread::sleep(Duration::from_millis(20));
+            *answers.lock().unwrap() = Instant::now();
+            false
+        };
+        let slow = Changes::at(slow, chain(), chain());
+        let looked = unsettled.look(&slow, &mut peer, &mut VecDeque::new());
+        assert_eq!(looked, Ok(None));
+        assert!(unsettled.at >= *answered.lock().unwrap() + LOOK_AGAIN);
+    }
+
+    #[test]
     fn a_doubtful_coin_is_asked_about_until_our_node_answers() {
         let ([mut peer, _], _) = both_registered(217, 2);
         let mut actions = VecDeque::new();
@@ -3895,23 +3913,30 @@ mod tests {
     async fn a_pool_that_has_closed_answers_no_join_request() {
         let relay = mock_relay().await;
         let url = relay.url().await.to_string();
-        let pool_key = key(219);
-        let pool = Pool::create(&pool_key, "p", 0.001, 2, now() - 1, &url, 2.5).unwrap();
-        let creator = tokio::spawn(host(pool.clone(), pool_key, WAIT));
-        // It is there: its output is out.
-        let mut member = Member::of(&pool, &pool_key).await;
-        let first = member.hears(WAIT).await;
-        assert!(
-            matches!(first, Some(PoolMessage::Output { .. })),
-            "{first:?}"
-        );
-        let join = PoolMessage::JoinPool {
-            autct_proof: None,
-            autct_token: None,
+        let closed = |byte| {
+            let pool = Pool::create(&key(byte), "p", 0.001, 2, now() - 1, &url, 2.5).unwrap();
+            (key(byte), pool)
         };
-        let late = ask_to_join(&pool, &join, Duration::from_secs(2)).await;
-        assert_eq!(late, None);
-        creator.abort();
+        let (pool_key, pool) = closed(230);
+        let proving = pool.require_autct("autct-1-2-3-4-5.aks", 0, 1, "");
+        // The second one does not even refuse a request without a proof.
+        for (pool_key, pool) in [closed(219), (pool_key, proving.unwrap())] {
+            let creator = tokio::spawn(host(pool.clone(), pool_key, WAIT));
+            // It is there: its output is out.
+            let mut member = Member::of(&pool, &pool_key).await;
+            let first = member.hears(WAIT).await;
+            assert!(
+                matches!(first, Some(PoolMessage::Output { .. })),
+                "{first:?}"
+            );
+            let join = PoolMessage::JoinPool {
+                autct_proof: None,
+                autct_token: None,
+            };
+            let late = ask_to_join(&pool, &join, Duration::from_secs(2)).await;
+            assert_eq!(late, None);
+            creator.abort();
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
