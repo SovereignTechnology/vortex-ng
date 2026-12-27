@@ -43,8 +43,9 @@ pub enum TxError {
     Key(&'static str),
     /// The PSBT cannot be read, or is not a registration (R6.1, R6.2, R6.4).
     Registration(&'static str),
-    /// The registration is for other outputs than the pool's template (R7.2). It has a signature, which is not a false
-    /// one as far as it can be checked here. Another client may count the coin, whatever we make of it.
+    /// Not for the outputs of the pool's template (R7.2), or not for the recovery round's transaction. What
+    /// [`read_registration`] says this of has a signature, which is not a false one as far as it can be checked here:
+    /// another client may count the coin, whatever we make of it.
     Outputs,
     /// The registration's signature does not verify.
     Signature,
@@ -534,6 +535,7 @@ mod tests {
 
     use bitcoin::consensus::encode::deserialize_partial;
     use bitcoin::key::TapTweak;
+    use bitcoin::script::{Builder, PushBytes};
     use bitcoin::{Address, Network, Txid};
 
     use super::*;
@@ -920,19 +922,37 @@ mod tests {
             read_registration(&psbt.to_string(), Some(&other)),
             Err(TxError::Signature)
         );
-        // Others may count a coin of a kind that we do not take, and then they count its outputs.
+        // Others may count a coin of a kind that we do not take, and then they count its outputs: a nested one...
         let mut nested = Psbt::from_str(&texts[0]).unwrap();
-        nested.inputs[0].final_script_sig = Some(ScriptBuf::from_bytes(vec![0x51]));
-        for (template, why) in [
-            (
-                &pool.template,
-                TxError::Registration("a scriptSig on a segwit coin"),
-            ),
-            (&other, TxError::Outputs),
-        ] {
-            let read = read_registration(&nested.to_string(), Some(template));
-            assert_eq!(read, Err(why));
-        }
+        let coin = nested.inputs[0].witness_utxo.as_mut().unwrap();
+        let redeem = <&PushBytes>::try_from(coin.script_pubkey.as_bytes()).unwrap();
+        let script_sig = Builder::new().push_slice(redeem).into_script();
+        coin.script_pubkey = coin.script_pubkey.to_p2sh();
+        nested.inputs[0].final_script_sig = Some(script_sig);
+        let nested = nested.to_string();
+        assert_eq!(
+            read_registration(&nested, Some(&pool.template)),
+            Err(TxError::Registration("a scriptSig on a segwit coin"))
+        );
+        assert_eq!(
+            read_registration(&nested, Some(&other)),
+            Err(TxError::Outputs)
+        );
+        // ... and one whose signature cannot be checked here.
+        let mut unchecked = Psbt::from_str(&texts[0]).unwrap();
+        let script = ScriptBuf::from_bytes(vec![0x51]).to_p2wsh();
+        unchecked.inputs[0]
+            .witness_utxo
+            .as_mut()
+            .unwrap()
+            .script_pubkey = script;
+        unchecked.inputs[0].final_script_witness = Some(Witness::from_slice(&[[7u8; 3]]));
+        let unchecked = unchecked.to_string();
+        assert!(read_registration(&unchecked, Some(&pool.template)).is_ok());
+        assert_eq!(
+            read_registration(&unchecked, Some(&other)),
+            Err(TxError::Outputs)
+        );
         // A registration without the empty final scriptSig is accepted too (R6.5).
         let mut bare = Psbt::from_str(&texts[1]).unwrap();
         bare.inputs[0].final_script_sig = None;

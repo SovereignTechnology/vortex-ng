@@ -25,10 +25,10 @@
 //!
 //! What a peer can be made to keep is bounded, and only what may still count takes room. When that was not enough,
 //! somebody's registration may be missing here. So it may when more outputs were registered than there are places
-//! ([`Peer::has_surplus`]), because some leave the round then. Somebody is missing for certain when a coin was
-//! registered for other outputs than those we count ([`Peer::is_split`]). Then there is no recovery round for us:
-//! under a ring without some of the others, our signature would tell more about whose the new output is. Whether the
-//! transport may have lost messages is for it to judge.
+//! ([`Peer::has_surplus`]), because some leave the round then, and when a coin was registered for other outputs than
+//! those we count ([`Peer::is_split`]). Then there is no recovery round for us: under a ring without some of the
+//! others, our signature would tell more about whose the new output is. Whether the transport may have lost messages
+//! is for it to judge.
 
 use std::collections::VecDeque;
 
@@ -496,8 +496,8 @@ impl Peer {
         self.surplus
     }
 
-    /// Whether a coin was registered for other outputs than those we count. Whoever did that and we will not finish a
-    /// round together.
+    /// Whether a coin was registered for other outputs than those we count. That is a sign that somebody counts
+    /// those, and no proof: whoever is in the pool can make up such a coin.
     pub fn is_split(&self) -> bool {
         self.split
     }

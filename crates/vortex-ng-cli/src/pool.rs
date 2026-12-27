@@ -20,7 +20,7 @@ use vortex_ng_core::offer::Pit;
 use vortex_ng_core::tx::random_bytes;
 use vortex_ng_joinstr::pool::Pool;
 use vortex_ng_joinstr::rules;
-use vortex_ng_joinstr::session::{Finished, Peer, SessionError, can_be_shown};
+use vortex_ng_joinstr::session::{Finished, MAX_PEERS, Peer, SessionError, can_be_shown};
 use vortex_ng_node::NodeError;
 use vortex_ng_node::joinstr::{
     Hosting, LONGEST_OPEN, RoundTimes, join_pool, list_pools, pool_client, run_pool, same_relay,
@@ -40,8 +40,9 @@ use crate::tor::Way;
 use crate::wallet::{failed, network_name, parse};
 use crate::{Failure, secret, wallet};
 
-/// How far back announcements are read: a pool that is open now was announced within this.
-const LOOKBACK: u64 = LONGEST_OPEN as u64;
+/// How far back announcements are read. One that is older is not found, though its pool may still be open: joinstr sets
+/// no maximum. A pool comes on the list on its last day ([`LONGEST_OPEN`]).
+const LOOKBACK: u64 = 7 * 86_400;
 /// How long a joiner waits for the pool's credentials. A creator may keep the last place for somebody else for a minute
 /// and a half, more than once, and answers one request after another, each through Tor.
 const JOIN_WAIT: Duration = Duration::from_secs(300);
@@ -148,7 +149,8 @@ pub(crate) fn pools(rest: &[String]) -> Result<(), Failure> {
         println!("{}", describe(pool, now));
     }
     println!(
-        "{} open pool(s) over Tor without an aut-ct requirement",
+        "{} open pool(s) over Tor that close within a day, for {MAX_PEERS} peers at most and without an aut-ct \
+         requirement",
         pools.len()
     );
     Ok(())
@@ -502,8 +504,8 @@ fn let_go_after<T>(
     }
     if round.is_err() {
         eprintln!(
-            "vortex-ng: our signed input may be with the other peers, and one of them can still finish the round: the \
-             other commands on this wallet leave the coin alone for {} more minutes.",
+            "vortex-ng: our signed input may be with the other peers, and one of them may finish the round, or has \
+             done so: the other commands on this wallet leave the coin alone for {} more minutes.",
             until.saturating_sub(unix_now()).div_ceil(60)
         );
     }
@@ -620,7 +622,10 @@ fn chosen(pools: &[Pool], wanted: &str) -> Result<Pool, Failure> {
     let matching: Vec<&Pool> = pools.iter().filter(named).collect();
     match matching.as_slice() {
         [one] => Ok((*one).clone()),
-        [] => Err(failed(format!("no open pool {wanted} on those relays"))),
+        [] => Err(failed(format!(
+            "no open pool {wanted} on those relays, or none that this command joins: it has to close within a day, \
+             be reached over Tor, take {MAX_PEERS} peers at most and ask for no aut-ct proof"
+        ))),
         several => {
             let keys: Vec<&str> = several.iter().map(|p| p.public_key.as_str()).collect();
             Err(failed(format!(
