@@ -201,6 +201,15 @@ impl Proxy {
     }
 }
 
+/// The directory that goes when the test ends, however it does: wallets are in it.
+struct Gone(PathBuf);
+
+impl Drop for Gone {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// How the daemon is started, each time the same.
 struct Daemon {
     args: Vec<String>,
@@ -448,6 +457,8 @@ fn scenario(env: &[String], relay_url: &str) {
 
     let dir = std::env::temp_dir().join(format!("vortexd-{:016x}", random_u64()));
     std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    // Before the programs, so that it goes after them.
+    let _gone = Gone(dir.clone());
     let file = |name: &str| dir.join(name).to_str().unwrap().to_string();
     let password = format!("{:016x}", random_u64());
     let password_file = file("password");
@@ -592,12 +603,10 @@ fn scenario(env: &[String], relay_url: &str) {
     daemon.ask(&asked).uncertain();
     std::fs::remove_dir(blocks(&asked)).unwrap();
     let mut answers = daemon.ask_again(&asked);
-    let accepted = answers.until("accepted");
-    assert!(accepted.get("funding_outpoint").is_none(), "{accepted}");
     let line = answers.until("broadcast");
     // A chain that is reorganised can have the transaction lower than the tip was.
     let entry: Value = serde_json::from_slice(&std::fs::read(journal(&asked)).unwrap()).unwrap();
-    assert_eq!(entry["round"]["from_height"], tip - 10);
+    assert_eq!(entry["round"]["from_height"], tip - 100);
     let point = line["funding_outpoint"].clone();
     let tx = funding_tx(&line);
     let outpoint: OutPoint = point.as_str().unwrap().parse().unwrap();
@@ -612,7 +621,7 @@ fn scenario(env: &[String], relay_url: &str) {
     assert!(equal.iter().all(|out| out.script_pubkey.is_p2tr()));
     sent(&tx);
     assert_eq!(pending(), [point.as_str().unwrap()]);
-    mine(1);
+    mine(2);
     let line = answers.until("confirmed");
     assert_eq!((&line["funding_outpoint"], funding_tx(&line)), (&point, tx));
     answers.end();
@@ -666,13 +675,17 @@ fn scenario(env: &[String], relay_url: &str) {
     // as long as the disk may have it.
     let asked = request(peer);
     let (tell, tested) = mpsc::channel();
+    let (go, seen) = mpsc::channel();
     let there = blocks(&asked);
     proxy.before_test(move |tx| {
+        // Not before the test has seen that the channel is pending: that is not told any more from here on.
+        seen.recv_timeout(Duration::from_secs(120)).unwrap();
         std::fs::create_dir(there).unwrap();
         tell.send(tx.clone()).unwrap();
     });
     let mut answers = daemon.ask(&asked);
     let point = answers.until("pending_channel")["funding_outpoint"].clone();
+    go.send(()).unwrap();
     answers.uncertain();
     let tx = tested.recv_timeout(Duration::from_secs(5)).unwrap();
     // Everything that looks after it has looked once more.
@@ -706,7 +719,7 @@ fn scenario(env: &[String], relay_url: &str) {
     std::fs::remove_dir(in_the_way(&tx)).unwrap();
     sent(&tx);
     assert!(copy(&tx).is_file());
-    mine(1);
+    mine(2);
     answers.until("confirmed");
     answers.end();
     println!("the copy could not be kept at first: sent once it could be, and confirmed");
@@ -730,6 +743,11 @@ fn scenario(env: &[String], relay_url: &str) {
     let mut answers = daemon.ask_again(&asked);
     assert_eq!(funding_tx(&answers.until("broadcast")), tx);
     sent(&tx);
+    mine(1);
+    // It has looked, and as with a conflict, one block is not enough.
+    std::thread::sleep(Duration::from_secs(15));
+    let entry: Value = serde_json::from_slice(&std::fs::read(journal(&asked)).unwrap()).unwrap();
+    assert_eq!(entry["state"], "broadcast");
     mine(1);
     answers.until("confirmed");
     println!("killed before the transaction was sent: sent, and confirmed");
@@ -769,6 +787,4 @@ fn scenario(env: &[String], relay_url: &str) {
     for hidden in [password, secret, opened.to_string()] {
         assert!(!log.to_lowercase().contains(&hidden));
     }
-
-    std::fs::remove_dir_all(&dir).unwrap();
 }

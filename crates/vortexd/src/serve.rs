@@ -62,6 +62,8 @@ pub(crate) struct Desk {
     pub(crate) limits: Limits,
     pub(crate) manner: Manner,
     pub(crate) wallet: PathBuf,
+    /// The connections whose request may still be taken on.
+    pub(crate) undecided: Arc<AtomicUsize>,
 }
 
 /// Serve connections for as long as the daemon runs.
@@ -77,17 +79,19 @@ pub(crate) fn serve(listener: &UnixListener, desk: &Arc<Desk>) {
                 continue;
             }
         };
-        if open.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
-            open.fetch_sub(1, Ordering::SeqCst);
+        let left = Counted::one(&open);
+        if open.load(Ordering::SeqCst) > MAX_CONNECTIONS {
             continue;
         }
-        let (desk, left) = (Arc::clone(desk), Guard(Arc::clone(&open)));
+        // From here on, before its thread runs: they come in the order in which the other side made them.
+        let undecided = Counted::one(&desk.undecided);
+        let desk = Arc::clone(desk);
         let started = std::thread::Builder::new()
             .name("connection".into())
             .spawn(move || {
                 let _left = left;
                 // A connection that breaks ends here; the request it brought goes on.
-                let _ = answer(stream, &desk);
+                let _ = answer(stream, &desk, undecided);
             });
         if let Err(e) = started {
             warn(format_args!("a connection could not be served: {e}"));
@@ -95,10 +99,22 @@ pub(crate) fn serve(listener: &UnixListener, desk: &Arc<Desk>) {
     }
 }
 
-/// One connection less when it goes, however its thread ends.
-struct Guard(Arc<AtomicUsize>);
+/// One connection more, and one less when it goes, however its thread ends.
+struct Counted(Arc<AtomicUsize>);
 
-impl Drop for Guard {
+impl Counted {
+    fn one(all: &Arc<AtomicUsize>) -> Counted {
+        all.fetch_add(1, Ordering::SeqCst);
+        Counted(Arc::clone(all))
+    }
+
+    /// Whether there is no other.
+    fn alone(&self) -> bool {
+        self.0.load(Ordering::SeqCst) == 1
+    }
+}
+
+impl Drop for Counted {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
     }
@@ -119,13 +135,13 @@ fn request(stream: &mut UnixStream) -> std::io::Result<Vec<u8>> {
         if n == 0 {
             return Err(ErrorKind::UnexpectedEof.into());
         }
-        if let Some(end) = chunk[..n].iter().position(|b| *b == b'\n') {
-            line.extend_from_slice(&chunk[..end]);
-            return Ok(line);
-        }
-        line.extend_from_slice(&chunk[..n]);
+        let end = chunk[..n].iter().position(|b| *b == b'\n');
+        line.extend_from_slice(&chunk[..end.unwrap_or(n)]);
         if line.len() > MAX_REQUEST {
             return Err(ErrorKind::InvalidData.into());
+        }
+        if end.is_some() {
+            return Ok(line);
         }
     }
 }
@@ -135,8 +151,8 @@ fn tell(stream: &mut UnixStream, line: &str) -> std::io::Result<()> {
 }
 
 /// The answer to a request that is not taken on. `failed` says that nothing runs under its id. It is not remembered:
-/// the same request sent again later is looked at anew. Where something may run under the id, or run later, the line
-/// has an `error` and no state.
+/// the same request sent again later is looked at anew. Where something may run under the id, or run later, it is not
+/// `sure`, and the line has an `error` and no state.
 fn refusal(journal: &Journal, id: Option<&IntentId>, why: &str, sure: bool) -> String {
     match id {
         Some(id) if sure && journal.get(id).is_none() => {
@@ -152,20 +168,26 @@ fn is_run_by(stream: &UnixStream, user: Uid) -> bool {
     rustix::net::sockopt::socket_peercred(stream).is_ok_and(|peer| peer.uid == user)
 }
 
-fn answer(mut stream: UnixStream, desk: &Desk) -> std::io::Result<()> {
+fn answer(mut stream: UnixStream, desk: &Desk, undecided: Counted) -> std::io::Result<()> {
     // The socket's mode keeps the others out already, but not root.
     if !is_run_by(&stream, desk.owner) {
         return Ok(());
     }
     stream.set_write_timeout(Some(PATIENCE))?;
     let line = request(&mut stream)?;
+    // Another connection may bring the same request, one that was given up on, say, and have it taken on after this one
+    // was refused: what frees a place for it can come in between. So a refusal is the last word only if there is none.
+    // Those are counted before the journal is read, which has what they brought once they count no more.
+    let refuse = |id: Option<&IntentId>, why: &str, sure: bool| {
+        let sure = sure && undecided.alone();
+        refusal(&desk.journal, id, why, sure)
+    };
     let intent = match OpenIntent::read(&line) {
         Ok(intent) => intent,
         Err(Refused { id, why }) => {
-            return tell(
-                &mut stream,
-                &refusal(&desk.journal, id.as_ref(), &why, true),
-            );
+            let line = refuse(id.as_ref(), &why, true);
+            drop(undecided);
+            return tell(&mut stream, &line);
         }
     };
     let id = intent.id.clone();
@@ -184,14 +206,14 @@ fn answer(mut stream: UnixStream, desk: &Desk) -> std::io::Result<()> {
         desk.journal
             .admit(intent, desk.limits.opens_per_day, unix_now())
     });
-    match admitted {
-        Ok(()) => {}
-        Err(NotAdmitted::Refused(why)) => {
-            return tell(&mut stream, &refusal(&desk.journal, Some(&id), &why, true));
-        }
-        Err(NotAdmitted::Unsure(why)) => {
-            return tell(&mut stream, &refusal(&desk.journal, Some(&id), &why, false));
-        }
+    let refused = match admitted {
+        Ok(()) => None,
+        Err(NotAdmitted::Refused(why)) => Some(refuse(Some(&id), &why, true)),
+        Err(NotAdmitted::Unsure(why)) => Some(refuse(Some(&id), &why, false)),
+    };
+    drop(undecided);
+    if let Some(line) = refused {
+        return tell(&mut stream, &line);
     }
     let mut last: Option<String> = None;
     loop {
@@ -256,6 +278,7 @@ mod tests {
                 avoid_used: false,
             },
             wallet: wallet.to_owned(),
+            undecided: Arc::default(),
         })
     }
 
@@ -265,8 +288,9 @@ mod tests {
         ours.write_all(format!("{request}\n").as_bytes()).unwrap();
         ours.set_read_timeout(Some(Duration::from_secs(20)))
             .unwrap();
-        let desk = Arc::clone(desk);
-        (ours, std::thread::spawn(move || answer(theirs, &desk)))
+        let (desk, undecided) = (Arc::clone(desk), Counted::one(&desk.undecided));
+        let served = std::thread::spawn(move || answer(theirs, &desk, undecided));
+        (ours, served)
     }
 
     /// Send `request` on a connection of its own; its answers, one by one.
@@ -350,6 +374,51 @@ mod tests {
     }
 
     #[test]
+    fn a_refusal_is_the_last_word_only_when_nothing_else_is_coming_in() {
+        let wallet = wallet("coming");
+        let desk = desk(&wallet);
+        let mut broken = example();
+        broken["extra"] = json!(5);
+        let mut over = example();
+        over["capacity_sat"] = json!(2_000_001);
+        // Another connection has not been read yet, or not been decided on: it may bring the same request.
+        let coming = Counted::one(&desk.undecided);
+        for request in [&broken, &over] {
+            let answer = ask(&desk, request)().unwrap();
+            assert_eq!(answer["intent_id"], ID);
+            assert!(
+                answer["error"].is_string() && answer.get("state").is_none(),
+                "{answer}"
+            );
+        }
+        // What is taken on is told as ever, and counts no more from then on.
+        let mut taken = ask(&desk, &other('2').to_json());
+        assert_eq!(taken().unwrap()["state"], "accepted");
+        drop(coming);
+        for request in [&broken, &over] {
+            assert_eq!(ask(&desk, request)().unwrap()["state"], "failed");
+        }
+        done(&wallet);
+    }
+
+    #[test]
+    fn a_request_is_as_long_as_it_may_be_and_no_longer() {
+        for (length, fits) in [(MAX_REQUEST, true), (MAX_REQUEST + 1, false)] {
+            let (mut ours, mut theirs) = UnixStream::pair().unwrap();
+            let writes = std::thread::spawn(move || {
+                let mut line = vec![b' '; length];
+                line.push(b'\n');
+                // The other end may be gone before it has read all of it.
+                let _ = ours.write_all(&line);
+            });
+            let read = request(&mut theirs).map(|line| line.len());
+            assert_eq!(read.ok(), fits.then_some(length));
+            drop(theirs);
+            writes.join().unwrap();
+        }
+    }
+
+    #[test]
     fn the_owners_limits_count_for_what_is_new() {
         let wallet = wallet("limits");
         let desk = desk(&wallet);
@@ -406,6 +475,7 @@ mod tests {
             limits: limits(),
             manner: desk.manner.clone(),
             wallet: wallet.clone(),
+            undecided: Arc::default(),
         });
         let (mut ours, served) = connect(&strange, &example());
         // Closed with the request unread, which can show as an error here.

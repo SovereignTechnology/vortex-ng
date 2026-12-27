@@ -432,8 +432,9 @@ vortexd --socket <path> --wallet <file> where node lnd
   failed there.
 - **It can be stopped or killed at any moment.** What it has been asked to do is in `<wallet>.intents/`, one file each,
   and the next start goes by them: it lets go of every channel whose transaction never went out, and sends every
-  transaction that may be out, until it confirms or another one has taken one of its inputs for good. A
-  `<wallet>.funding-<txid>.hex` may go once its channel is open.
+  transaction that may be out, until it has the number of confirmations that the request gives as
+  `conflict_confirmations`, or another one that spends one of its inputs has. A `<wallet>.funding-<txid>.hex` may go once
+  its request's file says `confirmed`.
 - **Never delete one of the files in `<wallet>.intents/`, nor put back an older one.** If the log says that a request's
   file is older than what happened, there was a transaction that the file does not have. Nobody is told a state of that
   request then, and no round starts. Stop the daemon and put the newest file back. If there is none, write the
@@ -442,9 +443,10 @@ vortexd --socket <path> --wallet <file> where node lnd
 - **Never abandon one of its channels by hand unless the request's file says `failed` or `conflicted`, with or without a
   `.hex`.** Until then the daemon lets go of the channel itself, or its transaction goes out as soon as it can. After
   `failed` one can be left: a peer that signs more than eight minutes after it was asked leaves it pending.
-- **While it is down with a request open, run no other command that spends from the wallet**: that request's coins are
-  held for ten minutes at most, and its channel stays pending. The daemon ends if Tor, the Bitcoin node or the LND node
-  does not answer at its start, so let something start it again. As a systemd user service, with `--password-file`:
+- **While it is down with a request open, or its log says that a round's coins could not be held, run no other command
+  that spends from the wallet**: that request's coins are held for ten minutes at most, and its channel stays pending.
+  The daemon ends if Tor, the Bitcoin node or the LND node does not answer at its start, so let something start it
+  again. As a systemd user service, with `--password-file`:
 
   ```
   [Unit]

@@ -61,10 +61,10 @@ one in another way. A transaction that went out after bipnip was told "not yet" 
 - **It abandons only a channel that LND lists as waiting for its funding transaction**, so a mistake here cannot touch
   a channel that is open. That takes one more LND permission than the command needs, `PendingChannels`, and the daemon
   does not start without it. A round lets go of the channel it has just opened itself, as the command does.
-- **`confirmed` and `conflicted` are read from blocks**, from ten below the tip at the round's start: the transaction
-  itself, or another one that spends one of its inputs. A block that leaves the chain takes what it held with it. No
-  transaction index is needed, but every block since then is. A node that has pruned one is still given the transaction,
-  and the log says what is missing.
+- **`confirmed` and `conflicted` are read from blocks**, from a hundred below the tip at the round's start: the
+  transaction itself, or another one that spends one of its inputs, once it is `conflict_confirmations` deep. A block
+  that leaves the chain takes what it held with it. No transaction index is needed, but every block since then is. A
+  node that has pruned one is still given the transaction, and the log says what is missing.
 - **A state is told only when it is true of the disk**: `broadcast` before the call that sends, since from there on the
   answer is unknown; `failed` and `conflicted` after the channel is gone, since whoever asked may open another one the
   moment it reads them.
@@ -82,7 +82,7 @@ one in another way. A transaction that went out after bipnip was told "not yet" 
   same user. A request's fields are all required and none may be unknown.
 - **Mainnet is refused**, as everywhere in vortex-ng.
 
-Four things the contract left open are settled here, and bipnip's copy is to say them too:
+Five things the contract left open are settled here, and bipnip's copy is to say them too:
 
 - **Asking again with the same `intent_id` and the same fields takes the request up where it is**, after a lost
   connection or a restart of either side. The first line back is the present state, with all that is known by then.
@@ -91,7 +91,11 @@ Four things the contract left open are settled here, and bipnip's copy is to say
   and `failed` say that nothing went out and nothing will. A `broadcast` line can have been lost with its connection, so
   no answer is not an answer.
 - **A line with `error` and no `state` says nothing about the id**: a request may be running under it, or run later. It
-  has no `intent_id` if none could be read, or if the request is of a kind that has no states.
+  has no `intent_id` if none could be read, or if the request is of a kind that has no states. A request that is refused
+  while another connection's is still being read gets one too, since that may be the same request, sent before and given
+  up on: whoever asked asks again.
+- **`confirmed` comes at the depth at which a conflict ends the request**, `conflict_confirmations`. Until then the
+  daemon goes on: if the block goes, it sends the transaction again, and it holds the coins all the while.
 - **A request that is refused is not remembered.** The same one, sent again later, is looked at anew. So whoever goes
   another way after a refusal never sends that id again.
 
@@ -110,6 +114,10 @@ Four things the contract left open are settled here, and bipnip's copy is to say
 - An open that the peer has accepted, but was not asked to sign for yet, is not in the request's file. If the daemon is
   killed there, or the LND node is away when the round lets go of it, the request has `failed`, and LND keeps that open
   until it restarts or loses the peer. It holds no coins.
+- What is `confirmed` or `conflicted` stays so. If the chain changes deeper than `conflict_confirmations` after that, a
+  channel that was let go does not come back, and nobody sends a transaction again: whoever asks picks the number for
+  what that would cost. A change that reaches more than a hundred blocks below the round's start can hide a conflict from
+  the daemon. The request then stays at `broadcast`, and the log says that the node does not take its transaction.
 - The peer is not told that a channel was let go. One that had signed keeps its side pending for up to 2016 blocks if it
   runs LND, and by default takes no other open from the same node meanwhile. One that had only accepted the open may
   refuse another for about ten minutes.

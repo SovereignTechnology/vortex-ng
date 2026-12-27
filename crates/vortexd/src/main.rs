@@ -193,6 +193,7 @@ fn run(given: &[String]) -> Result<(), Failure> {
             limits,
             manner,
             wallet,
+            undecided: Arc::default(),
         }),
     );
     Ok(())
