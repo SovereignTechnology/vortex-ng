@@ -63,10 +63,10 @@ fn funded(
     who: &str,
     value: u64,
     bond: Option<u64>,
-    salt: u8,
+    nth: u8,
     utxos: &mut HashMap<OutPoint, Utxo>,
 ) -> PitWallet {
-    funded_with(pit, who, &[value], bond, salt, utxos)
+    funded_with(pit, who, &[value], bond, nth, utxos)
 }
 
 /// [`funded`], with a UTXO of each of `values`. A maker does not show a UTXO of an open round to another
@@ -76,7 +76,7 @@ fn funded_with(
     who: &str,
     values: &[u64],
     bond: Option<u64>,
-    salt: u8,
+    nth: u8,
     utxos: &mut HashMap<OutPoint, Utxo>,
 ) -> PitWallet {
     let mut wallet = PitWallet::new(
@@ -90,7 +90,7 @@ fn funded_with(
         lock_time: absolute::LockTime::ZERO,
         input: vec![TxIn {
             previous_output: OutPoint {
-                txid: Txid::from_byte_array([salt; 32]),
+                txid: Txid::from_byte_array([nth; 32]),
                 vout: 0,
             },
             script_sig: ScriptBuf::new(),
@@ -115,7 +115,7 @@ fn funded_with(
             merkle_root: TxMerkleNode::all_zeros(),
             time: genesis.header.time + 600,
             bits: CompactTarget::from_consensus(0x207f_ffff),
-            nonce: u32::from(salt),
+            nonce: u32::from(nth),
         },
         txdata: vec![funding.clone()],
     };

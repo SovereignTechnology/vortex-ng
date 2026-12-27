@@ -27,7 +27,8 @@ use crate::random_below;
 use crate::socks::{NickConnector, is_onion};
 use crate::transport::{self, Socket};
 
-/// Most connections kept to relays that are not the sender's own.
+/// Most connections kept to relays that are not the sender's own: as many as the rounds that a maker has open at once
+/// can name, 64 with four each.
 const MAX_STRANGERS: usize = 256;
 /// Most onion relays, of those that are not the sender's own, that an outbox which is [`Outbox::sparing`] connects to at
 /// a time. A Tor daemon builds no more than 32 circuits at once, for everything that goes through it, and looks for an
@@ -74,9 +75,9 @@ struct Handover {
     message: Utf8Bytes,
     /// Told whether the relay took it. Dropped when that will not be known.
     answer: oneshot::Sender<bool>,
-    /// Whether the relay was sent it.
-    sent: bool,
-    /// How many relays were sent it and have not refused it.
+    /// How often the relay was sent it, each time over another connection.
+    sent: usize,
+    /// How many relays may have it ([`Handed::may_have_it`]).
     may_have_it: Arc<AtomicUsize>,
     /// When it is not worth sending any more.
     until: Instant,
@@ -89,21 +90,32 @@ struct Handover {
 impl Handover {
     /// Whether the relay should still get it.
     fn is_wanted(&self) -> bool {
-        Instant::now() < self.until && !self.given_up.load(Ordering::Relaxed)
+        Instant::now() < self.until && !self.given_up.load(Ordering::SeqCst)
     }
 
-    /// The relay was sent it.
-    fn was_sent(&mut self) {
-        if !self.sent {
-            self.sent = true;
-            self.may_have_it.fetch_add(1, Ordering::Relaxed);
+    /// Whether the relay is to be sent it now. If so it may have it from here on, also when the write is cut off.
+    /// That is noted before the look at whether it is still wanted, and [`Delivery::may_be_there`] does the two the
+    /// other way round: so one of them always sees the other, and nothing goes out that its sender was told has not.
+    fn goes_out(&mut self) -> bool {
+        let is_first = self.sent == 0;
+        if is_first {
+            self.may_have_it.fetch_add(1, Ordering::SeqCst);
         }
+        if self.is_wanted() {
+            self.sent += 1;
+            return true;
+        }
+        if is_first {
+            self.may_have_it.fetch_sub(1, Ordering::SeqCst);
+        }
+        false
     }
 
-    /// The relay has said whether it took it.
+    /// The relay has said whether it took it. A refusal is about the last time it was sent: if an earlier connection
+    /// was lost before the relay had said anything, it may have it from then.
     fn was_answered(self, taken: bool) {
-        if self.sent && !taken {
-            self.may_have_it.fetch_sub(1, Ordering::Relaxed);
+        if self.sent == 1 && !taken {
+            self.may_have_it.fetch_sub(1, Ordering::SeqCst);
         }
         let _ = self.answer.send(taken);
     }
@@ -193,7 +205,7 @@ impl Outbox {
                         id: event.id,
                         message: message.clone(),
                         answer,
-                        sent: false,
+                        sent: 0,
                         may_have_it: Arc::clone(&may_have_it),
                         until,
                         given_up: Arc::clone(&given_up),
@@ -305,7 +317,7 @@ fn make_room(links: &mut Vec<Link>) {
 struct Handed {
     /// One answer from each relay that is to get it.
     answers: FuturesUnordered<oneshot::Receiver<bool>>,
-    /// How many relays were sent it and have not refused it.
+    /// How many relays were sent it, whole or in part, and have not refused it each time.
     may_have_it: Arc<AtomicUsize>,
 }
 
@@ -328,8 +340,19 @@ impl Delivery {
     /// Wait as [`Delivery::taken`] does: whether each of the events was taken, or is with a relay that has not said.
     /// One with much to do may pass an event on long before it says that it took it.
     pub(crate) async fn may_be_there(mut self) -> bool {
-        self.is_taken().await
-            || (self.handed.iter()).all(|event| event.may_have_it.load(Ordering::Relaxed) > 0)
+        if self.is_taken().await {
+            return true;
+        }
+        // Given up before this looks, so that none is sent after it ([`Handover::goes_out`]).
+        self.give_up();
+        (self.handed.iter()).all(|event| event.may_have_it.load(Ordering::SeqCst) > 0)
+    }
+
+    /// No relay is sent any of them from now on, unless each was taken.
+    fn give_up(&self) {
+        if let Some(given_up) = &self.wanted {
+            given_up.store(true, Ordering::SeqCst);
+        }
     }
 
     async fn is_taken(&mut self) -> bool {
@@ -355,9 +378,7 @@ impl Delivery {
 
 impl Drop for Delivery {
     fn drop(&mut self) {
-        if let Some(given_up) = &self.wanted {
-            given_up.store(true, Ordering::Relaxed);
-        }
+        self.give_up();
     }
 }
 
@@ -495,13 +516,18 @@ async fn serve(
     unanswered: &mut VecDeque<Unanswered>,
 ) -> End {
     let mut answered = false;
-    // Some may have been given up since the last connection was lost.
-    unanswered.retain(|event| event.handover.is_wanted());
-    for event in unanswered.iter_mut() {
-        if !send(socket, limits, &mut event.handover).await {
+    // Some may have been given up since the last connection was lost, or are while those before them are written.
+    let mut at = 0;
+    while let Some(event) = unanswered.get_mut(at) {
+        if !event.handover.goes_out() {
+            unanswered.remove(at);
+            continue;
+        }
+        if !write(socket, limits, &event.handover).await {
             return End::Lost { answered };
         }
         event.sent = Instant::now();
+        at += 1;
     }
     let mut used = Instant::now();
     let mut unasked = 0;
@@ -513,22 +539,25 @@ async fn serve(
         };
         tokio::select! {
             next = given.recv(), if more && unanswered.len() < MAX_UNANSWERED => {
-                match next {
-                    Some(mut handover) if handover.is_wanted() => {
-                        let sent = send(socket, limits, &mut handover).await;
-                        used = Instant::now();
-                        unanswered.push_back(Unanswered { handover, sent: used });
-                        if !sent {
-                            return End::Lost { answered };
-                        }
+                let Some(mut handover) = next else {
+                    more = false;
+                    continue;
+                };
+                if handover.goes_out() {
+                    let written = write(socket, limits, &handover).await;
+                    used = Instant::now();
+                    unanswered.push_back(Unanswered { handover, sent: used });
+                    if !written {
+                        return End::Lost { answered };
                     }
-                    Some(_) => {}
-                    None => more = false,
                 }
             }
             said = socket.next() => {
-                let Some(Ok(said)) = said else {
-                    return End::Lost { answered };
+                let said = match said {
+                    Some(Ok(said)) if !said.is_close() => said,
+                    // After the relay's goodbye nothing more can be written to it, though its end may take a while to
+                    // come.
+                    _ => return End::Lost { answered },
                 };
                 let event = verdict(&said).and_then(|(id, taken)| {
                     let at = unanswered.iter().position(|event| event.handover.id == id)?;
@@ -558,14 +587,10 @@ async fn serve(
     End::Unused
 }
 
-/// Write `event` to `socket`: whether it went.
-async fn send(socket: &mut Socket, limits: Limits, event: &mut Handover) -> bool {
-    let sending = socket.send(Message::Text(event.message.clone()));
-    let sent = matches!(timeout(limits.write, sending).await, Ok(Ok(())));
-    if sent {
-        event.was_sent();
-    }
-    sent
+/// Write `event` to `socket`: whether all of it went.
+async fn write(socket: &mut Socket, limits: Limits, event: &Handover) -> bool {
+    let writing = socket.send(Message::Text(event.message.clone()));
+    matches!(timeout(limits.write, writing).await, Ok(Ok(())))
 }
 
 /// The event that `said` is the relay's answer to, and whether it took it, if it is one.
@@ -810,6 +835,89 @@ mod tests {
         assert_eq!(conn.given().await, Some(late.id));
         conn.answers(late.id, true, "").await;
         assert!(given.taken().await);
+    }
+
+    /// An event that no connection takes in one go: a relay that does not read holds up its sender.
+    fn large_event() -> Event {
+        let text = "x".repeat(8 * 1024 * 1024);
+        EventBuilder::new(Kind::TextNote, text)
+            .finalize(&Keys::generate())
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_event_given_up_while_another_is_sent_again_is_not_sent_after_it() {
+        let relay = Relay::start().await;
+        let outbox = outbox(&[], PATIENT);
+        let (large, next) = (large_event(), event(1));
+        let given = outbox.gives(&[&relay], std::slice::from_ref(&large));
+        let given_up = outbox.gives(&[&relay], std::slice::from_ref(&next));
+        let mut conn = relay.accept().await;
+        assert_eq!(conn.given().await, Some(large.id));
+        assert_eq!(conn.given().await, Some(next.id));
+        drop(conn);
+        // This time the relay does not read at once, and the first one is under way when the other is given up.
+        let mut conn = relay.accept().await;
+        sleep(SHORTLY).await;
+        drop(given_up);
+        assert_eq!(conn.given().await, Some(large.id));
+        conn.answers(large.id, true, "").await;
+        assert!(given.taken().await);
+        assert!(timeout(SHORTLY, conn.given()).await.is_err(), "sent again");
+    }
+
+    #[tokio::test]
+    async fn a_relay_may_have_an_event_that_is_being_written_when_the_time_is_up() {
+        let relay = Relay::start().await;
+        let outbox = outbox(&[], PATIENT);
+        let event = [large_event()];
+        let until = Instant::now() + Duration::from_secs(5);
+        let given = outbox.hand_over(std::slice::from_ref(&relay.url), &event, until);
+        // It is ready for the event, and reads none of it.
+        let _conn = relay.accept().await;
+        assert!(given.may_be_there().await);
+    }
+
+    #[tokio::test]
+    async fn a_refusal_counts_only_for_the_time_it_answers() {
+        let relay = Relay::start().await;
+        for lost_before in [false, true] {
+            let outbox = outbox(&[], PATIENT);
+            let event = event(0);
+            let given = outbox.gives(&[&relay], std::slice::from_ref(&event));
+            if lost_before {
+                // The relay has read it, and the connection is lost before it can say so.
+                let mut conn = relay.accept().await;
+                assert_eq!(conn.given().await, Some(event.id));
+            }
+            let mut conn = relay.accept().await;
+            assert_eq!(conn.given().await, Some(event.id));
+            conn.answers(event.id, false, "rate-limited: slow down")
+                .await;
+            assert_eq!(given.may_be_there().await, lost_before);
+        }
+    }
+
+    #[tokio::test]
+    async fn after_a_relays_goodbye_the_next_event_goes_over_another_connection() {
+        let relay = Relay::start().await;
+        let outbox = outbox(&[], PATIENT);
+        let (first, next) = (event(0), event(1));
+        let taken = outbox.gives(&[&relay], std::slice::from_ref(&first));
+        let mut leaving = relay.accept().await;
+        assert_eq!(leaving.given().await, Some(first.id));
+        // It keeps the connection open after that.
+        leaving.0.send(Message::Close(None)).await.unwrap();
+        sleep(SHORTLY).await;
+        let refused = outbox.gives(&[&relay], std::slice::from_ref(&next));
+        let mut conn = relay.accept().await;
+        assert_eq!(conn.given().await, Some(first.id));
+        conn.answers(first.id, true, "").await;
+        assert_eq!(conn.given().await, Some(next.id));
+        conn.answers(next.id, false, "blocked: no").await;
+        assert!(taken.taken().await);
+        // It was sent this one once only.
+        assert!(!refused.may_be_there().await);
     }
 
     #[tokio::test]
