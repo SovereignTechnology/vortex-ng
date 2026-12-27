@@ -3,8 +3,10 @@
 //! proofs and signed lines. The numbers come from a fixed seed, so a failure repeats.
 //!
 //! A parser may refuse any text, but must not panic on it or be kept busy by it, and what it accepts it must write
-//! back as it came. A change to anything that was signed must be noticed.
+//! back as it came, but for leading zeros in an offer's numbers. A change to anything that was signed must be noticed.
 
+use std::io::Write as _;
+use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
 use vortex_ng_core::bitcoin::hashes::Hash;
@@ -133,6 +135,25 @@ fn valid() -> Valid {
 /// Far more than the parsers need for any of these texts, so a slow machine does not fail the test.
 const LIMIT: Duration = Duration::from_secs(5);
 
+/// Ends the run if the test that holds the sender is not done in two minutes: a parser that never returns cannot be
+/// stopped any other way.
+fn watchdog() -> Sender<()> {
+    let (running, done) = channel();
+    std::thread::spawn(move || {
+        if done.recv_timeout(Duration::from_secs(120)) == Err(RecvTimeoutError::Timeout) {
+            let _ = writeln!(std::io::stderr(), "a parser does not return");
+            std::process::abort();
+        }
+    });
+    running
+}
+
+/// The words of an offer, without the leading zeros that its numbers lose.
+fn words(offer: &str) -> Vec<&str> {
+    let words = offer.split(' ');
+    words.map(|word| word.trim_start_matches('0')).collect()
+}
+
 /// How many texts each parser accepted.
 #[derive(Debug, Default)]
 struct Accepted {
@@ -152,9 +173,11 @@ impl Accepted {
             let fees = [0, 1, 546, 100_000_000, u64::MAX].map(|amount| fee.fee_for(amount));
             assert!(fees.iter().flatten().is_sorted(), "{text:?}: {fees:?}");
         }
-        for command in parse_plaintext(text).into_iter().flatten() {
+        let commands = parse_plaintext(text).into_iter().flatten();
+        for (said, command) in text.split('!').skip(1).zip(commands) {
             self.messages += 1;
             if let Command::Offer(offer) = command {
+                assert_eq!(words(&offer.to_command()[1..]), words(said), "{text:?}");
                 let again = parse_plaintext(&offer.to_command());
                 assert_eq!(again, Some(vec![Command::Offer(offer)]), "{text:?}");
             }
@@ -223,6 +246,7 @@ impl Accepted {
 
 #[test]
 fn what_is_accepted_is_written_back_as_it_came() {
+    let _running = watchdog();
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
     let valid = valid();
     let hex = "ab".repeat(32);
@@ -277,23 +301,26 @@ fn what_is_accepted_is_written_back_as_it_came() {
 /// `5e2` is `500`: an exponent stands for that many zeros.
 #[test]
 fn an_exponent_stands_for_its_zeros() {
+    let _running = watchdog();
     let mut rng = Rng(0x0fee_05e2_0500_0fee);
-    let mut accepted = 0;
+    let mut compared = 0;
     for _ in 0..5_000 {
         let digits = format!("{}{}", rng.below(10), rng.number());
         let zeros = rng.below(24);
-        let short = RelativeFee::parse(&format!("{digits}e{zeros}"));
-        let long = RelativeFee::parse(&format!("{digits}{}", "0".repeat(zeros)));
-        accepted += usize::from(short.is_some());
-        let value = |fee: Option<RelativeFee>| fee.map(|fee| fee.fee_for(1));
-        assert_eq!(value(short), value(long), "{digits}e{zeros}");
+        let value = |text: String| RelativeFee::parse(&text).map(|fee| fee.fee_for(1));
+        let short = value(format!("{digits}e{zeros}"));
+        let long = value(format!("{digits}{}", "0".repeat(zeros)));
+        assert_eq!(short, long, "{digits}e{zeros}");
+        // Two fees too large for 64 bits are both `None`, which says nothing about their zeros.
+        compared += usize::from(matches!(short, Some(Some(_))));
     }
-    assert!(accepted > 1_000, "only {accepted} accepted");
+    assert!(compared > 1_000, "only {compared} fees compared");
 }
 
 /// The command, a coin and a locktime are not signed: the caller checks those.
 #[test]
 fn a_change_to_what_was_signed_is_noticed() {
+    let _running = watchdog();
     let secp = Secp256k1::new();
     let mut rng = Rng(0x5eed_1155_0b0a_d5a7);
     let valid = valid();
