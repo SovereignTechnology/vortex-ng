@@ -1463,20 +1463,20 @@ mod tests {
         let us = pool.public_key();
         let requests = pool.subscribe_direct().await.unwrap();
         pool.subscribe_channel().await.unwrap();
-        // Two of these fit, and nothing beside them. None is read before the pool says something.
-        let large = "x".repeat(48_900);
+        // Three of these fit, and nothing beside them. None is read before the pool says something.
+        let large = "x".repeat(32_530);
         let stranger = connect(Keys::generate(), &url).await;
-        for _ in 0..4 {
+        for _ in 0..5 {
             stranger.send(&us, &large).await.unwrap();
         }
         pool.send(&us, "output").await.unwrap();
         let taken_in = async {
-            while pool.heard.len() < 3 {
+            while pool.heard.len() < 4 {
                 sleep(Duration::from_millis(20)).await;
             }
         };
         timeout(WAIT, taken_in).await.expect("it did not all come");
-        for _ in 0..2 {
+        for _ in 0..3 {
             assert_eq!(read(&mut pool, WAIT).await, Some((large.clone(), false)));
         }
         assert_eq!(read(&mut pool, WAIT).await, Some(("output".into(), true)));
@@ -1491,7 +1491,7 @@ mod tests {
 
         // The pool can fill its own room, and then that is known.
         assert!(!pool.own_messages().lost);
-        for _ in 0..3 {
+        for _ in 0..4 {
             pool.send(&us, &large).await.unwrap();
         }
         let known = async {
@@ -1500,7 +1500,7 @@ mod tests {
             }
         };
         timeout(WAIT, known).await.expect("nobody would know");
-        for _ in 0..2 {
+        for _ in 0..3 {
             assert_eq!(read(&mut pool, WAIT).await, Some((large.clone(), true)));
         }
     }
