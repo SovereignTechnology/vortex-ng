@@ -175,10 +175,32 @@ pub fn output_address(address: &str, network: Network) -> Option<Address> {
         .ok()
 }
 
+/// R4: count `address` among the pool's `outputs` when it is one on `network`: by scriptPubKey (an address and its
+/// upper-case bech32 form are one output), and only the first `peers` distinct ones. Returns whether it is another one
+/// and came too late.
+pub fn register_output(
+    outputs: &mut Vec<Address>,
+    address: &str,
+    peers: u32,
+    network: Network,
+) -> bool {
+    let Some(address) = output_address(address, network) else {
+        return false;
+    };
+    let script = address.script_pubkey();
+    if outputs.iter().any(|a| a.script_pubkey() == script) {
+        return false;
+    }
+    let late = outputs.len() >= peers as usize;
+    if !late {
+        outputs.push(address);
+    }
+    late
+}
+
 /// R4: the outputs a pool registers from its decrypted channel messages, in arrival order: JSON objects
-/// with `type` `output` and a usable `address` for `network`, counted by scriptPubKey (an address and its
-/// upper-case bech32 form are one output), the first `peers` distinct ones. Anything else is skipped and
-/// never ends the round.
+/// with `type` `output` and an `address` that [`register_output`] counts. Anything else is skipped and never ends the
+/// round.
 pub fn collect_outputs<'a>(
     plaintexts: impl IntoIterator<Item = &'a str>,
     peers: u32,
@@ -192,17 +214,9 @@ pub fn collect_outputs<'a>(
         if msg.get("type").and_then(Value::as_str) != Some("output") {
             continue;
         }
-        let Some(address) = msg.get("address").and_then(Value::as_str) else {
-            continue;
-        };
-        let Some(address) = output_address(address, network) else {
-            continue;
-        };
-        let script = address.script_pubkey();
-        if outputs.iter().any(|a| a.script_pubkey() == script) || outputs.len() >= peers as usize {
-            continue;
+        if let Some(address) = msg.get("address").and_then(Value::as_str) {
+            register_output(&mut outputs, address, peers, network);
         }
-        outputs.push(address);
     }
     outputs
 }
@@ -342,5 +356,19 @@ mod tests {
         let got = collect_outputs(msgs.iter().map(String::as_str), 2, Network::Regtest);
         let got: Vec<String> = got.iter().map(ToString::to_string).collect();
         assert_eq!(got, [p2wpkh, p2tr]);
+    }
+
+    #[test]
+    fn another_output_that_comes_too_late_is_told_from_one_that_is_there() {
+        let (p2wpkh, p2tr, p2pkh) = addresses();
+        let mut outputs = Vec::new();
+        let mut late = |address: &str| register_output(&mut outputs, address, 2, Network::Regtest);
+        assert!(!late(&p2wpkh) && !late(&p2tr));
+        let mainnet = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
+        for known in [&p2wpkh, &p2wpkh.to_uppercase(), &p2tr, mainnet, "none"] {
+            assert!(!late(known), "{known}");
+        }
+        assert!(late(&p2pkh) && late(&p2pkh));
+        assert_eq!(outputs.len(), 2);
     }
 }

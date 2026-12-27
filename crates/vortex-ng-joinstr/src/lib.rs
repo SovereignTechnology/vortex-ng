@@ -13,6 +13,7 @@
 pub mod lsag;
 pub mod message;
 pub mod pool;
+mod psbt;
 pub mod pyjson;
 pub mod recovery;
 pub mod rules;

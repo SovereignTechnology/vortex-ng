@@ -11,7 +11,7 @@
 //! node sweeps a force close into the wallet, and the sweep is the creating transaction.
 
 use bdk_wallet::LocalOutput;
-use bdk_wallet::bitcoin::OutPoint;
+use bdk_wallet::bitcoin::{OutPoint, Transaction};
 use vortex_ng_core::lnclose::{CloseEvidence, classify};
 
 use crate::{PitWallet, WalletError};
@@ -58,6 +58,16 @@ impl PitWallet {
         Ok(values.windows(2).any(|pair| pair[0] == pair[1]))
     }
 
+    /// The transaction that created `outpoint` (a coin of mixdepth `m`), if the wallet has it.
+    pub fn created_by(
+        &self,
+        m: u32,
+        outpoint: &OutPoint,
+    ) -> Result<Option<Transaction>, WalletError> {
+        let created_by = self.mixdepth(m)?.get_tx(outpoint.txid);
+        Ok(created_by.map(|created_by| created_by.tx_node.tx.as_ref().clone()))
+    }
+
     /// Mixdepth `m`'s unspent outputs, each with its channel-close evidence if it has any.
     pub fn utxos_with_origin(
         &self,
@@ -81,8 +91,8 @@ mod tests {
     use bdk_wallet::bitcoin::secp256k1::{PublicKey, Secp256k1, SecretKey};
     use bdk_wallet::bitcoin::transaction::Version;
     use bdk_wallet::bitcoin::{
-        Amount, Block, CompactTarget, Network, ScriptBuf, Sequence, Transaction, TxIn,
-        TxMerkleNode, TxOut, Txid, Witness, absolute,
+        Amount, Block, CompactTarget, Network, ScriptBuf, Sequence, TxIn, TxMerkleNode, TxOut,
+        Txid, Witness, absolute,
     };
     use vortex_ng_core::lnclose::CloseKind;
     use vortex_ng_core::offer::Pit;
@@ -191,16 +201,16 @@ mod tests {
             first(payment.compute_txid()),
         );
         wallet
-            .apply_block(&block_of(vec![coinbase, payment]), 1)
+            .apply_block(&block_of(vec![coinbase, payment.clone()]), 1)
             .unwrap();
 
         assert_eq!(wallet.from_coinbase(0, &mined), Ok(true));
         assert_eq!(wallet.from_coinbase(0, &paid), Ok(false));
+        assert_eq!(wallet.created_by(0, &paid), Ok(Some(payment)));
         // A transaction the wallet never saw reads as not one.
-        assert_eq!(
-            wallet.from_coinbase(0, &first(Txid::from_byte_array([9; 32]))),
-            Ok(false)
-        );
+        let unknown = first(Txid::from_byte_array([9; 32]));
+        assert_eq!(wallet.from_coinbase(0, &unknown), Ok(false));
+        assert_eq!(wallet.created_by(0, &unknown), Ok(None));
     }
 
     #[test]

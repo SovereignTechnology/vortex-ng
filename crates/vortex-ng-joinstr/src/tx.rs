@@ -7,25 +7,30 @@
 //! (the template), and a peer never signs a registration its own coin could pay for alone, since anyone who
 //! read it could broadcast it and keep the difference.
 
-use std::str::FromStr;
-
 use bitcoin::absolute::LockTime;
+use bitcoin::base64::Engine as _;
+use bitcoin::base64::prelude::BASE64_STANDARD;
+use bitcoin::consensus::encode::serialize;
 use bitcoin::hashes::Hash;
 use bitcoin::secp256k1::{Keypair, Message, Secp256k1, SecretKey, XOnlyPublicKey};
 use bitcoin::sighash::{Prevouts, SighashCache};
 use bitcoin::transaction::Version;
 use bitcoin::{
     Amount, CompressedPublicKey, EcdsaSighashType, OutPoint, Psbt, Script, ScriptBuf, Sequence,
-    TapSighashType, Transaction, TxIn, TxOut, Witness, ecdsa, taproot,
+    TapSighashType, Transaction, TxIn, TxOut, VarInt, Witness, ecdsa, taproot,
 };
 
 use crate::message::PoolMessage;
-use crate::rules;
+use crate::{psbt, rules};
 
 /// R6.2: the nSequence of a registration's input.
 pub const REGISTRATION_SEQUENCE: Sequence = Sequence(0xffff_fffe);
 /// The sighash byte of a registration signature, `SIGHASH_ALL | SIGHASH_ANYONECANPAY`.
 pub const REGISTRATION_SIGHASH: u8 = 0x81;
+
+/// The longest PSBT that is sent, in characters. Encrypted it is a third longer, and with the rest of its event just
+/// under 64 KiB: many relays take nothing larger.
+const MAX_TEXT: usize = 48_000;
 
 /// Why a registration or a combined transaction is refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -127,7 +132,8 @@ fn taproot_digest(tx: &Transaction, coin: &TxOut) -> Option<Message> {
 ///
 /// Refused unless `my_script` is one of `peers` equal outputs, and unless the outputs cost more than our
 /// coin holds (R6.6). The result is finalized: `witness_utxo`, the final witness and an empty final
-/// scriptSig, with no derivation paths, partial signatures or sighash field for peers to fingerprint.
+/// scriptSig, with no derivation paths, partial signatures or sighash field, and `previous`, the transaction the coin
+/// comes from, if there is one to show. The Electrum plugin's registrations have the same fields, that one included.
 pub fn build_registration(
     coin: OutPoint,
     coin_txout: &TxOut,
@@ -135,6 +141,7 @@ pub fn build_registration(
     my_script: &Script,
     peers: u32,
     key: &SecretKey,
+    previous: Option<&Transaction>,
 ) -> Result<Psbt, TxError> {
     let Some(first) = template.first() else {
         return Err(TxError::Template("no outputs"));
@@ -165,8 +172,9 @@ pub fn build_registration(
             return Err(TxError::Key("not the coin's key"));
         }
         let digest = ecdsa_digest(&tx, coin_txout).ok_or(TxError::Key("sighash"))?;
+        // With a low R, as Bitcoin Core and Electrum sign. One in two others would name the software it comes from.
         let signature = ecdsa::Signature {
-            signature: secp.sign_ecdsa(&digest, key),
+            signature: secp.sign_ecdsa_low_r(&digest, key),
             sighash_type: EcdsaSighashType::AllPlusAnyoneCanPay,
         };
         Witness::p2wpkh(&signature, &public)
@@ -187,10 +195,53 @@ pub fn build_registration(
 
     let mut psbt = Psbt::from_unsigned_tx(tx).map_err(|_| TxError::Key("psbt"))?;
     psbt.inputs[0].witness_utxo = Some(coin_txout.clone());
+    psbt.inputs[0].non_witness_utxo = previous.cloned();
     psbt.inputs[0].final_script_witness = Some(witness);
     // R6.5: Electrum releases without spesmilo/electrum#10987 count the input as signed only with this.
     psbt.inputs[0].final_script_sig = Some(ScriptBuf::new());
     Ok(psbt)
+}
+
+/// `psbt`, one that is made here, in base64, without the transaction our coin comes from if it is too long with that.
+/// It says nothing that the others cannot look up.
+pub(crate) fn text(psbt: &Psbt) -> String {
+    let whole = in_electrums_order(psbt, true);
+    if whole.len() <= MAX_TEXT {
+        whole
+    } else {
+        in_electrums_order(psbt, false)
+    }
+}
+
+/// `psbt` in base64, `with_previous` transactions or without them. The fields are in the order Electrum writes them in,
+/// a coin before the transaction it comes from: rust-bitcoin has them the other way round, which would tell the two
+/// apart.
+fn in_electrums_order(psbt: &Psbt, with_previous: bool) -> String {
+    fn put(bytes: &mut Vec<u8>, kind: u8, value: &[u8]) {
+        bytes.extend([1, kind]);
+        bytes.extend(serialize(&VarInt::from(value.len())));
+        bytes.extend(value);
+    }
+    let mut bytes = b"psbt\xff".to_vec();
+    put(&mut bytes, 0x00, &serialize(&psbt.unsigned_tx));
+    bytes.push(0);
+    for input in &psbt.inputs {
+        if let Some(coin) = &input.witness_utxo {
+            put(&mut bytes, 0x01, &serialize(coin));
+        }
+        if let Some(previous) = input.non_witness_utxo.as_ref().filter(|_| with_previous) {
+            put(&mut bytes, 0x00, &serialize(previous));
+        }
+        if let Some(script) = &input.final_script_sig {
+            put(&mut bytes, 0x07, script.as_bytes());
+        }
+        if let Some(witness) = &input.final_script_witness {
+            put(&mut bytes, 0x08, &serialize(witness));
+        }
+        bytes.push(0);
+    }
+    bytes.extend(psbt.outputs.iter().map(|_| 0));
+    BASE64_STANDARD.encode(bytes)
 }
 
 /// A registration a combiner has read and checked.
@@ -208,18 +259,63 @@ pub struct Registration {
     pub outputs: Vec<TxOut>,
 }
 
-/// R6, R7.2: read a registration PSBT (base64). It must be one input with `witness_utxo` and a final
-/// witness, version 2, locktime 0; a final scriptSig may be absent or empty (R6.5). With the pool's
+impl Registration {
+    /// The coin it spends, as it describes it.
+    pub(crate) fn spent(&self) -> (OutPoint, TxOut) {
+        (self.outpoint, self.coin.clone())
+    }
+
+    /// Whether the signature was verified when it was read: [`read_registration`] can check P2WPKH and P2TR key
+    /// spends, and passes every other coin through.
+    fn is_verified(&self) -> bool {
+        let script = &self.coin.script_pubkey;
+        script.is_p2wpkh() || (p2tr_key(script).is_some() && self.witness.len() == 1)
+    }
+
+    /// Why no round of our own counts it, whatever else is registered: its signature could not be checked, or its
+    /// nSequence is a relative lock time (R6.2 has another), which keeps the whole transaction out of the chain.
+    pub(crate) fn defect(&self) -> Option<&'static str> {
+        if !self.is_verified() {
+            return Some("only the signatures of P2WPKH coins and P2TR key spends can be checked");
+        }
+        self.sequence
+            .is_relative_lock_time()
+            .then_some("its nSequence is a relative lock time")
+    }
+
+    /// What a round of our own holds against it beside the registrations in `others`, or `None` when it counts: its
+    /// coin or its scriptPubKey is spent already. With the outputs of a transaction it is to be combined into
+    /// (`template`), also that one of them pays the scriptPubKey, which [`combine`] refuses.
+    pub(crate) fn objection(
+        &self,
+        others: &[&Registration],
+        template: Option<&[TxOut]>,
+    ) -> Option<&'static str> {
+        let script = &self.coin.script_pubkey;
+        if others.iter().any(|r| r.outpoint == self.outpoint) {
+            return Some("its coin is registered already");
+        }
+        if others.iter().any(|r| r.coin.script_pubkey == *script) {
+            return Some("another registered coin is at the same address");
+        }
+        if template.is_some_and(|t| t.iter().any(|o| o.script_pubkey == *script)) {
+            return Some("an output of the round pays its coin's address");
+        }
+        None
+    }
+}
+
+/// R6, R7.2: read a registration PSBT (base64), of version 0 or 2. It must be one input with `witness_utxo` and a
+/// final witness, a version 2 transaction, locktime 0; a final scriptSig may be absent or empty (R6.5). With the pool's
 /// `template` it must sign exactly those outputs in order; without one (inputs seen before the outputs are
 /// settled) its own outputs are taken, and [`combine`] holds every registration to one template later.
-/// P2WPKH and P2TR key-spend signatures are verified and must carry the `ALL | ANYONECANPAY` byte; other
-/// script types are passed through for the node to judge.
+/// P2WPKH and P2TR key-spend signatures are verified and must carry the `ALL | ANYONECANPAY` byte. Those of other
+/// script types cannot be checked here and are passed through: a round of our own does not count them.
 pub fn read_registration(
     psbt_base64: &str,
     template: Option<&[TxOut]>,
 ) -> Result<Registration, TxError> {
-    let psbt =
-        Psbt::from_str(psbt_base64.trim()).map_err(|_| TxError::Registration("unreadable PSBT"))?;
+    let psbt = psbt::read(psbt_base64)?;
     let tx = &psbt.unsigned_tx;
     let (Some(txin), Some(input), 1) = (tx.input.first(), psbt.inputs.first(), tx.input.len())
     else {
@@ -296,10 +392,30 @@ pub struct Terms {
     pub peers: u32,
 }
 
+/// One message of a pool's channel, read as a registration (R4, R5.4): the PSBT text as sent with what
+/// [`read_registration`] makes of it, for `template` when the outputs are settled, or why it cannot be used, which is
+/// also a coin outside the input window or the cost cap. `None` when it is no `input` message.
+pub(crate) fn read_input(
+    plaintext: &str,
+    template: Option<&[TxOut]>,
+    terms: Terms,
+) -> Option<Result<(String, Registration), TxError>> {
+    let Some(PoolMessage::Input { psbt }) = PoolMessage::parse(plaintext) else {
+        return None;
+    };
+    let read = read_registration(&psbt, template).and_then(|registration| {
+        let output_sats = registration.outputs.first().map_or(0, |o| o.value.to_sat());
+        let coin_sats = registration.coin.value.to_sat();
+        rules::check_input(coin_sats, terms.denomination, output_sats)
+            .map_err(|_| TxError::Registration("the pool takes no coin of that value"))?;
+        Ok(registration)
+    });
+    Some(read.map(|registration| (psbt, registration)))
+}
+
 /// R4, R5.4: the registrations a pool accepts from its decrypted channel messages, in arrival order, each
-/// with the PSBT text as sent: `input` messages whose PSBT [`read_registration`] accepts (for `template`
-/// when the outputs are settled), whose coin is in the input window and within the cost cap, each coin
-/// once, the first `peers`. Anything else is skipped.
+/// with the PSBT text as sent: those [`read_input`] can use, each coin once, the first `peers`. Anything else is
+/// skipped.
 pub fn collect_inputs<'a>(
     plaintexts: impl IntoIterator<Item = &'a str>,
     template: Option<&[TxOut]>,
@@ -310,24 +426,37 @@ pub fn collect_inputs<'a>(
         if accepted.len() >= terms.peers as usize {
             break;
         }
-        let Some(PoolMessage::Input { psbt }) = PoolMessage::parse(text) else {
+        let Some(Ok((psbt, registration))) = read_input(text, template, terms) else {
             continue;
         };
-        let Ok(registration) = read_registration(&psbt, template) else {
-            continue;
-        };
-        let output_sats = registration.outputs.first().map_or(0, |o| o.value.to_sat());
-        let coin_sats = registration.coin.value.to_sat();
-        if rules::check_input(coin_sats, terms.denomination, output_sats).is_err()
-            || accepted
-                .iter()
-                .any(|(_, r)| r.outpoint == registration.outpoint)
+        if !accepted
+            .iter()
+            .any(|(_, r)| r.outpoint == registration.outpoint)
         {
-            continue;
+            accepted.push((psbt, registration));
         }
-        accepted.push((psbt, registration));
     }
     accepted
+}
+
+/// The registrations a round of our own goes on with, of those `read` in this order: the first `peers` that it holds
+/// nothing against ([`Registration::objection`]). One that would spoil the transaction is skipped like any other
+/// message that cannot be used (R4.5), and the next one takes its place.
+pub(crate) fn usable<'a>(
+    read: impl IntoIterator<Item = &'a Registration>,
+    peers: u32,
+    template: Option<&[TxOut]>,
+) -> Vec<&'a Registration> {
+    let mut chosen: Vec<&Registration> = Vec::new();
+    for registration in read {
+        if chosen.len() >= peers as usize {
+            break;
+        }
+        if registration.objection(&chosen, template).is_none() {
+            chosen.push(registration);
+        }
+    }
+    chosen
 }
 
 /// R7: the coinjoin from the pool's registrations. Inputs go in BIP69 order (txid as displayed, then vout),
@@ -401,6 +530,9 @@ pub fn combine(
 
 #[cfg(test)]
 mod tests {
+    use std::str::FromStr;
+
+    use bitcoin::consensus::encode::deserialize_partial;
     use bitcoin::key::TapTweak;
     use bitcoin::{Address, Network, Txid};
 
@@ -489,7 +621,7 @@ mod tests {
             .iter()
             .zip(&pool.mine)
             .map(|((op, txout, k), script)| {
-                build_registration(*op, txout, &pool.template, script, 3, k)
+                build_registration(*op, txout, &pool.template, script, 3, k, None)
                     .unwrap()
                     .to_string()
             })
@@ -540,12 +672,69 @@ mod tests {
         }
     }
 
+    /// The kinds of the fields in each map of a PSBT, in the order they are written in.
+    fn fields(psbt: &str) -> Vec<Vec<u8>> {
+        let bytes = BASE64_STANDARD.decode(psbt).unwrap();
+        let mut left = bytes.strip_prefix(b"psbt\xff").unwrap();
+        let mut maps = vec![Vec::new()];
+        while let [length, rest @ ..] = left {
+            if *length == 0 {
+                maps.push(Vec::new());
+                left = rest;
+                continue;
+            }
+            // Each key here is its kind and nothing else.
+            assert_eq!(*length, 1);
+            maps.last_mut().unwrap().push(rest[0]);
+            let (value, read) = deserialize_partial::<VarInt>(&rest[1..]).unwrap();
+            left = &rest[1 + read + usize::try_from(value.0).unwrap()..];
+        }
+        assert_eq!(maps.pop(), Some(Vec::new()));
+        maps
+    }
+
+    #[test]
+    fn a_registration_is_written_as_electrum_writes_it() {
+        let pool = pool();
+        let (_, txout, k) = pool.coins[0].clone();
+        // The transaction the coin comes from, with another output of `size` bytes.
+        let with_previous = |size: usize| {
+            let other = TxOut {
+                value: Amount::ZERO,
+                script_pubkey: ScriptBuf::from_bytes(vec![0x6a; size]),
+            };
+            let previous = registration_tx(outpoint(1, 0), Sequence::MAX, &[other, txout.clone()]);
+            let coin = OutPoint::new(previous.compute_txid(), 1);
+            let (template, mine) = (&pool.template, &pool.mine[0]);
+            build_registration(coin, &txout, template, mine, 3, &k, Some(&previous)).unwrap()
+        };
+        // The coin comes before its transaction. rust-bitcoin has them the other way round.
+        let psbt = with_previous(100);
+        let written = text(&psbt);
+        assert_eq!(Psbt::from_str(&written).unwrap(), psbt);
+        assert!(psbt.inputs[0].non_witness_utxo.is_some());
+        let mut maps = vec![vec![0], vec![0x01, 0x00, 0x07, 0x08]];
+        maps.extend(vec![Vec::new(); 3]);
+        assert_eq!(fields(&written), maps);
+        assert_eq!(fields(&psbt.to_string())[1], [0x00, 0x01, 0x07, 0x08]);
+        // One that would make the message too long for a relay is left out.
+        for (size, shown) in [(MAX_TEXT / 2, true), (MAX_TEXT, false)] {
+            let mut psbt = with_previous(size);
+            let written = text(&psbt);
+            assert!(written.len() <= MAX_TEXT);
+            if !shown {
+                psbt.inputs[0].non_witness_utxo = None;
+            }
+            assert_eq!(Psbt::from_str(&written).unwrap(), psbt);
+        }
+    }
+
     #[test]
     fn a_peer_refuses_registrations_that_would_lose_its_coin() {
         let pool = pool();
         let (op, txout, k) = pool.coins[0].clone();
         let build = |template: &[TxOut], script: &ScriptBuf, peers, coin: &TxOut, k: &SecretKey| {
-            build_registration(op, coin, template, script, peers, k).unwrap_err()
+            build_registration(op, coin, template, script, peers, k, None).unwrap_err()
         };
         // Our output missing, unequal outputs, or not one per peer.
         assert_eq!(
@@ -581,7 +770,9 @@ mod tests {
     #[test]
     fn registrations_combine_into_one_transaction_in_bip69_order() {
         let pool = pool();
-        let texts = registrations(&pool);
+        let mut texts = registrations(&pool);
+        // One of the peers has a node that makes PSBTs of version 2.
+        texts[1] = psbt::version_2(&Psbt::from_str(&texts[1]).unwrap());
         let messages: Vec<String> = texts
             .iter()
             .map(|p| PoolMessage::Input { psbt: p.clone() }.to_plaintext())
@@ -763,7 +954,7 @@ mod tests {
             value: Amount::from_sat(100_499),
             script_pubkey: p2wpkh(&k),
         };
-        let psbt = build_registration(op, &small, &pool.template, &pool.mine[0], 3, &k)
+        let psbt = build_registration(op, &small, &pool.template, &pool.mine[0], 3, &k, None)
             .unwrap()
             .to_string();
         let msg = PoolMessage::Input { psbt }.to_plaintext();
@@ -794,6 +985,7 @@ mod tests {
             &pool.mine[1],
             3,
             &key(102),
+            None,
         )
         .unwrap();
         let mut regs: Vec<Registration> = registrations(&pool)
