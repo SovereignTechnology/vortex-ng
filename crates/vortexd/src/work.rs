@@ -1844,9 +1844,19 @@ mod tests {
         };
         type Meanwhile = fn(&Journal, &IntentId);
         for (meanwhile, left, ends, why) in [
-            (channel_comes as Meanwhile, 24 * 3600, open(), "opens no channel"),
-            // A round needs 315 seconds here.
-            (time_runs_out, 318, rounds(remix_example()), mix::DEADLINE),
+            (
+                channel_comes as Meanwhile,
+                24 * 3600,
+                open(),
+                "opens no channel",
+            ),
+            // A round needs 315 seconds here and has to be out a minute before the deadline: it could start for three more.
+            (
+                time_runs_out,
+                315 + 60 + 3,
+                rounds(remix_example()),
+                mix::DEADLINE,
+            ),
         ] {
             let wallet = wallet("overtaken");
             let journal = Arc::new(Journal::open(&wallet).unwrap());
