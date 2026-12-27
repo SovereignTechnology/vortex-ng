@@ -552,6 +552,17 @@ mod tests {
     }
 
     #[test]
+    fn reduce_mod_n_borrows_from_the_next_byte() {
+        // n + 255 carries out of the last byte, so taking n away has to borrow from the byte before it.
+        let mut n_plus_255 = CURVE_ORDER;
+        n_plus_255[30] += 1;
+        n_plus_255[31] -= 1;
+        let mut want = [0u8; 32];
+        want[31] = 255;
+        assert_eq!(reduce_mod_n(n_plus_255), want);
+    }
+
+    #[test]
     fn generate_verify_round_trip_and_binding() {
         let secp = Secp256k1::new();
         let sk = key(1);
