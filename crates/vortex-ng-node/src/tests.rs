@@ -10,7 +10,6 @@ use std::sync::Arc;
 use futures::StreamExt;
 use nostr_sdk::prelude::{
     Client, ClientNotification, Event, EventBuilder, EventId, Filter, FinalizeEvent, Keys, Kind,
-    MockRelay,
 };
 use vortex_ng_chain::Utxo;
 use vortex_ng_core::bitcoin::block::{Header, Version as BlockVersion};
@@ -28,7 +27,10 @@ use vortex_ng_core::offer::Pit;
 use vortex_ng_core::protocol::NOSTR_HOSTID;
 use vortex_ng_maker::MakerConfig;
 use vortex_ng_nostr::client::NickClient;
+use vortex_ng_nostr::event::public_event;
 use vortex_ng_nostr::keys::NickKeys;
+use vortex_ng_nostr::private::wrap_line;
+use vortex_ng_nostr::testing::mock_relay;
 use vortex_ng_nostr::{KIND_OFFER, KIND_PUBLIC};
 use vortex_ng_taker::{MAX_PUBKEY_CANDIDATES, podle_for};
 use vortex_ng_wallet::{PitWallet, Seed};
@@ -126,7 +128,7 @@ fn funded(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_whole_coinjoin_over_a_nostr_relay() {
-    let relay = MockRelay::run().await.unwrap();
+    let relay = mock_relay().await;
     let url = relay.url().await.to_string();
     let pit = Pit::Tr0;
     let mut utxos = HashMap::new();
@@ -983,7 +985,7 @@ async fn one_maker_on_three_channels_serves_a_taker_on_each() {
     use vortex_ng_onion::testing::TestDirectory;
     use vortex_ng_onion::{OnionChannel, OnionConfig};
 
-    let relay = MockRelay::run().await.unwrap();
+    let relay = mock_relay().await;
     let url = relay.url().await.to_string();
     let directory = TestDirectory::start("regtest", None).await;
     let irc = TestIrc::start(Some("TestNet")).await;
@@ -1412,10 +1414,89 @@ async fn coinjoin_over_direct_connections(late: bool) {
     }
 }
 
+/// Somebody who reads only on a relay that takes connections and never says a word asks a maker for its offers. The
+/// next to ask is answered all the same, long before that relay has had its time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_maker_answers_others_while_one_askers_relay_is_silent() {
+    let relay = mock_relay().await;
+    let url = relay.url().await.to_string();
+    let mut utxos = HashMap::new();
+    let wallet = funded(Pit::Sw0, "beset", 500_000, None, 130, &mut utxos);
+    let chain = SharedChain(Arc::new(utxos));
+    let connect = || {
+        NickClient::connect(
+            NickKeys::generate(),
+            "regtest",
+            std::slice::from_ref(&url),
+            None,
+            CONNECT_TIMEOUT,
+        )
+    };
+    let (mut maker_client, stranger, mut taker) = (
+        connect().await.unwrap(),
+        connect().await.unwrap(),
+        connect().await.unwrap(),
+    );
+    let maker_nick = maker_client.nick().to_string();
+    let maker = tokio::spawn(async move {
+        let offer = Offer::parse("sw0absoffer", "0 10000 10000000 100 500").unwrap();
+        let mut maker = Maker::new(MakerConfig::new(vec![offer]), wallet).unwrap();
+        let until = Instant::now() + Duration::from_secs(60);
+        run_maker(&mut maker, &mut maker_client, &chain, "regtest", until).await
+    });
+    // Its offer is out, so it listens.
+    taker.listen(true, false).await.unwrap();
+    let hear = async |taker: &mut NickClient, wanted: fn(&Incoming<_>) -> bool, within: u64| {
+        let until = Instant::now() + Duration::from_secs(within);
+        while let Some(left) = until.checked_duration_since(Instant::now()) {
+            match taker.receive(left).await {
+                Next::Message(message) if wanted(&message) => return true,
+                _ => {}
+            }
+        }
+        false
+    };
+    assert!(hear(&mut taker, |m| matches!(m, Incoming::Offers { .. }), 10).await);
+    let silent = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let reads_on = format!("ws://{}", silent.local_addr().unwrap());
+    let ask = public_event(
+        stranger.keys(),
+        "regtest",
+        "!orderbook",
+        &[&reads_on],
+        unix_now(),
+    )
+    .unwrap();
+    stranger.publish(&ask).await.unwrap();
+    let (_held, _) = tokio::time::timeout(Duration::from_secs(10), silent.accept())
+        .await
+        .expect("the maker answers the stranger")
+        .unwrap();
+    taker.ask_orderbook().await.unwrap();
+    // The silent relay has half a minute to take its line.
+    assert!(
+        hear(&mut taker, |m| matches!(m, Incoming::Private { .. }), 5).await,
+        "{maker_nick} did not answer in time"
+    );
+    maker.abort();
+}
+
 /// A third maker announces an offer and then never answers its `!fill`: a taker allowed to go on with two does.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_round_goes_on_without_a_maker_that_never_answers() {
-    let relay = MockRelay::run().await.unwrap();
+    round_without_the_third_maker(true).await;
+}
+
+/// The same with a third maker whose offer names only a relay that nobody can reach, so that no `!fill` gets there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_round_goes_on_without_a_maker_its_fill_cannot_reach() {
+    round_without_the_third_maker(false).await;
+}
+
+async fn round_without_the_third_maker(reachable: bool) {
+    let relay = mock_relay().await;
     let url = relay.url().await.to_string();
     let pit = Pit::Sw0;
     let mut utxos = HashMap::new();
@@ -1424,7 +1505,8 @@ async fn a_round_goes_on_without_a_maker_that_never_answers() {
         .collect();
     let mut taker_wallet = funded(pit, "left-taker", 600_000, None, 110, &mut utxos);
     let chain = SharedChain(Arc::new(utxos));
-    let until = Instant::now() + Duration::from_secs(24);
+    // Half a minute goes by before a `!fill` that cannot go is given up.
+    let until = Instant::now() + Duration::from_secs(if reachable { 24 } else { 75 });
     let mut handles = Vec::new();
     for (i, wallet) in maker_wallets.into_iter().enumerate() {
         let (chain, url) = (chain.clone(), url.clone());
@@ -1439,6 +1521,12 @@ async fn a_round_goes_on_without_a_maker_that_never_answers() {
             run_maker(&mut maker, &mut client, &chain, "regtest", until).await
         }));
     }
+    // Nobody listens there any more.
+    let closed = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let gone = format!("ws://{}", closed.local_addr().unwrap());
+    drop(closed);
+    let taker_keys = NickKeys::generate();
+    let taker_key = taker_keys.nostr().public_key();
     // Answers `!orderbook` like any maker, and nothing else.
     let mut silent = NickClient::connect(
         NickKeys::generate(),
@@ -1453,17 +1541,29 @@ async fn a_round_goes_on_without_a_maker_that_never_answers() {
     let quiet = tokio::spawn(async move {
         while Instant::now() < until {
             let next = silent.receive(Duration::from_millis(200)).await;
-            if let Next::Message(Incoming::Public {
-                nick,
-                commands,
-                route,
-            }) = next
-                && commands.iter().any(|c| matches!(c, Command::Orderbook))
-            {
-                let body = "2 10000 10000000 100 500";
-                let _ = silent
-                    .send_private(&route, &nick, "sw0absoffer", body)
-                    .await;
+            let Next::Message(Incoming::Public { nick, commands, .. }) = next else {
+                continue;
+            };
+            if commands.iter().any(|c| matches!(c, Command::Orderbook)) {
+                let line = sign_line(
+                    &Secp256k1::signing_only(),
+                    silent.keys().secret(),
+                    &nick,
+                    "sw0absoffer",
+                    "2 10000 10000000 100 500",
+                    NOSTR_HOSTID,
+                )
+                .unwrap();
+                let read_on = if reachable {
+                    silent.relays()
+                } else {
+                    std::slice::from_ref(&gone)
+                };
+                for wrap in
+                    wrap_line(silent.keys(), &taker_key, &line, read_on, unix_now()).unwrap()
+                {
+                    let _ = silent.publish(&wrap).await;
+                }
             }
         }
     });
@@ -1493,7 +1593,7 @@ async fn a_round_goes_on_without_a_maker_that_never_answers() {
     .allow_fewer_makers(2)
     .unwrap();
     let mut client = NickClient::connect(
-        NickKeys::generate(),
+        taker_keys,
         "regtest",
         std::slice::from_ref(&url),
         None,
@@ -1630,6 +1730,47 @@ fn a_line_of_thousands_of_commands_is_not_read() {
     assert!(commands(&msg(flood)).is_empty());
     let answer = "0 10000 100000000 0 500!sw0absoffer 1 10000 100000000 0 500".to_string();
     assert_eq!(commands(&msg(answer)).len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_line_of_several_commands_gets_one_answer() {
+    use vortex_ng_channel::testing::{MockRoute, Sent, mock_channel};
+    use vortex_ng_core::nick::NickIdentity;
+
+    let mut utxos = HashMap::new();
+    let wallet = funded(Pit::Tr0, "one-answer", 500_000, None, 60, &mut utxos);
+    let chain = SharedChain(Arc::new(utxos));
+    let offer = Offer::parse("tr0absoffer", "0 10000 10000000 100 500").unwrap();
+    let mut maker = Maker::new(MakerConfig::new(vec![offer]), wallet).unwrap();
+    let (mut channel, handle) = mock_channel("J5maker", true);
+    // No offer has this number, so each `!fill` alone is answered with an `!error`.
+    let fill = format!("7 1000000 {} P{}", "ab".repeat(32), "cd".repeat(32));
+    let more = format!("{fill}!fill {fill}!fill {fill}");
+    // What gets no answer does not count as the one that does.
+    let after_a_stray = format!("1!fill {fill}!fill {fill}");
+    let lines = [
+        ("a", "fill", &fill),
+        ("b", "fill", &more),
+        ("c", "cancel", &after_a_stray),
+    ];
+    for (route, command, body) in lines {
+        handle.deliver_private(&NickIdentity::generate(), "J5maker", command, body, route);
+    }
+    handle.close();
+    let until = Instant::now() + Duration::from_secs(30);
+    run_maker(&mut maker, &mut channel, &chain, "regtest", until)
+        .await
+        .unwrap();
+    let answers: Vec<(MockRoute, String)> = handle
+        .sent()
+        .into_iter()
+        .filter_map(|sent| match sent {
+            Sent::Private { route, command, .. } => Some((route, command)),
+            _ => None,
+        })
+        .collect();
+    let one = |route: &str| (MockRoute(route.into()), "error".to_string());
+    assert_eq!(answers, [one("a"), one("b"), one("c")]);
 }
 
 #[test]
@@ -2159,13 +2300,13 @@ async fn the_fills_of_a_round_go_out_together() {
         .collect();
     let chain = SharedChain(Arc::new(HashMap::new()));
     // Sent one at a time, the first waits for the other two, which never start.
-    tokio::time::timeout(
+    let unreached = tokio::time::timeout(
         Duration::from_secs(10),
         send_fills(&client, &peers, &chain, fills),
     )
     .await
-    .expect("every fill is asked for before any has gone")
-    .unwrap();
+    .expect("every fill is asked for before any has gone");
+    assert!(unreached.is_empty(), "{unreached:?}");
     let filled = handle
         .sent()
         .iter()
@@ -2367,7 +2508,7 @@ impl RoundSteps for Fills {
 async fn a_round_leaves_out_the_makers_it_is_told_to_avoid() {
     // Three bonded makers offer. One is avoided by its nick, another by its bond (as a maker with a new nick
     // would show the same bond); the round must go to the third, and report it with its bond.
-    let relay = MockRelay::run().await.unwrap();
+    let relay = mock_relay().await;
     let url = relay.url().await.to_string();
     let pit = Pit::Tr0;
     let mut utxos = HashMap::new();
@@ -2533,7 +2674,7 @@ async fn the_taker_signs_only_after_the_step_before_signing_has_passed() {
     // The step a channel's funding_signed waits in. First it fails: the round ends with nothing of the
     // taker's signed. Then, with a fresh commitment, it passes: it saw the whole unsigned transaction paying
     // the taker's output, before any signature of the taker's.
-    let relay = MockRelay::run().await.unwrap();
+    let relay = mock_relay().await;
     let url = relay.url().await.to_string();
     let pit = Pit::Tr0;
     let mut utxos = HashMap::new();

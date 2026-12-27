@@ -35,6 +35,24 @@ async fn join(irc: &TestIrc) -> IrcChannel {
 }
 
 #[tokio::test]
+async fn nothing_waits_in_a_stream_that_holds_back_what_it_is_given() {
+    let irc = TestIrc::start(None).await;
+    let connect = async || {
+        let nick = NickIdentity::generate();
+        IrcChannel::connect(nick, config(irc.server()), &Outbound::HoldsBack).await
+    };
+    let (mut maker, taker) = (connect().await.unwrap(), connect().await.unwrap());
+    maker.listen(false, true).await.unwrap();
+    taker.listen(true, true).await.unwrap();
+    taker.ask_orderbook().await.unwrap();
+    let heard = maker.receive(WAIT).await;
+    assert!(
+        matches!(heard, Next::Message(Incoming::Public { .. })),
+        "{heard:?}"
+    );
+}
+
+#[tokio::test]
 async fn a_round_trip_on_the_pit() {
     let irc = TestIrc::start(Some("TestNet")).await;
     let mut maker = join(&irc).await;

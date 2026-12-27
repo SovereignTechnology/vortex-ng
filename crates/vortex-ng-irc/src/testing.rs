@@ -14,9 +14,8 @@ use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
-use tokio_rustls::rustls::crypto::ring;
-use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use tokio_rustls::rustls::{RootCertStore, ServerConfig};
+use vortex_ng_channel::testing::tls::acceptor;
+pub use vortex_ng_channel::testing::tls::{other_roots, roots_from_der, test_roots};
 
 use crate::channel::IrcServer;
 use crate::codec::parse;
@@ -26,55 +25,6 @@ struct State {
     nicks: HashMap<String, mpsc::UnboundedSender<String>>,
     members: HashMap<String, HashSet<String>>,
     received: Vec<(String, String)>,
-}
-
-/// The certificate authority that issued [`TestIrc::start_tls`]'s certificate (for `irc.test` and 127.0.0.1).
-/// A fixture: its key was thrown away, and the server's key below protects nothing.
-const TEST_CA: &[u8] = include_bytes!("testdata/ca.der");
-/// An authority that issued nothing here.
-const OTHER_CA: &[u8] = include_bytes!("testdata/other-ca.der");
-const SERVER_CERT: &[u8] = include_bytes!("testdata/server.der");
-const SERVER_KEY: &[u8] = include_bytes!("testdata/server.key.der");
-
-fn roots_of(ca: &'static [u8]) -> RootCertStore {
-    let mut roots = RootCertStore::empty();
-    roots
-        .add(CertificateDer::from_slice(ca))
-        .unwrap_or_else(|e| panic!("test CA: {e}"));
-    roots
-}
-
-/// Roots that trust [`TestIrc::start_tls`]'s certificate.
-pub fn test_roots() -> RootCertStore {
-    roots_of(TEST_CA)
-}
-
-/// Roots of one certificate authority, from its DER certificate.
-pub fn roots_from_der(der: &[u8]) -> RootCertStore {
-    let mut roots = RootCertStore::empty();
-    roots
-        .add(CertificateDer::from_slice(der).into_owned())
-        .unwrap_or_else(|e| panic!("CA certificate: {e}"));
-    roots
-}
-
-/// Roots that do not.
-pub fn other_roots() -> RootCertStore {
-    roots_of(OTHER_CA)
-}
-
-fn acceptor() -> TlsAcceptor {
-    let key = PrivateKeyDer::try_from(SERVER_KEY.to_vec()).unwrap_or_else(|e| panic!("key: {e}"));
-    let config = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
-        .with_safe_default_protocol_versions()
-        .and_then(|builder| {
-            builder.with_no_client_auth().with_single_cert(
-                vec![CertificateDer::from_slice(SERVER_CERT).into_owned()],
-                key,
-            )
-        })
-        .unwrap_or_else(|e| panic!("TLS: {e}"));
-    TlsAcceptor::from(Arc::new(config))
 }
 
 /// An IRC server on `127.0.0.1:<ephemeral>`.

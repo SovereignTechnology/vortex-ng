@@ -16,7 +16,7 @@ use serde_json::Value;
 use tokio::io::{AsyncWrite, BufReader};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::task::JoinHandle;
-use vortex_ng_channel::socks::{NickPath, Outbound};
+use vortex_ng_channel::socks::Outbound;
 use vortex_ng_nostr::client::{relay_client, unix_now};
 use vortex_ng_onion::Directory;
 use vortex_ng_onion::wire::{
@@ -118,8 +118,8 @@ pub struct BridgeConfig {
     pub limits: Limits,
     /// How it reaches its relays.
     pub relay_outbound: Outbound,
-    /// How it reaches directories, one path per session: through a proxy that isolates streams (a Tor
-    /// daemon's SOCKS port) or in-process Tor; directly only on regtest.
+    /// How it reaches directories, by a connector of its own for each session: through a proxy that isolates
+    /// streams (a Tor daemon's SOCKS port) or in-process Tor; directly only on regtest.
     pub directory_outbound: Outbound,
     /// How long it waits.
     pub timeouts: Timeouts,
@@ -179,21 +179,11 @@ impl Bridge {
             (_, Some(_)) => return Err("a tokens file is for token admission only".into()),
             (_, None) => None,
         };
-        // A path shared by all sessions would let a directory link every nick the bridge carries.
-        let isolating = match &config.directory_outbound {
-            Outbound::Direct => config.network == "regtest",
-            Outbound::Proxy(_) => false,
-            _ => true,
-        };
-        if !isolating {
+        // From one address for all sessions, a directory could link every nick the bridge carries.
+        if config.directory_outbound.is_direct() && config.network != "regtest" {
             return Err("directories are reached through a proxy that isolates each session (directly only on regtest)".into());
         }
-        let path = config
-            .relay_outbound
-            .path()
-            .await
-            .map_err(|e| e.to_string())?;
-        let client = relay_client(&path, Some(&config.keys));
+        let client = relay_client(config.relay_outbound.connector(), Some(&config.keys));
         let notifications = client.notifications();
         for relay in &config.relays {
             client
@@ -243,7 +233,6 @@ impl Bridge {
             tokens,
             directories,
             client,
-            _path: path,
             notifications,
             sessions: HashMap::new(),
             nicks: HashSet::new(),
@@ -312,7 +301,6 @@ struct Hub {
     tokens: Option<TokenBook>,
     directories: Vec<Directory>,
     client: Client,
-    _path: NickPath,
     notifications: Pin<Box<dyn Stream<Item = ClientNotification> + Send>>,
     sessions: HashMap<SessionKey, Live>,
     /// (directory, nick) with an open session.
@@ -947,7 +935,7 @@ impl Session {
 
     /// Serve until the session ends; the `close` to send, if the client should be told.
     async fn serve(&mut self, frames: &mut mpsc::Receiver<Frame>) -> Option<Close> {
-        // Each session on a path of its own, so the directory cannot link the bridge's sessions by circuit.
+        // Each session by a connector of its own, so the directory cannot link the bridge's sessions by circuit.
         let connector = self.connector.connector();
         let connected = tokio::time::timeout(
             self.timeouts.connect,
