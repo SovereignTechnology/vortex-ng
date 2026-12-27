@@ -12,7 +12,8 @@ paths = ['''^Cargo\.lock$''']
 condition = "AND"
 # The default rule reads the dependency list entry after "crypto_secretbox" as a value.
 regexTarget = "match"
-regexes = ['''^crypto_secretbox",\s+"curve25519-dalek"$''']
+# It ends in a space when the lock file has two versions of that crate, because cargo then writes the version too.
+regexes = ['''^crypto_secretbox",\s+"curve25519-dalek[" ]$''']
 
 [[allowlists]]
 description = "onion-bridge test vectors: synthetic secrets (0x11.., 0x22.., 0x33..) and the public values derived from them"
