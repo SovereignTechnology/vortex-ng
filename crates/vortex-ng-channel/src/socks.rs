@@ -493,8 +493,14 @@ mod tests {
             Outbound::Direct.for_strangers().connector(),
         ] {
             assert!(strange.is_direct());
-            // A name goes by where it leads.
-            for host in ["localhost", "127.0.0.1", "::1", "::ffff:127.0.0.1"] {
+            // A name goes by where it leads. The last one is not ours either, and the internet does not route it.
+            for host in [
+                "localhost",
+                "127.0.0.1",
+                "::1",
+                "::ffff:127.0.0.1",
+                "240.0.0.1",
+            ] {
                 let refused = strange.connect(host, port).await;
                 assert_eq!(
                     refused.err().map(|e| e.kind()),

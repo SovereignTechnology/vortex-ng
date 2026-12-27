@@ -319,7 +319,7 @@ impl Reassembler {
                 .keys()
                 .filter(|(s, _)| *s == received.sender)
                 .count();
-            if from_sender >= MAX_PENDING_PER_SENDER {
+            if from_sender >= MAX_PENDING_PER_SENDER || self.global_cap == 0 {
                 return None;
             }
             // Senders cost nothing, so a full table must not refuse the next one. Which one goes is drawn: if it were
@@ -588,6 +588,15 @@ mod tests {
         assert!(r.push(part(30, 1), NOW).is_none());
         assert_eq!(r.push(part(30, 2), NOW).unwrap().line, "xx");
         assert_eq!(r.pending.len(), 7);
+        // One without room takes whole lines only.
+        let mut r = Reassembler::new(0);
+        assert!(r.push(part(1, 1), NOW).is_none());
+        assert!(r.push(part(1, 2), NOW).is_none());
+        let whole = Received {
+            part: None,
+            ..part(1, 1)
+        };
+        assert_eq!(r.push(whole, NOW).unwrap().line, "x");
     }
 
     #[test]

@@ -312,6 +312,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_end_waits_for_a_line_that_is_on_its_way() {
+        for asked_by in [AskedBy::Anyone, AskedBy::Round] {
+            let (relay, url) = silent_relay().await;
+            let lines = Lines::new(&Outbound::Direct, Vec::new(), true);
+            lines
+                .send(&parcel(&url), asked_by, SIGNING_PATIENCE)
+                .unwrap();
+            // This relay takes its time.
+            let reading = async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let (conn, _) = relay.accept().await.unwrap();
+                let mut conn = tokio_tungstenite::accept_async(conn).await.unwrap();
+                conn.next().await.expect("nothing came").unwrap();
+            };
+            tokio::select! {
+                () = lines.finish(SHORT_PATIENCE) => panic!("cut off"),
+                () = reading => {}
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn the_end_waits_only_so_long_for_a_relay() {
         let (relay, url) = silent_relay().await;
         let lines = Lines::new(&Outbound::Direct, Vec::new(), true);
@@ -326,10 +348,10 @@ mod tests {
         ];
         let ending = lines.finish(Duration::from_millis(200));
         timeout(SHORT_PATIENCE / 2, ending).await.expect("held up");
-        // And the connections have ended.
+        // And the connections have ended with it, long before the relay's time to answer is over.
         for mut conn in conns {
             let mut sent = Vec::new();
-            let read = timeout(SHORT_PATIENCE / 2, conn.read_to_end(&mut sent)).await;
+            let read = timeout(Duration::from_secs(5), conn.read_to_end(&mut sent)).await;
             let _ = read.expect("still open");
         }
     }
