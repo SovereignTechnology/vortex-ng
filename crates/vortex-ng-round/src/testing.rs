@@ -25,6 +25,8 @@ pub(crate) struct RestartingNode {
     pub(crate) refused: Arc<AtomicUsize>,
     /// How often it has said that the coin is five deep.
     pub(crate) shown: Arc<AtomicUsize>,
+    /// How often it says once more that the coin has one confirmation, after it has restarted.
+    pub(crate) shallow: Arc<AtomicUsize>,
     /// Makes it say that the coin is gone, for as long as this is set.
     pub(crate) spent: Arc<AtomicBool>,
     dir: PathBuf,
@@ -47,10 +49,11 @@ impl RestartingNode {
         let new_cookie = || format!("__cookie__:{:016x}", random_u64());
         let cookie = new_cookie();
         std::fs::write(&cookie_file, &cookie).unwrap();
-        let [refused, shown] = [(); 2].map(|()| Arc::new(AtomicUsize::new(0)));
+        let [refused, shown, shallow] = [(); 3].map(|()| Arc::new(AtomicUsize::new(0)));
         let spent = Arc::new(AtomicBool::new(gone));
         let (file, count) = (cookie_file.clone(), Arc::clone(&refused));
         let (deep, gone) = (Arc::clone(&shown), Arc::clone(&spent));
+        let not_yet = Arc::clone(&shallow);
         // Its cookie, whether it has restarted, and how many connections it still drops.
         let state = Mutex::new((cookie, false, 0));
         let url = serve(move |stream| {
@@ -71,6 +74,10 @@ impl RestartingNode {
                             return Some((CLOSES, coin(1)));
                         }
                         ("gettxout", true) if gone.load(Ordering::SeqCst) => Value::Null,
+                        ("gettxout", true) if not_yet.load(Ordering::SeqCst) > 0 => {
+                            not_yet.fetch_sub(1, Ordering::SeqCst);
+                            coin(1)
+                        }
                         ("gettxout", true) => {
                             deep.fetch_add(1, Ordering::SeqCst);
                             coin(5)
@@ -98,6 +105,7 @@ impl RestartingNode {
             cookie_file,
             refused,
             shown,
+            shallow,
             spent,
             dir,
         }

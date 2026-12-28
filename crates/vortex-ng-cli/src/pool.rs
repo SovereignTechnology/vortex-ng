@@ -57,6 +57,10 @@ const INPUT_WAIT: Duration = Duration::from_secs(1_800);
 const SPREAD: Duration = Duration::from_secs(10);
 /// How long after a pool closes its round may still finish.
 const AFTER_CLOSE: u64 = 600;
+/// How long before the end of a coin's hold its pool round stops asking the node, in seconds. A try that is under way
+/// then can take minutes, and when the round has failed, the coin is held for longer ([`after_a_failed_round`]): both
+/// have to be over before another command can take it.
+const LAST_ANSWER: u64 = 420;
 /// Seconds a coin is held while the user reads what is about to happen to it.
 const WHILE_ASKING: u64 = 600;
 /// How old the best block of a node that has caught up may be, in seconds. Three hours without a block are not to be
@@ -181,24 +185,27 @@ impl RoundNode<'_> {
         answer.map_err(|e| e.to_string())
     }
 
-    /// Ask one question, as [`ask_through_restart`] does. A node that does not answer is waited for until `held_until`,
-    /// when our coin is no longer held.
+    /// Ask one question, as [`ask_through_restart`] does. A node that does not answer is waited for until `until`, and
+    /// no question begins after that.
     fn ask_until<T>(
         &mut self,
-        held_until: u64,
+        until: u64,
         ask: impl Fn(&CoreRpc) -> Result<T, ChainError>,
     ) -> Option<Result<T, ChainError>> {
         let log_in = || node_again(self.args, self.network);
-        let ran_out = || unix_now() >= held_until;
+        let ran_out = || unix_now() >= until;
+        if ran_out() {
+            return None;
+        }
         ask_through_restart(self.rpc.get_mut(), self.network, log_in, ran_out, ask)
     }
 
     /// Whether the node has the transaction of `finished` ([`Finished::is_out`]). Each question is one of its own for
     /// [`RoundNode::ask_until`].
-    fn has(&mut self, finished: &Finished, held_until: u64) -> Option<Result<bool, ChainError>> {
+    fn has(&mut self, finished: &Finished, until: u64) -> Option<Result<bool, ChainError>> {
         let found =
             finished.is_out(
-                |output| match self.ask_until(held_until, |node| node.utxo(output)) {
+                |output| match self.ask_until(until, |node| node.utxo(output)) {
                     Some(answer) => answer.map(|output| output.is_some()).map_err(Some),
                     None => Err(None),
                 },
@@ -211,26 +218,26 @@ impl RoundNode<'_> {
 
     /// Broadcast the transaction of a finished round, if the node does not have it already: every peer may broadcast
     /// it. The node shows that it does by an output of it ([`Finished::is_out`]). One that does not answer is waited
-    /// for until `held_until`, when `our_coin` is no longer held.
+    /// for until `until` ([`asked_until`]).
     fn publish(
         &mut self,
         finished: &Finished,
         our_coin: &OutPoint,
-        held_until: u64,
+        until: u64,
     ) -> Result<(), Failure> {
         let over = || {
             failed(
-                "our coin's hold ran out before the node could be asked: this command did not broadcast the pool's \
-                 transaction",
+                "the node could not be asked while our coin was sure to be held: this command did not broadcast the \
+                 pool's transaction",
             )
         };
-        let there = self.has(finished, held_until);
+        let there = self.has(finished, until);
         if there.ok_or_else(over)?.map_err(failed)? {
             return Ok(());
         }
-        let accepted = self.ask_until(held_until, |node| node.test_accept(&finished.tx));
+        let accepted = self.ask_until(until, |node| node.test_accept(&finished.tx));
         let why = match accepted.ok_or_else(over)?.map_err(failed)? {
-            Ok(()) => match self.ask_until(held_until, |node| node.broadcast(&finished.tx)) {
+            Ok(()) => match self.ask_until(until, |node| node.broadcast(&finished.tx)) {
                 Some(Ok(_)) => return Ok(()),
                 // It says no, and no try before that was lost.
                 Some(Err(e @ ChainError::Rpc { .. })) => e.to_string(),
@@ -247,12 +254,12 @@ impl RoundNode<'_> {
             }
         };
         // Another peer may have been quicker, with this transaction or with the other one the round can end in.
-        match self.has(finished, held_until) {
+        match self.has(finished, until) {
             Some(Ok(true)) => return Ok(()),
             Some(Ok(false)) => {}
             _ => return Err(failed(why)),
         }
-        match self.ask_until(held_until, |node| node.utxo(our_coin)) {
+        match self.ask_until(until, |node| node.utxo(our_coin)) {
             Some(Ok(None)) => Err(failed(SessionError::OurCoin)),
             _ => Err(failed(why)),
         }
@@ -435,6 +442,12 @@ fn held_for(pool: &Pool) -> u64 {
     u64::try_from(pool.timeout)
         .unwrap_or(0)
         .saturating_add(AFTER_CLOSE + SIGNED_HOLD)
+}
+
+/// Until when the node is asked about a round of `pool`: [`LAST_ANSWER`] before the coin's hold ends, and after the
+/// round's end all the same.
+fn asked_until(pool: &Pool) -> u64 {
+    held_for(pool).saturating_sub(LAST_ANSWER)
 }
 
 /// Refuse to go on when `pool` has closed, because nobody can join it any more (R1.6), or when our `coin` is gone. The
@@ -625,7 +638,7 @@ fn round(
         round
     })?;
     let coin = peer.our_coin().0;
-    setup.node.publish(&finished, &coin, held_for(pool))?;
+    setup.node.publish(&finished, &coin, asked_until(pool))?;
     let Finished { tx, ours, .. } = finished;
     let paid = tx.output.first().map_or(Amount::ZERO, |o| o.value);
     Ok((ours.txid, tx.output.len(), paid))
@@ -1308,6 +1321,33 @@ mod tests {
         assert!(node_again(&typed, Network::Regtest).is_none());
     }
 
+    #[test]
+    fn a_coin_is_still_held_when_its_node_is_asked_for_the_last_time() {
+        let pool = pool(1, "a", "ws://relay.test");
+        let closes = u64::try_from(pool.timeout).unwrap();
+        // The round itself may go on until then.
+        assert!(asked_until(&pool) > closes + AFTER_CLOSE);
+        // What can follow: a pause of two seconds, a login, and a question on the old one. Each of the two has a minute
+        // for every address of the node's host, of which there may be two, and one for the answer.
+        assert!(asked_until(&pool) + 2 + 2 * 180 < held_for(&pool));
+    }
+
+    #[test]
+    fn a_node_is_asked_nothing_once_the_time_for_it_is_over() {
+        let there: Says = |method, _| Ok(if method == INFO { regtest() } else { there() });
+        let fake = FakeNode::start(there);
+        let args = fake.args();
+        let mut node = round_node(&args);
+        fake.asked.lock().unwrap().clear();
+        let our_coin = OutPoint::new(Txid::all_zeros(), 1);
+        let done = node.publish(&a_finished_round(), &our_coin, unix_now());
+        assert!(why(done).contains("could not be asked"));
+        // Not even for its network.
+        assert!(fake.asked.lock().unwrap().is_empty());
+        let done = node.publish(&a_finished_round(), &our_coin, unix_now() + 60);
+        assert!(done.is_ok());
+    }
+
     /// A finished round, the output of its transaction that pays us, and no coins.
     fn a_finished_round() -> Finished {
         Finished {
@@ -1466,13 +1506,10 @@ mod tests {
                 Some(told) => assert!(why(done).contains(told)),
             }
         }
-        // A node that restarts just then is waited for, while the coin is held.
+        // A node that restarts just then is waited for, while there is time.
         let fake = FakeNode::start(fine);
         let args = fake.args();
-        for (held, asked) in [
-            (0, vec!["refused"]),
-            (60, vec!["refused", COIN, TEST, SEND]),
-        ] {
+        for (held, asked) in [(0, Vec::new()), (60, vec!["refused", COIN, TEST, SEND])] {
             fake.restart();
             let mut node = round_node(&args);
             fake.restart();

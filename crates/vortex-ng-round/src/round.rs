@@ -152,8 +152,8 @@ fn warn(text: impl std::fmt::Display) {
 /// answer it gives is final. `log_in` is `None` when it cannot be reached yet: then the old login is tried on.
 /// Whichever login it is, the node has to say that it is on `network` each time before it is asked. One that does not
 /// say, or is on another, is waited for as if it were away. Nothing is asked once `ran_out` says so: what is asked may
-/// be a broadcast, and the coins are only held until then. `ask` makes one call, so that its error tells what became of
-/// the question.
+/// be a broadcast, and the coins are not sure to be held for longer. `ask` makes one call, so that its error tells what
+/// became of the question.
 ///
 /// `None` when the node surely did nothing with the question. [`ChainError::Transport`] when a try may have got there
 /// and no answer settles it. Any other error is the node's answer, and no earlier try was lost.
