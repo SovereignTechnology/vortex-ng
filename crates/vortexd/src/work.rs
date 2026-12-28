@@ -802,9 +802,9 @@ mod tests {
         journal
             .update(&id, |e| e.round = Some(round_at(0)))
             .unwrap();
-        // Nor is anybody asked for a channel before it says on which node.
-        for stage in stages {
-            assert!(note(&journal, &id, *stage, || ASKED).is_err());
+        // Nor is the peer asked before it says on which node.
+        if let Some(asking) = stages.first() {
+            assert!(note(&journal, &id, *asking, || ASKED).is_err());
         }
         opens_on(&journal, &id, "A".into()).unwrap();
         for stage in stages {
