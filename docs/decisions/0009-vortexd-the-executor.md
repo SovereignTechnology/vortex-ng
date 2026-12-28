@@ -199,7 +199,8 @@ Some things the contract left open are settled here, and bipnip's copy is to say
   out, though: it gave one to whoever asked for a channel, and any node that saw the transaction has one. Whoever asked
   must not send it after `conflicted`, and picks the number for what it would cost if somebody did. A change that
   reaches more than a hundred blocks below the round's start can hide a conflict from the daemon. The request then stays
-  at `broadcast`, and the log says that the node does not take its transaction.
+  at `broadcast`, and the log says that the node does not take its transaction or, if that was given up before, that no
+  other one is deep enough in the chain now.
 - The peer is not told that a channel was let go. One that had signed keeps its side pending for up to 2016 blocks if it
   runs LND, and by default takes no other open from the same node meanwhile. One that had only accepted the open may
   refuse another for about ten minutes.
