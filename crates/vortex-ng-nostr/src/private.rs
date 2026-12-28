@@ -19,7 +19,7 @@ use vortex_ng_core::line::{PrivMsg, verify_line};
 use vortex_ng_core::protocol::NOSTR_HOSTID;
 
 use crate::keys::{NickKeys, nostr_public};
-use crate::{ChannelError, KIND_PRIVATE, check_relays, valid_relay_url};
+use crate::{ChannelError, KIND_PRIVATE, check_relays, random_below, valid_relay_url};
 
 /// Largest part of a line, bytes.
 pub const MAX_PART: usize = 16_000;
@@ -319,8 +319,17 @@ impl Reassembler {
                 .keys()
                 .filter(|(s, _)| *s == received.sender)
                 .count();
-            if from_sender >= MAX_PENDING_PER_SENDER || self.pending.len() >= self.global_cap {
+            if from_sender >= MAX_PENDING_PER_SENDER || self.global_cap == 0 {
                 return None;
+            }
+            // Senders cost nothing, so a full table must not refuse the next one. Which one goes is drawn: if it were
+            // the oldest, or the one that happens to be first, a burst of first parts could count on pushing out a
+            // real message.
+            if self.pending.len() >= self.global_cap {
+                let gone = random_below(self.pending.len());
+                if let Some(gone) = self.pending.keys().nth(gone).cloned() {
+                    self.pending.remove(&gone);
+                }
             }
             self.pending.insert(
                 key.clone(),
@@ -334,7 +343,8 @@ impl Reassembler {
         if entry.parts.len() != part.total {
             return None;
         }
-        entry.parts[part.index - 1] = Some(received.content);
+        // The first to come stays: a part, once here, is not replaced.
+        entry.parts[part.index - 1].get_or_insert(received.content);
         if entry.parts.iter().all(Option::is_some) {
             let done = self.pending.remove(&key)?;
             return Some(Delivered {
@@ -556,6 +566,86 @@ mod tests {
         assert_eq!(r.push(part(0, 2), NOW).unwrap().line, "xx");
         // Stale parts expire.
         assert!(r.push(part(1, 2), NOW + REASSEMBLY_WINDOW + 1).is_none());
+    }
+
+    #[test]
+    fn a_full_table_still_takes_a_new_sender() {
+        let part = |from: u8, index: usize| Received {
+            sender: keys(from).nostr().public_key(),
+            content: "x".into(),
+            part: Some(Part {
+                index,
+                total: 2,
+                id: format!("{from:032x}"),
+            }),
+            relays: relays(),
+        };
+        let mut r = Reassembler::new(8);
+        for from in 1..=20 {
+            assert!(r.push(part(from, 1), NOW).is_none());
+            assert!(r.pending.len() <= 8);
+        }
+        assert!(r.push(part(30, 1), NOW).is_none());
+        assert_eq!(r.push(part(30, 2), NOW).unwrap().line, "xx");
+        assert_eq!(r.pending.len(), 7);
+        // One without room takes whole lines only.
+        let mut r = Reassembler::new(0);
+        assert!(r.push(part(1, 1), NOW).is_none());
+        assert!(r.push(part(1, 2), NOW).is_none());
+        let whole = Received {
+            part: None,
+            ..part(1, 1)
+        };
+        assert_eq!(r.push(whole, NOW).unwrap().line, "x");
+    }
+
+    #[test]
+    fn a_burst_of_first_parts_cannot_count_on_pushing_one_out() {
+        const CAP: usize = 8;
+        let part = |from: u8, index: usize| Received {
+            sender: keys(from).nostr().public_key(),
+            content: "x".into(),
+            part: Some(Part {
+                index,
+                total: 2,
+                id: format!("{from:032x}"),
+            }),
+            relays: relays(),
+        };
+        let (before, burst) = (50..50 + CAP as u8, 100..100 + CAP as u8);
+        // The table is full when the message comes. Each of a burst as large as the table then pushes a given one out
+        // once in eight times: one in three survives. If the oldest gave way, or the newest, none would.
+        let survives = |_: &usize| {
+            let mut r = Reassembler::new(CAP);
+            for from in before.clone().chain([1]).chain(burst.clone()) {
+                assert!(r.push(part(from, 1), NOW).is_none());
+            }
+            r.push(part(1, 2), NOW).is_some()
+        };
+        let survived = (0..200).filter(survives).count();
+        assert!((20..150).contains(&survived), "{survived} of 200");
+    }
+
+    #[test]
+    fn a_part_that_is_here_is_not_replaced() {
+        let sender = keys(1).nostr().public_key();
+        let part = |index: usize, content: &str| Received {
+            sender,
+            content: content.into(),
+            part: Some(Part {
+                index,
+                total: 2,
+                id: format!("{:032x}", 1),
+            }),
+            relays: relays(),
+        };
+        let mut r = Reassembler::new(100);
+        assert!(r.push(part(1, "first"), NOW).is_none());
+        assert!(r.push(part(1, "other"), NOW).is_none());
+        assert_eq!(
+            r.push(part(2, "-second"), NOW).unwrap().line,
+            "first-second"
+        );
     }
 
     #[test]

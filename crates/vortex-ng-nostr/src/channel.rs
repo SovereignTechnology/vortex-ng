@@ -2,7 +2,8 @@
 //!
 //! Private lines are signed with `hostid` `nostr-network` and travel in gift wraps to the recipient's
 //! advertised relays; offers are kind 31402 events with a lifetime of [`OFFER_TTL`]; public messages are
-//! kind 21402 events; `!hp2` goes out from a throwaway nick on a path of its own.
+//! kind 21402 events; `!hp2` goes out from throwaway nicks, one for each relay, over connections of their own. Private
+//! lines go out on the side, since their recipients choose the relays; only a taker's `!fill` is waited for.
 
 use std::time::{Duration, Instant};
 
@@ -14,7 +15,8 @@ use vortex_ng_core::protocol::NOSTR_HOSTID;
 
 use crate::client::{self, NickClient, unix_now};
 use crate::event::{offer_deletions, offer_event, public_event};
-use crate::keys::{NickKeys, nostr_public};
+use crate::keys::nostr_public;
+use crate::lines::{self, AskedBy};
 
 /// Lifetime of a maker's offer event, seconds.
 pub const OFFER_TTL: u64 = 1800;
@@ -72,8 +74,7 @@ impl Channel for NickClient {
     }
 
     async fn listen(&self, offers: bool, public: bool) -> Result<(), ChannelError> {
-        self.subscribe(unix_now().saturating_sub(60), offers, public)
-            .await?;
+        self.subscribe(unix_now(), offers, public).await?;
         Ok(())
     }
 
@@ -93,7 +94,13 @@ impl Channel for NickClient {
             NOSTR_HOSTID,
         )
         .map_err(ChannelError::Line)?;
-        self.send_line(&route.key, &route.relays, &line).await?;
+        let (to, relays) = (&route.key, &route.relays);
+        match AskedBy::of(command) {
+            Some(asked_by) => {
+                self.send_on_the_side(to, relays, &line, asked_by, lines::patience(command))?;
+            }
+            None => self.send_line(to, relays, &line).await?,
+        }
         Ok(())
     }
 
@@ -145,22 +152,10 @@ impl Channel for NickClient {
     }
 
     async fn publish_unlinked(&self, line: &str) -> Result<(), ChannelError> {
-        // A fresh nick on its own connection, closed afterwards (the draft's !hp2 rule), reaching the relays
-        // the way ours does but on a path of its own: never directly when we are behind a proxy.
-        // On the side: a relay that stalls it must not hold up the driver's loop.
-        let connecting = self.sibling_later(NickKeys::generate(), CONNECT_TIMEOUT);
-        let (network, relays) = (self.network().to_string(), self.relays().to_vec());
-        let line = line.to_string();
-        self.unlinked().spawn(async move {
-            let Ok(throwaway) = connecting.await else {
-                return;
-            };
-            let refs: Vec<&str> = relays.iter().map(String::as_str).collect();
-            if let Ok(event) = public_event(throwaway.keys(), &network, &line, &refs, unix_now()) {
-                let _ = throwaway.publish(&event).await;
-            }
-            throwaway.shutdown().await;
-        })
+        // From fresh nicks on their own connections, closed afterwards (the draft's !hp2 rule). On the side: a relay
+        // that stalls it must not hold up the driver's loop.
+        self.unlinked()
+            .spawn(self.publish_apart(line, CONNECT_TIMEOUT))
     }
 
     async fn receive(&mut self, wait: Duration) -> Next<NostrRoute> {
@@ -210,12 +205,10 @@ mod tests {
     use std::time::Duration;
 
     use crate::testing::mock_relay;
-    use vortex_ng_core::command::Command;
 
     use crate::client::{Incoming, NickClient, unix_now};
-    use crate::event::public_event;
     use crate::keys::NickKeys;
-    use crate::socks::{DirectConnector, Outbound, SocksShim};
+    use crate::socks::Outbound;
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_withdrawn_offer_is_gone_from_the_relay() {
@@ -352,7 +345,9 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn every_nick_and_its_sibling_has_a_path_of_its_own() {
+    async fn every_nick_and_every_one_that_publishes_for_it_has_credentials_of_its_own() {
+        use vortex_ng_channel::Channel;
+
         use crate::testing::AuthSocks;
 
         let relay = mock_relay().await;
@@ -376,62 +371,43 @@ mod tests {
             NickClient::connect_via(NickKeys::generate(), "regtest", &relays, &outbound, wait)
                 .await
                 .unwrap();
-        let taker =
-            NickClient::connect_via(NickKeys::generate(), "regtest", &relays, &outbound, wait)
-                .await
-                .unwrap();
-        // The nick a maker sends `!hp2` from.
-        let throwaway = maker.sibling(NickKeys::generate(), wait).await.unwrap();
+        let addr = Some(proxy.addr());
+        let taker = NickClient::connect(NickKeys::generate(), "regtest", &relays, addr, wait)
+            .await
+            .unwrap();
         maker.subscribe(unix_now() - 60, false, true).await.unwrap();
         let deadline = std::time::Instant::now() + wait;
-        let mut heard = Vec::new();
+        let mut heard = std::collections::HashSet::new();
+        let mut published = 0;
         while heard.len() < 2 {
-            for from in [&taker, &throwaway] {
-                let event = public_event(
-                    from.keys(),
-                    "regtest",
-                    "!orderbook",
-                    &[relays[0].as_str()],
-                    unix_now(),
-                )
-                .unwrap();
-                from.publish(&event).await.unwrap();
-            }
-            while let Some(Incoming::Public(author, _)) =
+            taker.ask_orderbook().await.unwrap();
+            // From a nick made for that.
+            let line = format!("!hp2 {published:064x}");
+            maker.publish_unlinked(&line).await.unwrap();
+            published += 1;
+            while let Some(Incoming::Public(_, commands)) =
                 maker.next(Duration::from_millis(1100)).await
             {
-                if !heard.contains(&author.nick) {
-                    heard.push(author.nick);
-                }
+                heard.extend(commands.iter().map(std::mem::discriminant));
             }
             assert!(
                 std::time::Instant::now() < deadline,
                 "nothing through the proxy"
             );
         }
-        // Three nicks, three sets of credentials; every connection was for the relay, by its name.
-        assert_eq!(proxy.usernames().len(), 3);
+        // Each nick has a set of its own; every connection was for the relay, by its name.
+        assert_eq!(proxy.usernames().len(), 2 + published);
         assert!(
             proxy
                 .seen()
                 .iter()
                 .all(|(_, to)| *to == format!("relay.test:{port}"))
         );
-
-        // The other ways out: a direct path has no proxy; a given address is used as it is.
-        let direct = Outbound::Direct.path().await.unwrap();
-        assert!(direct.proxy().is_none() && !direct.is_own());
-        let fixed = Outbound::Proxy(proxy.addr()).path().await.unwrap();
-        assert!(fixed.proxy() == Some(proxy.addr()) && !fixed.is_own());
-        let own = outbound.path().await.unwrap();
-        assert!(own.is_own() && own.proxy() != Some(proxy.addr()));
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn gift_wraps_go_out_on_a_path_of_their_own() {
-        use vortex_ng_core::bitcoin::secp256k1::Secp256k1;
-        use vortex_ng_core::line::sign_line;
-        use vortex_ng_core::protocol::NOSTR_HOSTID;
+    async fn private_lines_go_out_apart_from_what_a_nick_reads_and_a_rounds_from_the_others() {
+        use vortex_ng_channel::Channel;
 
         use crate::testing::AuthSocks;
 
@@ -468,46 +444,36 @@ mod tests {
         // Each nick's subscriptions, under credentials of its own.
         assert_eq!(proxy.usernames().len(), 2);
 
-        let secp = Secp256k1::new();
-        let line = |from: &NickClient, to: &NickClient, command: &str| {
-            sign_line(
-                &secp,
-                from.keys().secret(),
-                to.keys().nick(),
-                command,
-                "0 1000000 ab P00",
-                NOSTR_HOSTID,
-            )
-            .unwrap()
+        let route = |to: &NickClient| super::NostrRoute {
+            key: to.keys().nostr().public_key(),
+            relays: relays.clone(),
         };
-        let fill = line(&taker, &maker, "fill");
-        taker
-            .send_line(&maker.keys().nostr().public_key(), &relays, &fill)
-            .await
-            .unwrap();
-        let Some(Incoming::Private(msg, _)) = maker.next(wait).await else {
-            panic!("no private message")
-        };
-        assert_eq!(msg.from, taker.keys().nick());
-        // The taker's wrap went out on a third path, not the one it subscribes on.
-        assert_eq!(proxy.usernames().len(), 3);
-
-        // The maker's answer opens the maker's own; the taker's next message reuses its path.
-        let answer = line(&maker, &taker, "pubkey");
-        maker
-            .send_line(&taker.keys().nostr().public_key(), &relays, &answer)
-            .await
-            .unwrap();
-        let Some(Incoming::Private(msg, _)) = taker.next(wait).await else {
-            panic!("no answer")
-        };
-        assert_eq!(msg.from, maker.keys().nick());
-        taker
-            .send_line(&maker.keys().nostr().public_key(), &relays, &fill)
-            .await
-            .unwrap();
-        assert!(maker.next(wait).await.is_some());
-        assert_eq!(proxy.usernames().len(), 4);
+        let (to_maker, to_taker) = (route(&maker), route(&taker));
+        let (maker_nick, taker_nick) = (maker.nick().to_string(), taker.nick().to_string());
+        // What the taker sends is a round's: it goes out under one more set, whatever its command.
+        for command in ["fill", "auth"] {
+            taker
+                .send_private(&to_maker, &maker_nick, command, "0")
+                .await
+                .unwrap();
+            let Some(Incoming::Private(msg, _)) = maker.next(wait).await else {
+                panic!("no !{command}")
+            };
+            assert_eq!((&msg.from, msg.command.as_str()), (&taker_nick, command));
+            assert_eq!(proxy.usernames().len(), 3, "!{command}");
+        }
+        // The maker's answers go out under two: what anybody can ask for, and what a round's taker can.
+        for (command, sets) in [("pubkey", 4), ("error", 4), ("ioauth", 5), ("sig", 5)] {
+            maker
+                .send_private(&to_taker, &taker_nick, command, "0")
+                .await
+                .unwrap();
+            let Some(Incoming::Private(msg, _)) = taker.next(wait).await else {
+                panic!("no !{command}")
+            };
+            assert_eq!((&msg.from, msg.command.as_str()), (&maker_nick, command));
+            assert_eq!(proxy.usernames().len(), sets, "!{command}");
+        }
         assert!(
             proxy
                 .seen()
@@ -519,49 +485,97 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_nick_client_reaches_its_relay_through_the_shim() {
+    async fn a_commitment_is_passed_on_without_a_word_on_where_else_we_read() {
+        use vortex_ng_channel::Channel;
+
+        let relays = [mock_relay().await, mock_relay().await];
+        let urls = [
+            relays[0].url().await.to_string(),
+            relays[1].url().await.to_string(),
+        ];
+        let wait = Duration::from_secs(20);
+        let connect = |relays: Vec<String>| async move {
+            NickClient::connect(NickKeys::generate(), "regtest", &relays, None, wait)
+                .await
+                .unwrap()
+        };
+        let maker = connect(urls.to_vec()).await;
+        let mut listeners = [
+            connect(vec![urls[0].clone()]).await,
+            connect(vec![urls[1].clone()]).await,
+        ];
+        for listener in &listeners {
+            let since = unix_now() - 60;
+            listener.subscribe(since, false, true).await.unwrap();
+        }
+        // Only a subscription that stands gets it: another one, until both have heard the same.
+        let both = async {
+            let mut heard = [Vec::new(), Vec::new()];
+            let mut commitment = 0;
+            loop {
+                commitment += 1;
+                let line = format!("!hp2 {commitment:064x}");
+                let _ = maker.publish_unlinked(&line).await;
+                for (listener, heard) in listeners.iter_mut().zip(&mut heard) {
+                    let next = listener.next(Duration::from_secs(1)).await;
+                    if let Some(Incoming::Public(author, said)) = next {
+                        heard.push((author, said));
+                    }
+                }
+                let [first, second] = &heard;
+                for (one, said) in first {
+                    if let Some((two, _)) = second.iter().find(|(_, same)| same == said) {
+                        return [one.clone(), two.clone()];
+                    }
+                }
+            }
+        };
+        let authors = tokio::time::timeout(wait, both).await;
+        let authors = authors.expect("not passed on to both");
+        // Whoever reads both finds nothing that they have in common.
+        assert_ne!(authors[0].nick, authors[1].nick);
+        for (author, url) in authors.iter().zip(&urls) {
+            assert_eq!(author.relays, [url.as_str()]);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_makers_answers_go_in_order_and_before_it_is_gone() {
+        use vortex_ng_channel::Channel;
+
         let relay = mock_relay().await;
-        let url = relay.url().await.to_string();
-        let shim = SocksShim::start(DirectConnector).await.unwrap();
+        let relays = vec![relay.url().await.to_string()];
         let wait = Duration::from_secs(10);
-        let relays = vec![url.clone()];
-        let mut maker = NickClient::connect(
-            NickKeys::generate(),
-            "regtest",
-            &relays,
-            Some(shim.addr()),
-            wait,
-        )
-        .await
-        .unwrap();
-        let taker = NickClient::connect(NickKeys::generate(), "regtest", &relays, None, wait)
+        let connect = || NickClient::connect(NickKeys::generate(), "regtest", &relays, None, wait);
+        let (maker, mut taker) = (connect().await.unwrap(), connect().await.unwrap());
+        taker
+            .subscribe(unix_now() - 60, false, false)
             .await
             .unwrap();
-        maker.subscribe(unix_now() - 60, false, true).await.unwrap();
-        // An ephemeral event reaches only the subscriptions the relay already has, and `subscribe` returns
-        // once the request is sent, not once the relay has it. So ask until it arrives: a new second each
-        // time, hence a new event.
-        let deadline = std::time::Instant::now() + wait;
-        let commands = loop {
-            let event = public_event(
-                taker.keys(),
-                "regtest",
-                "!orderbook",
-                &[url.as_str()],
-                unix_now(),
-            )
-            .unwrap();
-            taker.publish(&event).await.unwrap();
-            if let Some(Incoming::Public(_, commands)) =
-                maker.next(Duration::from_millis(1100)).await
-            {
-                break commands;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "nothing through the proxy"
-            );
+        let route = super::NostrRoute {
+            key: taker.keys().nostr().public_key(),
+            relays: relays.clone(),
         };
-        assert_eq!(commands, vec![Command::Orderbook]);
+        let to = taker.nick().to_string();
+        // Once one has come the subscription stands, and what follows comes as it is sent.
+        maker
+            .send_private(&route, &to, "pubkey", "0")
+            .await
+            .unwrap();
+        assert!(taker.next(wait).await.is_some());
+        for n in 1..=5 {
+            maker
+                .send_private(&route, &to, "sig", &n.to_string())
+                .await
+                .unwrap();
+        }
+        maker.shutdown().await;
+        drop(maker);
+        for n in 1..=5 {
+            let Some(Incoming::Private(msg, _)) = taker.next(wait).await else {
+                panic!("line {n} never came")
+            };
+            assert_eq!((msg.command.as_str(), msg.body), ("sig", n.to_string()));
+        }
     }
 }

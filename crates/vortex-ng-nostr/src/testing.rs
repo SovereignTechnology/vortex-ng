@@ -2,26 +2,30 @@
 
 pub use vortex_ng_channel::testing::*;
 
-use nostr_sdk::prelude::MockRelay;
+use nostr_sdk::prelude::{LocalRelay, LocalRelayBuilder};
 
-/// How many ports [`mock_relay`] tries.
+/// How many ports [`local_relay`] tries.
 const PORTS_TRIED: usize = 8;
 
-/// A relay in memory ([`MockRelay::run`]), on another port when the one it picked was taken first.
+/// A relay in memory that takes and delivers everything.
+pub async fn mock_relay() -> LocalRelay {
+    local_relay(LocalRelayBuilder::default).await
+}
+
+/// A relay in memory as `builder` sets it up, on another port when the one it picked was taken first.
 ///
-/// `MockRelay::run` picks a free port by binding it and letting it go, then binds it again: a test running at
+/// [`LocalRelay::run`] picks a free port by binding it and letting it go, then binds it again: a test running at
 /// the same time can take it in between, and the relay then fails with `AddrInUse`. Any other failure panics.
-pub async fn mock_relay() -> MockRelay {
-    for _ in 1..PORTS_TRIED {
-        match MockRelay::run().await {
-            Ok(relay) => return relay,
-            Err(e) if taken(&e) => continue,
+pub async fn local_relay(builder: impl Fn() -> LocalRelayBuilder) -> LocalRelay {
+    let mut tried = 1;
+    loop {
+        let relay = builder().build();
+        match relay.run().await {
+            Ok(()) => return relay,
+            Err(e) if tried < PORTS_TRIED && taken(&e) => tried += 1,
             Err(e) => panic!("a relay in memory: {e}"),
         }
     }
-    MockRelay::run()
-        .await
-        .unwrap_or_else(|e| panic!("a relay in memory: {e}"))
 }
 
 /// Whether `e` is a bind refused because the port is in use.

@@ -17,6 +17,8 @@ use vortex_ng_core::offer::{Offer, Pit};
 
 use crate::{Channel, ChannelError, Incoming, Next};
 
+pub mod tls;
+
 /// A SOCKS5 proxy on loopback that behaves, as far as a client can tell, like a Tor daemon's SOCKS port:
 /// it insists on a username and password, takes any, and connects on the client's behalf, resolving names
 /// itself. It remembers which username asked for which destination, so a test can see whether two nicks

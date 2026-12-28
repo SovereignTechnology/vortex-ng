@@ -8,13 +8,14 @@
 
 use std::time::Duration;
 
-use nostr::types::url::{Host, Url};
+use nostr::types::url::Url;
 use serde_json::Value;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use vortex_ng_channel::socks::{BoxedStream, NickConnector, Outbound};
+use tokio::io::AsyncReadExt;
+use vortex_ng_channel::socks::{BoxedStream, NickConnector, Outbound, send_now};
 use vortex_ng_channel::tls;
 
 use crate::private::{MAX_EVENT_CONTENT, MAX_EVENT_MESSAGE};
+use crate::transport;
 
 /// Largest response read, headers included, bytes.
 const MAX_RESPONSE: usize = 64 * 1024;
@@ -88,8 +89,8 @@ pub async fn check(
     })
 }
 
-/// [`check`] for each of `relays` at once, each on a connector of its own from `outbound`: no nick's path,
-/// and no two relays' documents on one path.
+/// [`check`] for each of `relays` at once, each by a connector of its own from `outbound`: no nick's circuit,
+/// and no two relays' documents over one.
 pub async fn check_all(
     relays: &[String],
     outbound: &Outbound,
@@ -107,42 +108,23 @@ pub async fn check_all(
 /// and `https` for `wss`).
 async fn fetch(relay: &str, connector: &NickConnector) -> Result<Value, String> {
     let url = Url::parse(relay).map_err(|_| "not a URL".to_string())?;
-    let secure = match url.scheme() {
-        "wss" => true,
-        "ws" => false,
-        _ => return Err("not a ws:// or wss:// URL".to_string()),
-    };
-    let (host, name) = match url.host() {
-        Some(Host::Domain(name)) => (name.to_string(), name.to_string()),
-        Some(Host::Ipv4(ip)) => (ip.to_string(), ip.to_string()),
-        Some(Host::Ipv6(ip)) => (ip.to_string(), format!("[{ip}]")),
-        None => return Err("no host".to_string()),
-    };
-    let port = url
-        .port_or_known_default()
-        .ok_or_else(|| "no port".to_string())?;
-    let mut stream: BoxedStream = connector
-        .connect(&host, port)
+    let mut stream = transport::dial(&url, connector, tls::web_roots)
         .await
-        .map_err(|e| format!("cannot reach it for its NIP-11 document: {e}"))?;
-    if secure {
-        let config = tls::client_config(tls::web_roots())?;
-        stream = tls::secure(stream, &host, &config).await?;
-    }
+        .map_err(|e| format!("its NIP-11 document: {e}"))?;
     let target = match url.query() {
         Some(query) => format!("{}?{query}", url.path()),
         None => url.path().to_string(),
     };
+    let name = url.host_str().unwrap_or_default();
     let authority = match url.port() {
         Some(port) => format!("{name}:{port}"),
-        None => name,
+        None => name.to_string(),
     };
     let request = format!(
         "GET {target} HTTP/1.1\r\nHost: {authority}\r\nAccept: application/nostr+json\r\n\
          Connection: close\r\n\r\n"
     );
-    stream
-        .write_all(request.as_bytes())
+    send_now(&mut stream, request.as_bytes())
         .await
         .map_err(|e| format!("NIP-11 request: {e}"))?;
     document(&read_response(&mut stream).await?)
@@ -289,6 +271,7 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+    use tokio::io::AsyncWriteExt;
     use tokio::net::TcpListener;
 
     use super::*;
@@ -397,7 +380,8 @@ mod tests {
         let mut doc = conforming();
         doc["pubkey"] = json!("ab".repeat(32));
         let (url, server) = serve(ok(&doc.to_string(), "")).await;
-        let got = check(&url, &NickConnector::Direct, WAIT).await.unwrap();
+        // Over a stream that keeps what it is given until it is told to send it, as one through Tor may.
+        let got = check(&url, &NickConnector::HoldsBack, WAIT).await.unwrap();
         assert_eq!(got.operator, Some("ab".repeat(32)));
         let request = server.await.unwrap();
         let mut lines = request.split("\r\n");
