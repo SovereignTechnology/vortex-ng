@@ -42,10 +42,14 @@ pub(crate) fn bind(path: &Path) -> Result<UnixListener, String> {
             if !meta.file_type().is_socket() || meta.uid() != geteuid().as_raw() {
                 return Err(shown(&"something other than a socket of yours is there"));
             }
-            if UnixStream::connect(path).is_ok() {
-                return Err(shown(&"another program listens there"));
+            match UnixStream::connect(path) {
+                Ok(_) => return Err(shown(&"another program listens there")),
+                Err(e) if e.kind() == ErrorKind::ConnectionRefused => {
+                    std::fs::remove_file(path).map_err(|e| shown(&e))?;
+                }
+                // Too many open files here, say: that does not mean that nobody listens there.
+                Err(e) => return Err(shown(&e)),
             }
-            std::fs::remove_file(path).map_err(|e| shown(&e))?;
         }
     }
     let listener = UnixListener::bind(path).map_err(|e| shown(&e))?;
@@ -251,6 +255,7 @@ fn hung_up(stream: &UnixStream) -> bool {
 mod tests {
     use std::io::{BufRead, BufReader};
     use std::net::Shutdown;
+    use std::os::unix::net::UnixDatagram;
     use std::thread::JoinHandle;
 
     use serde_json::Value;
@@ -531,6 +536,13 @@ mod tests {
         assert!(bind(&path).unwrap_err().contains("listens"));
         drop(listener);
         drop(bind(&path).unwrap());
+        // Nor is it when the connect fails for another reason than that nobody listens.
+        std::fs::remove_file(&path).unwrap();
+        let other = UnixDatagram::bind(&path).unwrap();
+        let inode = std::fs::symlink_metadata(&path).unwrap().ino();
+        assert!(bind(&path).is_err());
+        assert_eq!(std::fs::symlink_metadata(&path).unwrap().ino(), inode);
+        drop(other);
         // Never a file that is no socket, nor a directory others can enter.
         std::fs::remove_file(&path).unwrap();
         std::fs::write(&path, "keep").unwrap();
