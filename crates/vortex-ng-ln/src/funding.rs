@@ -553,6 +553,13 @@ impl Lnd {
         self.abandon_at(funding)
     }
 
+    /// Ask the node for the list that [`Lnd::abandon_waiting`] goes by, and nothing more. For the start of a program
+    /// that will call that when something has gone wrong: a macaroon that does not allow it shows now, not then.
+    pub fn may_list_waiting(&self) -> Result<(), FundingError> {
+        let pending = self.call("GET", "/v1/channels/pending", None)?;
+        waits_to_open(&pending, OutPoint::null()).map(|_| ())
+    }
+
     /// Drop the node's pending channel at `funding`, whose transaction never went out: `false` when the node holds
     /// none there.
     fn abandon_at(&self, funding: OutPoint) -> Result<bool, FundingError> {
