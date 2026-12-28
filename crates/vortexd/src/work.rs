@@ -324,6 +324,7 @@ pub(crate) fn run_rounds(
         let held = match waiting.is_empty() {
             true => Ok(()),
             false => hold_all(journal, wallet)
+                .map_err(|e| format!("no round starts now, for the sake of {e}"))
                 .and_then(|()| count_addresses(journal, wallet, session.file())),
         };
         let ran = waiting.iter().any(|entry| {
@@ -404,7 +405,7 @@ fn hold_all(journal: &Journal, wallet: &Path) -> Result<(), String> {
     for entry in journal.at_stake() {
         hold_coins(journal, wallet, &entry).map_err(|e| {
             let id = entry.intent.id();
-            format!("no round starts now, for the sake of {id}: {e}")
+            format!("{id}: {e}")
         })?;
     }
     Ok(())
@@ -559,8 +560,8 @@ fn release_finished(journal: &Journal, wallet: &Path) -> Result<(), String> {
 pub(crate) fn settle_in(journal: &Journal, wallet: &Path, file: &WalletFile) -> Result<(), String> {
     release_finished(journal, wallet)?;
     count_addresses(journal, wallet, file)?;
-    Keeper::new(journal, wallet).look();
-    Ok(())
+    // Whoever waits for the socket before the next command on the wallet counts on these.
+    hold_all(journal, wallet).map_err(|e| format!("it does not start, for the sake of {e}"))
 }
 
 /// The round of `id` ended because of `why`, or none will start. If it left nothing behind, that is all there is to it.
@@ -743,7 +744,7 @@ impl<'a> Follower<'a> {
             let open = self.journal.to_follow();
             if !open.is_empty() {
                 match session.node() {
-                    Ok(chain) => self.look(&open, &Live { session, chain }, unix_now()),
+                    Ok(chain) => self.look(&open, &Live { session, chain }, &unix_now),
                     Err(e) => {
                         let e = text(e);
                         for entry in &open {
@@ -767,17 +768,22 @@ impl<'a> Follower<'a> {
         }
     }
 
-    /// One look at each of `open`.
-    fn look(&mut self, open: &[Entry], nodes: &impl Nodes, now: u64) {
+    /// One look at each of `open`. It can take a while, so what goes by the time asks `clock`.
+    fn look(&mut self, open: &[Entry], nodes: &impl Nodes, clock: &impl Fn() -> u64) {
         for entry in open {
-            match self.look_at(entry, nodes, now) {
+            match self.look_at(entry, nodes, clock) {
                 Ok(()) => self.said.forget(entry.intent.id()),
                 Err(why) => self.said.say(entry.intent.id(), why),
             }
         }
     }
 
-    fn look_at(&mut self, entry: &Entry, nodes: &impl Nodes, now: u64) -> Result<(), String> {
+    fn look_at(
+        &mut self,
+        entry: &Entry,
+        nodes: &impl Nodes,
+        clock: &impl Fn() -> u64,
+    ) -> Result<(), String> {
         let Some(round) = &entry.round else {
             return Ok(());
         };
@@ -785,10 +791,10 @@ impl<'a> Follower<'a> {
         let paid = round.asked.map(|(funding, _)| funding).or(round.kept);
         match (&round.tx, paid, round.asked) {
             (Some(tx), Some(paid), _) => {
-                self.follow(entry, paid, tx, round.from_height, nodes, now)
+                self.follow(entry, paid, tx, round.from_height, nodes, clock)
             }
             (None, _, Some((funding, asked_unix))) => {
-                self.let_go(entry, funding, asked_unix, nodes, now)
+                self.let_go(entry, funding, asked_unix, nodes, clock())
             }
             // It was stopped before the channel's peer was asked. Or it is a mix's, whose transaction is written down
             // before it goes anywhere: there is none.
@@ -861,7 +867,7 @@ impl<'a> Follower<'a> {
         tx: &Transaction,
         from_height: u32,
         nodes: &impl Nodes,
-        now: u64,
+        clock: &impl Fn() -> u64,
     ) -> Result<(), String> {
         let id = entry.intent.id();
         // Whoever asked for a channel says how deep a transaction has to be for no other to take its place; for a mix it
@@ -951,7 +957,8 @@ impl<'a> Follower<'a> {
                 if let Err(e) = kept {
                     warn(format_args!("{id}: {e}"));
                 }
-                self.confirmed(entry, paid, now)
+                // The wait for the next round of a mix starts here.
+                self.confirmed(entry, paid, clock())
             }
             // Not deep enough: either may still be the one that stays.
             Ok(Fate::Confirmed { .. } | Fate::Conflict { .. }) => kept,
@@ -1045,6 +1052,9 @@ mod tests {
         late: Cell<bool>,
         come: RefCell<Vec<Vec<Transaction>>>,
         did: RefCell<Vec<&'static str>>,
+        /// The time, and how long each block takes to read.
+        time: Cell<u64>,
+        slow: Cell<u64>,
     }
 
     impl Fake {
@@ -1060,6 +1070,8 @@ mod tests {
                 late: Cell::new(false),
                 come: RefCell::new(Vec::new()),
                 did: RefCell::new(Vec::new()),
+                time: Cell::new(ASKED),
+                slow: Cell::new(0),
             }
         }
         fn did(&self) -> Vec<&'static str> {
@@ -1085,6 +1097,7 @@ mod tests {
             self.chain.hash(height)
         }
         fn block(&self, hash: &BlockHash) -> Result<Block, ChainError> {
+            self.time.set(self.time.get() + self.slow.get());
             match &*self.no_block.borrow() {
                 Some(e) => Err(e.clone()),
                 None => self.chain.block(hash),
@@ -1202,7 +1215,7 @@ mod tests {
 
     /// One look at whatever is open, by a follower that has just started.
     fn look(journal: &Journal, wallet: &Path, nodes: &Fake, now: u64) -> State {
-        Follower::new(journal, wallet).look(&journal.to_follow(), nodes, now);
+        Follower::new(journal, wallet).look(&journal.to_follow(), nodes, &|| now);
         state(journal)
     }
 
@@ -1658,20 +1671,20 @@ mod tests {
         let copy = funding_copy(&wallet, &tx.compute_txid());
         let in_the_way = PathBuf::from(format!("{}.new", copy.display()));
         std::fs::create_dir(&in_the_way).unwrap();
-        let why = follower.look_at(&entry, &nodes, ASKED).unwrap_err();
+        let why = follower.look_at(&entry, &nodes, &|| ASKED).unwrap_err();
         assert!(why.contains("could not be kept"), "{why}");
         assert!(nodes.did().is_empty() && !copy.exists());
         std::fs::remove_dir(&in_the_way).unwrap();
-        assert_eq!(follower.look_at(&entry, &nodes, ASKED), Ok(()));
+        assert_eq!(follower.look_at(&entry, &nodes, &|| ASKED), Ok(()));
         assert_eq!(nodes.did(), ["sent"]);
         assert!(copy.is_file());
         // A file that is there may be one whose name never reached the disk. A daemon that has not kept it itself does
         // so, also when somebody else has sent the transaction.
         std::fs::write(&copy, "half").unwrap();
-        assert_eq!(follower.look_at(&entry, &nodes, ASKED), Ok(()));
+        assert_eq!(follower.look_at(&entry, &nodes, &|| ASKED), Ok(()));
         assert_eq!(std::fs::read_to_string(&copy).unwrap(), "half");
         let mut next = Follower::new(&journal, &wallet);
-        assert_eq!(next.look_at(&entry, &nodes, ASKED), Ok(()));
+        assert_eq!(next.look_at(&entry, &nodes, &|| ASKED), Ok(()));
         let kept = std::fs::read_to_string(&copy).unwrap();
         assert_eq!(kept.trim_end(), serialize_hex(&tx));
         assert!(nodes.did().is_empty());
@@ -1688,7 +1701,7 @@ mod tests {
         let entry = journal.get(&intent().id).unwrap();
         // It does not answer at all: nothing else is asked of it.
         *nodes.no_block.borrow_mut() = Some(away());
-        let why = follower.look_at(&entry, &nodes, ASKED).unwrap_err();
+        let why = follower.look_at(&entry, &nodes, &|| ASKED).unwrap_err();
         assert!(why.contains("connection refused"), "{why}");
         assert!(nodes.did().is_empty());
         *nodes.no_block.borrow_mut() = Some(ChainError::Rpc {
@@ -1696,13 +1709,13 @@ mod tests {
             message: "Block not available (pruned data)".into(),
         });
         nodes.takes.set(false);
-        let why = follower.look_at(&entry, &nodes, ASKED).unwrap_err();
+        let why = follower.look_at(&entry, &nodes, &|| ASKED).unwrap_err();
         assert!(
             why.contains("pruned data") && why.contains("relay fee"),
             "{why}"
         );
         nodes.takes.set(true);
-        let why = follower.look_at(&entry, &nodes, ASKED).unwrap_err();
+        let why = follower.look_at(&entry, &nodes, &|| ASKED).unwrap_err();
         assert!(why.contains("pruned data"), "{why}");
         assert_eq!(nodes.did(), ["sent"]);
         assert_eq!(state(&journal), State::Broadcast);
@@ -1726,14 +1739,14 @@ mod tests {
         let nodes = Fake::new();
         *nodes.no_block.borrow_mut() = Some(away());
         let mut follower = Follower::new(&journal, &wallet);
-        follower.look(&journal.to_follow(), &nodes, ASKED);
+        follower.look(&journal.to_follow(), &nodes, &|| ASKED);
         assert_eq!(state(&journal), State::Broadcast);
         assert_eq!(nodes.did(), ["abandoned"]);
         assert_eq!(journal.get(&second).unwrap().state, State::Failed);
         // It is said once, and again only when it was over in between.
         assert!(follower.said.0[&intent().id].contains("connection refused"));
         *nodes.no_block.borrow_mut() = None;
-        follower.look(&journal.to_follow(), &nodes, ASKED);
+        follower.look(&journal.to_follow(), &nodes, &|| ASKED);
         assert!(follower.said.0.is_empty());
         done(&wallet);
     }
@@ -2027,6 +2040,25 @@ mod tests {
     }
 
     #[test]
+    fn the_daemon_does_not_start_while_it_cannot_hold_what_its_requests_need() {
+        let wallet = wallet("start");
+        let journal = Journal::open(&wallet).unwrap();
+        let file = WalletFile::generate(Network::Regtest, 12, 0).unwrap();
+        let mix = rounds(remix_example());
+        journal.admit(mix.clone(), &limits(1, 3), ASKED).unwrap();
+        // The claims file can be read, but not written: another command could still take the coin.
+        let in_the_way = PathBuf::from(format!("{}.new", claims_file(&wallet).display()));
+        std::fs::create_dir(&in_the_way).unwrap();
+        let why = settle_in(&journal, &wallet, &file).unwrap_err();
+        assert!(why.contains(&mix.id().to_string()), "{why}");
+        assert!(held(&wallet).is_empty());
+        std::fs::remove_dir(&in_the_way).unwrap();
+        settle_in(&journal, &wallet, &file).unwrap();
+        assert_eq!(held(&wallet).len(), 1);
+        done(&wallet);
+    }
+
+    #[test]
     fn what_cannot_run_is_told_so_and_a_mix_that_waits_holds_nobody_up() {
         let wallet = wallet("lowered");
         let journal = Arc::new(Journal::open(&wallet).unwrap());
@@ -2237,6 +2269,33 @@ mod tests {
     }
 
     #[test]
+    fn the_wait_between_two_rounds_starts_when_the_coin_is_seen_to_be_deep_enough() {
+        let wallet = wallet("gap");
+        let mut mix = mix_example();
+        mix["gap_secs"] = json!([60, 60]);
+        let mix = rounds(mix);
+        let id = mix.id().clone();
+        let journal = Journal::open(&wallet).unwrap();
+        journal.admit(mix, &limits(1, 3), ASKED).unwrap();
+        let tx = tx(&[1, 11], 1_000_000);
+        let round = Some(Round::new(0));
+        journal.update(&id, |e| e.round = round.clone()).unwrap();
+        note(&journal, &id, mixes(&tx), || ASKED).unwrap();
+        let nodes = Fake::new();
+        for block in [vec![tx], vec![], vec![], vec![], vec![]] {
+            nodes.chain.mine(block);
+        }
+        // The node answers slowly: the look ends minutes after it began.
+        nodes.slow.set(40);
+        let mut follower = Follower::new(&journal, &wallet);
+        follower.look(&journal.to_follow(), &nodes, &|| nodes.time.get());
+        assert!(nodes.time.get() >= ASKED + 200);
+        let place = journal.get(&id).unwrap().place.unwrap();
+        assert_eq!((place.rounds, place.next_unix), (1, nodes.time.get() + 60));
+        done(&wallet);
+    }
+
+    #[test]
     fn a_mix_goes_on_from_the_coin_each_round_paid_until_its_last() {
         let wallet = wallet("mix");
         let mix = rounds(mix_example());
@@ -2376,7 +2435,7 @@ mod tests {
             let nodes = Fake::new();
             nodes.waits.set(Some(waits));
             let mut look = || {
-                follower.look(&journal.to_follow(), &nodes, ASKED);
+                follower.look(&journal.to_follow(), &nodes, &|| ASKED);
                 (state(&journal), nodes.did())
             };
             let conflict = vec![crate::scan::tests::tx(&[2, 9], 1)];
@@ -2412,7 +2471,7 @@ mod tests {
         let mut follower = Follower::new(&journal, &wallet);
         let nodes = Fake::new();
         let mut look = || {
-            follower.look(&journal.to_follow(), &nodes, ASKED);
+            follower.look(&journal.to_follow(), &nodes, &|| ASKED);
             (state(&journal), nodes.did())
         };
         let conflict = crate::scan::tests::tx(&[2, 9], 1);

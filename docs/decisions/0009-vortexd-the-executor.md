@@ -119,8 +119,8 @@ one in another way. A transaction that went out after bipnip was told "not yet" 
     request for a channel has `failed`, and a mix waits.
   - A round is told as well which coins the transactions of the other requests spend, or pay a mix, and leaves them alone
     even if a hold has run out by the time it chooses its own.
-  - A start holds them before its socket is there. So whoever waits for that before the next command on the wallet loses
-    no coin of a mix to it, even if the claims file was lost.
+  - A start holds them before its socket is there, and ends if it cannot. So whoever waits for the socket before the
+    next command on the wallet loses no coin of a mix to it, even if the claims file was lost.
   - What a mix is to sweep from a mixdepth is not held before its first round, nor what is to pay for a channel before
     the round that opens it. That round takes what is left there by then.
   - A round also leaves out every coin of its mixdepth that the Bitcoin node knows as spent, by whatever program.
