@@ -461,9 +461,21 @@ vortexd --socket <path> --wallet <file> where node lnd
   `<wallet>.funding-<txid>.hex` may go once its request's file says `confirmed`.
 - **Never delete one of the files in `<wallet>.intents/`, nor put back an older one.** If the log says that a request's
   file is older than what happened, there was a transaction that the file does not have. Nobody is told a state of that
-  request then, and no round starts. Stop the daemon and put the newest file back. If there is none, write the
-  transaction into the file: `"broadcast"` as its `state`, and as `tx` in its `round` the content of the
-  `<wallet>.funding-<txid>.hex`, or what `bitcoin-cli getrawtransaction <txid>` answers.
+  request then, and no round starts. Stop the daemon and put the newest file back. If there is none, write into the
+  file what it lacks:
+  - `"broadcast"` as its `state`.
+  - The transaction as `tx` in its `round`: the content of the `<wallet>.funding-<txid>.hex`, or what
+    `bitcoin-cli getrawtransaction <txid>` answers. Once it is in a block, a node without `txindex` wants that block's
+    hash too: `bitcoin-cli gettxout <txid> <n>` says how many confirmations it has, `bitcoin-cli getblockhash <height>`
+    gives the hash for the height of the tip, less those, plus one, and then it is
+    `bitcoin-cli getrawtransaction <txid> false <hash>`.
+  - `given_up`: for a mix `false`. For a channel `false` only if `lncli pendingchannels` or `lncli listchannels` has the
+    channel, otherwise `true`. The daemon may have let go of it since, because another transaction took the place of
+    this one. What this one pays into a channel that is gone would be lost, and `true` keeps the daemon from ever
+    sending it.
+- If the log says that a transaction was given up but is in a block now, the chain has changed that deep. The daemon
+  leaves the channel alone and tells nobody that it is over. If LND still has the channel (the same two commands), stop
+  the daemon and set `given_up` to `false` in the request's file: it goes on from there.
 - **Never abandon one of its channels by hand unless the request's file says `failed` or `conflicted`, with or without a
   `.hex`.** Until then the daemon lets go of the channel itself, or its transaction goes out as soon as it can. After
   `failed` one can be left: a peer that signs more than eight minutes after it was asked leaves it pending.

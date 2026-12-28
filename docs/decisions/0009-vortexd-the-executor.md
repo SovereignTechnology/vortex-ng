@@ -47,7 +47,10 @@ one in another way. A transaction that went out after bipnip was told "not yet" 
   Two checks stand behind the second row, for a file that is older than what happened (put back from a backup, say): if
   the round's own copy, `<wallet>.funding-<txid>.hex`, is there, or if the Bitcoin node knows the output, there was a
   transaction after all. The channel stays then, and the log asks for a person. A transaction that the round wrote down
-  but did not get to keep is kept there by the daemon before it is sent, so the first check holds for every one.
+  but did not get to keep is kept there by the daemon before the daemon sends it. That does not go for every transaction
+  that is out: whoever asked has it from the `broadcast` line on and may send it sooner, and one that is deep enough in
+  the chain is `confirmed` even if its copy could not be written. So the copy is a second look, and never a reason to
+  think that there was none: that is for the request's file to say.
 - **What is not certain is not told.** Whoever asks gets an `error` line without a state, and no round starts:
   - after a failed write, when the disk may hold the old version or the new one, until it has been written again. Before
     that, no channel is abandoned that the disk may have a transaction for: a later start could find it, and send it;
@@ -71,6 +74,12 @@ one in another way. A transaction that went out after bipnip was told "not yet" 
 - **That a transaction is given up is written down before its channel is let go.** From then on it is never sent again,
   not by the next start either, even if the other transaction that took its place has left the chain by then: LND may
   have let go of the channel already, and what the transaction pays would be lost.
+- **A channel is let go, and `conflicted` told, only while a conflict is that deep in the chain.** LND can be away when
+  it comes to that, and the chain can change before it is back. Nothing keeps the transaction from confirming then, and
+  whoever asked has it too. So the channel stays, if it is still there, the request stays at `broadcast`, its coins are
+  held, and the log says why, until a conflict is deep enough again. If the transaction itself is in a block by then,
+  the log asks for a person: only LND can say whether the channel is still there.
+  A mix has no channel that could be gone, so its conflict ends it in one step.
 - **A mix is rounds in a row, and each spends what the one before it paid this wallet, and nothing else.** The first
   sweeps the mixdepth it is given, or spends the one coin a `RemixIntent` names; from there on the journal says where
   the coin is, how many rounds are behind it, and when the next one may start. That time is drawn once and written

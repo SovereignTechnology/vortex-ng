@@ -776,9 +776,6 @@ impl<'a> Follower<'a> {
                 self.kept.insert(id.clone());
             })
         };
-        if entry.given_up {
-            return self.give_up(entry, paid, nodes);
-        }
         let scan = self
             .scans
             .entry(paid.txid)
@@ -797,24 +794,39 @@ impl<'a> Follower<'a> {
                 .map_err(|e| format!("the node does not take the transaction now: {e}"))
         };
         match scan.look(nodes) {
+            Ok(Fate::Conflict { by, confirmations }) if confirmations >= deep => {
+                let why = format!(
+                    "{by} spends one of the inputs of {}, {confirmations} confirmation(s) deep",
+                    paid.txid
+                );
+                // First the disk, then the channel. If the daemon stopped in between and the conflict left the chain,
+                // the next start would send the transaction for a channel that is gone. A mix has none.
+                if matches!(entry.intent, Intent::Open(_)) && !entry.given_up {
+                    self.journal.update(id, |entry| {
+                        entry.given_up = true;
+                        entry.reason = Some(why.clone());
+                    })?;
+                }
+                self.give_up(entry, paid, &why, nodes)
+            }
+            // The node may have let go of the channel by now, so the transaction is not sent. But whoever asked has it
+            // too, and nothing keeps it from confirming any more: a channel that is still there stays, and nobody is
+            // told that it is over.
+            fate if entry.given_up => Err(match fate {
+                Ok(Fate::Confirmed { .. }) => "the transaction was given up, but it is in a block now: see \"The daemon\" \
+                                               in the README"
+                    .into(),
+                Ok(_) => "the transaction was given up, but no other one that spends one of its inputs is deep enough \
+                          in the chain now: its channel is let go once one is"
+                    .into(),
+                Err(e) => node(&e),
+            }),
             Ok(Fate::Confirmed { confirmations }) if confirmations >= deep => {
                 // The channel is funded. Nobody waits for the copy any more.
                 if let Err(e) = kept {
                     warn(format_args!("{id}: {e}"));
                 }
                 self.confirmed(entry, paid, now)
-            }
-            Ok(Fate::Conflict { by, confirmations }) if confirmations >= deep => {
-                // First the disk, then the channel. If the daemon stopped in between and the conflict left the chain,
-                // the next start would send the transaction for a channel that is gone.
-                self.journal.update(id, |entry| {
-                    entry.given_up = true;
-                    entry.reason = Some(format!(
-                        "{by} spends one of the inputs of {}, {confirmations} confirmation(s) deep",
-                        paid.txid
-                    ));
-                })?;
-                self.give_up(entry, paid, nodes)
             }
             // Not deep enough: either may still be the one that stays.
             Ok(Fate::Confirmed { .. } | Fate::Conflict { .. }) => kept,
@@ -829,9 +841,15 @@ impl<'a> Follower<'a> {
         }
     }
 
-    /// The transaction of `entry`'s round is given up, and the disk says so: let go of the channel it was to fund with
-    /// `paid`, if it was to fund one, and tell.
-    fn give_up(&self, entry: &Entry, paid: OutPoint, nodes: &impl Nodes) -> Result<(), String> {
+    /// The transaction of `entry`'s round is given up because of `why`, which still holds: let go of the channel it was to
+    /// fund with `paid`, if it was to fund one, which the disk says by now, and tell.
+    fn give_up(
+        &self,
+        entry: &Entry,
+        paid: OutPoint,
+        why: &str,
+        nodes: &impl Nodes,
+    ) -> Result<(), String> {
         if matches!(entry.intent, Intent::Open(_)) {
             // First the channel, then the word: whoever asked may open another one as soon as it is given.
             nodes
@@ -839,7 +857,9 @@ impl<'a> Follower<'a> {
                 .map_err(|e| format!("the pending channel {paid} is still to be abandoned: {e}"))?;
         }
         change(self.journal, &self.wallet, entry.intent.id(), |entry| {
-            entry.state = State::Conflicted
+            entry.state = State::Conflicted;
+            entry.given_up = true;
+            entry.reason = Some(why.into());
         })
     }
 
@@ -1404,17 +1424,29 @@ mod tests {
         drop(journal);
         nodes.chain.reorg(3);
         let journal = Journal::open(&wallet).unwrap();
+        // Whoever asked may have sent it, and nothing stands against it now. If the channel is still there, it stays.
+        nodes.waits.set(Some(true));
         assert_eq!(look(&journal, &wallet, &nodes, ASKED), State::Broadcast);
+        // It has confirmed, even.
+        for block in [vec![ours()], vec![], vec![]] {
+            nodes.chain.mine(block);
+        }
+        assert_eq!(look(&journal, &wallet, &nodes, ASKED), State::Broadcast);
+        // Another conflict, which is not deep enough yet, and then is. The channel was gone all along.
+        nodes.chain.reorg(3);
+        let other = crate::scan::tests::tx(&[1, 8], 1);
+        nodes.chain.mine(vec![other.clone()]);
+        nodes.chain.mine(vec![]);
+        assert_eq!(look(&journal, &wallet, &nodes, ASKED), State::Broadcast);
+        nodes.chain.mine(vec![]);
         nodes.waits.set(Some(false));
+        assert!(nodes.did().is_empty());
         assert_eq!(look(&journal, &wallet, &nodes, ASKED), State::Conflicted);
         assert!(nodes.did().is_empty());
         let line = told(&journal, &intent().id).0;
-        assert!(
-            line["reason"]
-                .as_str()
-                .unwrap()
-                .contains("3 confirmation(s) deep")
-        );
+        let reason = line["reason"].as_str().unwrap();
+        assert!(reason.contains("3 confirmation(s) deep"), "{reason}");
+        assert!(reason.contains(&other.compute_txid().to_string()));
         done(&wallet);
     }
 
