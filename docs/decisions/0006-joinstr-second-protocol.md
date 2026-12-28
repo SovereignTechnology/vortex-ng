@@ -126,6 +126,10 @@ the trust model and the signatures differ. There is nothing to bridge.
   outputs are in, and the plugin waits as long for them. A peer that waited for less would be left with a small ring.
   The first round stays open meanwhile: an input that comes later still completes it.
 - In the recovery round vortex-ng registers a new address, not the one it registered first. R8 does not say which.
+- A key of vortex-ng signs in the recovery round of one pool only. `<wallet>.claims` keeps which keys have done so, for
+  good, and a pool command takes no coin of such a key, nor one whose key belongs to a coin that another command is
+  using. The record is made before the signature, and a key that is in it already does not sign. A wallet restored from
+  its words does not have it.
 - The ring of the recovery round is made of the coins each peer's own node shows, and the round completes only among
   peers with the same ring. So the pool commands refuse a node whose best block is more than three hours old, and every
   coin is judged again just before that round starts. The relay is asked something first, because a connection can be

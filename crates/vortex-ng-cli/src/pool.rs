@@ -7,7 +7,7 @@
 //! puts it into a round of theirs, and the output address is taken there, so no other round pays it.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -15,7 +15,7 @@ use tokio::task::JoinSet;
 use vortex_ng_chain::{ChainError, ChainLookup, CoreRpc, Utxo};
 use vortex_ng_core::bitcoin::hex::DisplayHex;
 use vortex_ng_core::bitcoin::secp256k1::SecretKey;
-use vortex_ng_core::bitcoin::{Amount, Network, OutPoint, Transaction, Txid};
+use vortex_ng_core::bitcoin::{Address, Amount, Network, OutPoint, Transaction, TxOut, Txid};
 use vortex_ng_core::offer::Pit;
 use vortex_ng_core::tx::random_bytes;
 use vortex_ng_joinstr::pool::Pool;
@@ -32,7 +32,7 @@ use vortex_ng_nostr::socks::Outbound;
 use vortex_ng_round::claims::Claims;
 use vortex_ng_round::round::{ask_through_restart, runtime};
 use vortex_ng_taker::COINBASE_MATURITY;
-use vortex_ng_wallet::bdk_wallet::LocalOutput;
+use vortex_ng_wallet::bdk_wallet::{KeychainKind, LocalOutput};
 use vortex_ng_wallet::{MIXDEPTHS, PitWallet};
 
 use crate::args::Args;
@@ -349,6 +349,73 @@ fn setup(args: &Args) -> Result<Setup<'_>, Failure> {
     })
 }
 
+/// Where in its mixdepth a key is: whether it is a change key, and its index.
+type Place = (bool, u32);
+
+fn place(coin: &LocalOutput) -> Place {
+    (
+        coin.keychain == KeychainKind::Internal,
+        coin.derivation_index,
+    )
+}
+
+/// The coin we put in.
+struct OurCoin {
+    outpoint: OutPoint,
+    txout: TxOut,
+    /// What a registration signs it with.
+    key: SecretKey,
+    place: Place,
+}
+
+/// What `<wallet>.claims` says against the coins of our mixdepth.
+struct Against {
+    /// Those that other commands hold.
+    held: HashSet<OutPoint>,
+    /// Where the keys of these are.
+    used: HashSet<Place>,
+    /// Where the keys are that have signed in the recovery round of a pool.
+    signed: HashSet<Place>,
+}
+
+impl Against {
+    /// As the file has it now. `coins` are those of the mixdepth that the wallet knows.
+    fn now(setup: &Setup, coins: &[LocalOutput]) -> Result<Against, String> {
+        // In this order: before a command lets go of its coin it has written down that it signed.
+        let held = setup.claims.held_by_others()?;
+        let signed = setup
+            .claims
+            .signed_in_ring(setup.wallet.pit(), setup.mixdepth)?;
+        let mut used = HashSet::new();
+        for theirs in &held {
+            if let Some(known) = coins.iter().find(|coin| coin.outpoint == *theirs) {
+                used.insert(place(known));
+            } else if let Some(theirs) = setup.node.utxo(theirs)? {
+                // It may have come since our wallet was read. One with the same key is at the same address.
+                let script = &theirs.script_pubkey;
+                let same = coins
+                    .iter()
+                    .filter(|coin| coin.txout.script_pubkey == *script);
+                used.extend(same.map(place));
+            }
+        }
+        Ok(Against { held, used, signed })
+    }
+
+    /// What speaks against putting a coin of the key at `place` into a pool, if anything does. A key signs in the
+    /// recovery round of one pool only. So none goes in whose key has done so, or is used by another command, which may
+    /// come to that.
+    fn key(&self, place: Place) -> Option<&'static str> {
+        if self.signed.contains(&place) {
+            return Some(
+                "the key has signed in the recovery round of a pool already, and signs in no other",
+            );
+        }
+        let used = self.used.contains(&place);
+        used.then_some("another command is using a coin with the same key")
+    }
+}
+
 /// What speaks against putting `coin` into a pool, if anything does. `from` is the transaction it comes from.
 fn objection(
     coin: &OutPoint,
@@ -398,16 +465,17 @@ fn smallest(
 
 /// The smallest coin of `mixdepth` that fits `denomination` (sats), and that nobody else holds, with the key a
 /// registration signs it with.
-fn coin_for(
-    setup: &Setup,
-    denomination: i64,
-) -> Result<(OutPoint, vortex_ng_core::bitcoin::TxOut, SecretKey), Failure> {
-    let held = setup.claims.held_by_others().map_err(failed)?;
+fn coin_for(setup: &Setup, denomination: i64) -> Result<OurCoin, Failure> {
     let coins = setup.wallet.utxos(setup.mixdepth).map_err(failed)?;
+    let against = Against::now(setup, &coins).map_err(failed)?;
     let low = denomination.saturating_add(rules::INPUT_SLACK_MIN);
     let high = denomination.saturating_add(rules::INPUT_SLACK_MAX);
-    let free = coins.into_iter().filter(|u| !held.contains(&u.outpoint));
+    let free = |coin: &LocalOutput| !against.held.contains(&coin.outpoint);
+    let free = coins.into_iter().filter(free);
     let chosen = smallest(free, low, high, |coin| {
+        if let Some(why) = against.key(place(coin)) {
+            return Ok(Some(why));
+        }
         let from = setup.wallet.created_by(setup.mixdepth, &coin.outpoint);
         let from = from.map_err(|e| e.to_string())?;
         objection(&coin.outpoint, from.as_ref(), &setup.node)
@@ -424,7 +492,12 @@ fn coin_for(
         .wallet
         .utxo_keys(setup.mixdepth, &utxo)
         .map_err(failed)?;
-    Ok((utxo.outpoint, utxo.txout, *keys.auth()))
+    Ok(OurCoin {
+        place: place(&utxo),
+        outpoint: utxo.outpoint,
+        txout: utxo.txout,
+        key: *keys.auth(),
+    })
 }
 
 /// Hold `coin` for this process until `until`, unless another command has it.
@@ -484,15 +557,16 @@ fn hold_and_confirm(
     setup: &Setup,
     args: &Args,
     pool: &Pool,
-    coin: OutPoint,
-    value: u64,
+    coin: &OurCoin,
     role: &str,
 ) -> Result<(), Failure> {
-    hold(&setup.claims, coin, unix_now().saturating_add(WHILE_ASKING))?;
+    let (outpoint, value) = (coin.outpoint, coin.txout.value.to_sat());
+    let asking = unix_now().saturating_add(WHILE_ASKING);
+    hold(&setup.claims, outpoint, asking)?;
     let next = (setup.mixdepth + 1) % MIXDEPTHS;
     println!("{role} {}", describe(pool, now()));
     println!(
-        "Puts in {coin} ({value} sat) from mixdepth {}; pays {} sat to mixdepth {next} of this wallet, if the \
+        "Puts in {outpoint} ({value} sat) from mixdepth {}; pays {} sat to mixdepth {next} of this wallet, if the \
          pool fills. Relays see when somebody writes to the pool's key; every peer holds that key and can read \
          every pool message; a pool without aut-ct has no defence against one party taking many places. If inputs \
          stay missing, the peers who are left can finish without the others: when that is only you and one more, they \
@@ -516,8 +590,17 @@ fn hold_and_confirm(
     if !args.flag("yes") && !secret::confirm("Proceed?").map_err(failed)? {
         return Err(failed("not confirmed: nothing was sent"));
     }
-    hold(&setup.claims, coin, held_for(pool))?;
-    still_stands(pool, &coin, &setup.node)
+    hold(&setup.claims, outpoint, held_for(pool))?;
+    // Another command may have picked a coin with the same key at the same time. Whichever of the two holds its own
+    // last finds the other's here.
+    let coins = setup.wallet.utxos(setup.mixdepth).map_err(failed)?;
+    let against = Against::now(setup, &coins).map_err(failed)?;
+    if let Some(why) = against.key(coin.place) {
+        return Err(failed(format!(
+            "that coin cannot go into the pool any more: {why}"
+        )));
+    }
+    still_stands(pool, &outpoint, &setup.node)
 }
 
 /// Let go of a failed round's coin at once, or, when our signed input may be out (`registered`), hold it for as long
@@ -545,12 +628,13 @@ fn after_a_failed_round(
 }
 
 /// Our peer in `pool`: `coin` in, shown with the transaction it comes from, a fresh address of the next mixdepth out.
-fn our_peer(
-    setup: &mut Setup,
-    pool: &Pool,
-    coin: (OutPoint, vortex_ng_core::bitcoin::TxOut, SecretKey),
-) -> Result<Peer, Failure> {
-    let (outpoint, txout, key) = coin;
+fn our_peer(setup: &mut Setup, pool: &Pool, coin: OurCoin) -> Result<Peer, Failure> {
+    let OurCoin {
+        outpoint,
+        txout,
+        key,
+        ..
+    } = coin;
     let next = (setup.mixdepth + 1) % MIXDEPTHS;
     let address = setup
         .claims
@@ -562,6 +646,21 @@ fn our_peer(
     Ok(peer.showing(previous.map_err(failed)?))
 }
 
+/// The address that our output goes to in the recovery round of a pool, a new one of the next mixdepth. The key of
+/// our coin, which is at this place in `mixdepth`, is about to sign for it in a ring: that is written down first. A
+/// key that has done so in another pool gets none.
+fn recovery_address(
+    claims: &Claims,
+    wallet: &mut PitWallet,
+    mixdepth: u32,
+    (change, index): Place,
+) -> Result<Address, String> {
+    if !claims.signs_in_ring(wallet.pit(), mixdepth, change, index)? {
+        return Err("the key of our coin has signed in the recovery round of another pool".into());
+    }
+    claims.fresh_address(wallet, (mixdepth + 1) % MIXDEPTHS, false)
+}
+
 /// Run our peer in `pool` to the end, check and broadcast the transaction. The coin's hold stays until it runs
 /// out when the transaction went out (by then the node shows the coin spent); for one that did not, see
 /// [`after_a_failed_round`].
@@ -570,12 +669,12 @@ fn run_and_broadcast(
     pool: &Pool,
     pool_key: SecretKey,
     hosting: bool,
-    coin: (OutPoint, vortex_ng_core::bitcoin::TxOut, SecretKey),
+    coin: OurCoin,
 ) -> Result<(), Failure> {
-    let outpoint = coin.0;
+    let (outpoint, place) = (coin.outpoint, coin.place);
     let ours = our_peer(&mut setup, pool, coin);
     let mut peer = or_let_go(&setup.claims, outpoint, ours)?;
-    match round(&mut setup, pool, pool_key, hosting, &mut peer) {
+    match round(&mut setup, pool, pool_key, hosting, &mut peer, place) {
         Ok((txid, outputs, paid)) => {
             println!(
                 "Broadcast {txid}: {outputs} peers, {} sat each",
@@ -595,15 +694,15 @@ fn run_and_broadcast(
 }
 
 /// `peer`'s round in `pool`, from its registration to the broadcast: the txid, the number of outputs, and what each
-/// pays.
+/// pays. `place` is where the key of its coin is.
 fn round(
     setup: &mut Setup,
     pool: &Pool,
     pool_key: SecretKey,
     hosting: bool,
     peer: &mut Peer,
+    place: Place,
 ) -> Result<(Txid, usize, Amount), Failure> {
-    let next = (setup.mixdepth + 1) % MIXDEPTHS;
     let closes = u64::try_from(pool.timeout).unwrap_or(0);
     let ends = closes + AFTER_CLOSE;
     let at = |time: u64| Instant::now() + Duration::from_secs(time.saturating_sub(unix_now()));
@@ -630,7 +729,7 @@ fn round(
             key: &pool_key,
             autct: None,
         });
-        let fresh = || setup.claims.fresh_address(&mut setup.wallet, next, false);
+        let fresh = || recovery_address(&setup.claims, &mut setup.wallet, setup.mixdepth, place);
         let round = run_pool(peer, &mut client, host, &setup.node, fresh, times)
             .await
             .map_err(failed);
@@ -713,8 +812,7 @@ pub(crate) fn join(rest: &[String]) -> Result<(), Failure> {
     setup.outbound = way_to(&pool, &relays, &setup.outbound);
     let coin = coin_for(&setup, pool.denom_sats())?;
     let admitted = || {
-        let value = coin.1.value.to_sat();
-        hold_and_confirm(&setup, &args, &pool, coin.0, value, "Joining")?;
+        hold_and_confirm(&setup, &args, &pool, &coin, "Joining")?;
         println!(
             "asking the pool's creator for a place, for {} minutes at the most",
             JOIN_WAIT.as_secs() / 60
@@ -722,10 +820,10 @@ pub(crate) fn join(rest: &[String]) -> Result<(), Failure> {
         let pool_key = runtime()?
             .block_on(join_pool(&pool, &setup.outbound, JOIN_WAIT, None))
             .map_err(failed)?;
-        still_stands(&pool, &coin.0, &setup.node)?;
+        still_stands(&pool, &coin.outpoint, &setup.node)?;
         Ok(pool_key)
     };
-    let pool_key = or_let_go(&setup.claims, coin.0, admitted())?;
+    let pool_key = or_let_go(&setup.claims, coin.outpoint, admitted())?;
     println!("admitted to pool {}", shown(&pool.id));
     run_and_broadcast(setup, &pool, pool_key, false, coin)
 }
@@ -774,9 +872,8 @@ pub(crate) fn create(rest: &[String]) -> Result<(), Failure> {
         f64::from(fee_rate),
     )
     .map_err(failed)?;
-    let value = coin.1.value.to_sat();
-    let confirmed = hold_and_confirm(&setup, &args, &pool, coin.0, value, "Creating");
-    or_let_go(&setup.claims, coin.0, confirmed)?;
+    let confirmed = hold_and_confirm(&setup, &args, &pool, &coin, "Creating");
+    or_let_go(&setup.claims, coin.outpoint, confirmed)?;
     let network = network_name(setup.network);
     println!(
         "hosting pool {id} on {network}; waiting for {} more peers",
@@ -790,17 +887,18 @@ mod tests {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{Shutdown, TcpListener, TcpStream};
     use std::path::PathBuf;
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, LazyLock, Mutex};
 
     use serde_json::{Value, json};
     use vortex_ng_core::bitcoin::absolute::LockTime;
     use vortex_ng_core::bitcoin::base64::Engine;
     use vortex_ng_core::bitcoin::base64::engine::general_purpose::STANDARD;
+    use vortex_ng_core::bitcoin::constants::genesis_block;
     use vortex_ng_core::bitcoin::hashes::Hash;
     use vortex_ng_core::bitcoin::transaction::Version;
-    use vortex_ng_core::bitcoin::{BlockHash, ScriptBuf, TxOut};
+    use vortex_ng_core::bitcoin::{BlockHash, ScriptBuf, TxIn};
     use vortex_ng_core::tx::random_u64;
-    use vortex_ng_wallet::bdk_wallet::KeychainKind;
+    use vortex_ng_wallet::Seed;
     use vortex_ng_wallet::bdk_wallet::chain::{BlockId, ChainPosition, ConfirmationBlockTime};
 
     use super::*;
@@ -1243,12 +1341,13 @@ mod tests {
         fn args(&self) -> Args {
             let cookie = self.cookie();
             let given = [
+                "--yes",
                 "--rpc-url",
                 &self.url,
                 "--rpc-cookie-file",
                 cookie.to_str().unwrap(),
             ];
-            Args::parse(&given.map(String::from), &WALLET_OPTIONS, &[]).unwrap()
+            Args::parse(&given.map(String::from), &WALLET_OPTIONS, &["yes"]).unwrap()
         }
 
         /// What it was asked since the last time. How often it had to name its network is up to the client.
@@ -1288,7 +1387,12 @@ mod tests {
 
     /// `gettxout`'s answer about a coin that is there.
     fn there() -> Value {
-        json!({"confirmations": 0, "value": 0.001, "coinbase": false, "scriptPubKey": {"hex": "00"}})
+        there_at("00")
+    }
+
+    /// The same, with the script it pays.
+    fn there_at(script: &str) -> Value {
+        json!({"confirmations": 0, "value": 0.001, "coinbase": false, "scriptPubKey": {"hex": script}})
     }
 
     #[test]
@@ -1589,6 +1693,170 @@ mod tests {
         assert!(other.hold_until(&[coin], unix_now() + 60).unwrap());
         assert!(after_a_failed_round(&ours, coin, &closing, true).is_err());
         assert!(hold(&ours, coin, unix_now() + 60).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_coin_whose_key_signed_in_a_ring_is_not_put_into_another_pool() {
+        let at = |place: Place, coin: LocalOutput| LocalOutput {
+            keychain: if place.0 {
+                KeychainKind::Internal
+            } else {
+                KeychainKind::External
+            },
+            derivation_index: place.1,
+            ..coin
+        };
+        let coins = [
+            at((false, 2), wallet_coin(1, 100_500, true)),
+            // At the same address, so with the same key.
+            at((false, 2), wallet_coin(2, 100_600, true)),
+            at((true, 2), wallet_coin(3, 101_000, true)),
+            at((false, 6), wallet_coin(4, 100_900, true)),
+        ];
+        let chosen = |signed: &[Place], used: &[Place]| {
+            let [signed, used] = [signed, used].map(|places| places.iter().copied().collect());
+            let against = Against {
+                held: HashSet::new(),
+                used,
+                signed,
+            };
+            let objection = |coin: &LocalOutput| Ok(against.key(place(coin)));
+            let coin = smallest(coins.clone(), 100_500, 105_000, objection).unwrap();
+            coin.map(|coin| coin.outpoint)
+        };
+        assert_eq!(chosen(&[], &[]), Ok(coins[0].outpoint));
+        assert_eq!(chosen(&[(false, 2)], &[]), Ok(coins[3].outpoint));
+        // Nor one that another command may sign with in a ring meanwhile.
+        assert_eq!(chosen(&[], &[(false, 2)]), Ok(coins[3].outpoint));
+        assert_eq!(chosen(&[(false, 2)], &[(false, 6)]), Ok(coins[2].outpoint));
+        let why = chosen(&[(false, 2), (true, 2)], &[(false, 6)]).unwrap_err();
+        assert!(why.contains("3 of that size") && why.contains("1 of that size"));
+    }
+
+    /// A wallet with a coin of each of `values` in mixdepth 0, all at its first address.
+    fn one_address(values: &[u64]) -> PitWallet {
+        let words = format!("{}about", "abandon ".repeat(11));
+        let seed = Seed::from_mnemonic(&words, "", Network::Regtest).unwrap();
+        let mut wallet = PitWallet::new(&seed, Pit::Sw0).unwrap();
+        let script = wallet.next_receive_address(0).unwrap().script_pubkey();
+        let output = values.iter().map(|value| TxOut {
+            value: Amount::from_sat(*value),
+            script_pubkey: script.clone(),
+        });
+        let paying = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::new(Txid::all_zeros(), 0),
+                ..TxIn::default()
+            }],
+            output: output.collect(),
+        };
+        let mut block = genesis_block(Network::Regtest);
+        block.header.prev_blockhash = block.block_hash();
+        block.txdata = vec![paying];
+        wallet.apply_block(&block, 1).unwrap();
+        wallet
+    }
+
+    /// What a pool command has set up on the node of `args`, with two coins of the same key in mixdepth 0.
+    fn with_two_coins<'a>(fake: &FakeNode, args: &'a Args) -> Setup<'a> {
+        Setup {
+            network: Network::Regtest,
+            wallet: one_address(&[101_000, 102_000]),
+            node: round_node(args),
+            claims: Claims::open(&fake.dir.join("wallet.json")).unwrap(),
+            mixdepth: 0,
+            outbound: Outbound::Direct,
+        }
+    }
+
+    #[test]
+    fn a_coin_that_came_after_the_wallet_was_read_is_known_by_its_address() {
+        static OURS: LazyLock<String> = LazyLock::new(|| {
+            let coins = one_address(&[101_000]).utxos(0).unwrap();
+            coins[0].txout.script_pubkey.to_hex_string()
+        });
+        // The node has every coin it is asked about: at our address, or at another one.
+        let at_ours: Says = |method, _| {
+            Ok(if method == INFO {
+                regtest()
+            } else {
+                there_at(&OURS)
+            })
+        };
+        let elsewhere: Says = |method, _| Ok(if method == INFO { regtest() } else { there() });
+        for (says, free) in [(at_ours, false), (elsewhere, true)] {
+            let fake = FakeNode::start(says);
+            let args = fake.args();
+            let setup = with_two_coins(&fake, &args);
+            let pool = pool(7, "p", "wss://relay.example");
+            let Ok(ours) = coin_for(&setup, pool.denom_sats()) else {
+                panic!("there are two")
+            };
+            let other = Claims::open(&fake.dir.join("wallet.json")).unwrap();
+            let theirs = OutPoint::new(Txid::from_byte_array([9; 32]), 0);
+            assert!(other.hold_until(&[theirs], unix_now() + 60).unwrap());
+            let confirmed = hold_and_confirm(&setup, &args, &pool, &ours, "Joining");
+            assert_eq!(confirmed.is_ok(), free);
+            assert_eq!(coin_for(&setup, pool.denom_sats()).is_ok(), free);
+        }
+    }
+
+    #[test]
+    fn a_key_that_another_command_has_come_to_use_does_not_go_into_the_pool() {
+        let fake =
+            FakeNode::start(|method, _| Ok(if method == INFO { regtest() } else { there() }));
+        let args = fake.args();
+        let setup = with_two_coins(&fake, &args);
+        let pool = pool(7, "p", "wss://relay.example");
+        let Ok(ours) = coin_for(&setup, pool.denom_sats()) else {
+            panic!("there are two")
+        };
+        assert_eq!(ours.txout.value.to_sat(), 101_000);
+        let confirm = || hold_and_confirm(&setup, &args, &pool, &ours, "Joining");
+        assert!(confirm().is_ok());
+        // It has taken the other one since.
+        let other = Claims::open(&fake.dir.join("wallet.json")).unwrap();
+        let theirs = OutPoint {
+            vout: 1 - ours.outpoint.vout,
+            ..ours.outpoint
+        };
+        assert!(other.hold_until(&[theirs], unix_now() + 60).unwrap());
+        assert!(why(confirm()).contains("a coin with the same key"));
+        // Then it has signed with the key in a ring, and is done.
+        assert!(other.signs_in_ring(Pit::Sw0, 0, false, 0).unwrap());
+        other.release(&[theirs]).unwrap();
+        assert!(why(confirm()).contains("recovery round of a pool already"));
+        assert!(coin_for(&setup, pool.denom_sats()).is_err());
+    }
+
+    #[test]
+    fn a_key_is_written_down_before_it_signs_in_a_ring() {
+        let dir = std::env::temp_dir().join(format!(
+            "vortex-ng-cli-ring-{}-{:016x}",
+            std::process::id(),
+            random_u64()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("wallet.json");
+        let claims = Claims::open(&path).unwrap();
+        let words = format!("{}about", "abandon ".repeat(11));
+        let seed = Seed::from_mnemonic(&words, "", Network::Regtest).unwrap();
+        let mut wallet = PitWallet::new(&seed, Pit::Sw0).unwrap();
+        let address = recovery_address(&claims, &mut wallet, 4, (true, 9)).unwrap();
+        assert_eq!(address, wallet.peek_address(0, false, 0).unwrap());
+        let signed = claims.signed_in_ring(Pit::Sw0, 4).unwrap();
+        assert_eq!(signed, HashSet::from([(true, 9)]));
+        // Another command that has chosen a coin with the same key meanwhile gets no address, so it signs nothing.
+        let other = Claims::open(&path).unwrap();
+        let why = recovery_address(&other, &mut wallet, 4, (true, 9)).unwrap_err();
+        assert!(why.contains("another pool"), "{why}");
+        assert!(recovery_address(&other, &mut wallet, 4, (false, 9)).is_ok());
+        // Nor does one that cannot write it down.
+        std::fs::write(dir.join("wallet.json.claims"), "no claim\n").unwrap();
+        assert!(recovery_address(&claims, &mut wallet, 4, (true, 8)).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

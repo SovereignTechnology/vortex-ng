@@ -11,7 +11,9 @@
 //!   given to a round that failed, or whose transaction is not confirmed yet, looks unused, and the next round
 //!   would get it again: two transactions paying one script, which links them for good, and makers that saw a
 //!   failed round could pick out the taker's outputs in the retry. Every wallet opened from the file starts
-//!   past what is recorded here, whichever command handed it out.
+//!   past what is recorded here, whichever command handed it out;
+//! - `ring <pit> <mixdepth> receive|change <index>`: the key at that index has signed in the recovery round of a
+//!   joinstr pool, for good. It signs in no other.
 //!
 //! Every read and write happens under an exclusive lock on the file, so commands in different processes see
 //! each other's claims at once. The file is replaced whole, never cut and written again: a write that fails (a
@@ -19,7 +21,7 @@
 //! rewritten. A line that is not a claim is an error: read as empty, the file would let a coin into two rounds
 //! and an address into two transactions. Indices and outpoints only: nothing here could spend.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::OpenOptions;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -53,6 +55,29 @@ struct State {
     coins: Vec<(OutPoint, String, u64)>,
     /// The highest address index handed out, per chain.
     issued: HashMap<Chain, u32>,
+    /// The keys that have signed in a ring.
+    ring: BTreeSet<(Chain, u32)>,
+}
+
+/// The four fields that name an address or a key of the wallet.
+fn place(fields: &[&str]) -> Option<(Chain, u32)> {
+    let [pit @ ("sw0" | "tr0" | "wsh0"), mixdepth, chain, index] = fields else {
+        return None;
+    };
+    let mixdepth = digits(mixdepth).filter(|m| *m < MIXDEPTHS)?;
+    let internal = match *chain {
+        "receive" => false,
+        "change" => true,
+        _ => return None,
+    };
+    let index = digits(index).filter(|i| *i <= MAX_INDEX)?;
+    Some(((pit.to_string(), mixdepth, internal), index))
+}
+
+/// [`place`] the other way round.
+fn named(((pit, mixdepth, internal), index): (&Chain, &u32)) -> String {
+    let chain = if *internal { "change" } else { "receive" };
+    format!("{pit} {mixdepth} {chain} {index}")
 }
 
 fn digits(text: &str) -> Option<u32> {
@@ -73,29 +98,13 @@ impl State {
                     .zip(until.parse::<u64>().ok())
                     .filter(|_| !holder.is_empty() && holder.bytes().all(|b| b.is_ascii_hexdigit()))
                     .map(|(coin, until)| state.coins.push((coin, holder.to_string(), until))),
-                ["address", pit, mixdepth, chain, index] => {
-                    let internal = match *chain {
-                        "receive" => Some(false),
-                        "change" => Some(true),
-                        _ => None,
-                    };
-                    match (
-                        matches!(*pit, "sw0" | "tr0" | "wsh0"),
-                        digits(mixdepth).filter(|m| *m < MIXDEPTHS),
-                        internal,
-                        digits(index).filter(|i| *i <= MAX_INDEX),
-                    ) {
-                        (true, Some(mixdepth), Some(internal), Some(index)) => {
-                            let entry = state
-                                .issued
-                                .entry((pit.to_string(), mixdepth, internal))
-                                .or_insert(index);
-                            *entry = (*entry).max(index);
-                            Some(())
-                        }
-                        _ => None,
-                    }
-                }
+                ["address", at @ ..] if at.len() == 4 => place(at).map(|(chain, index)| {
+                    let entry = state.issued.entry(chain).or_insert(index);
+                    *entry = (*entry).max(index);
+                }),
+                ["ring", at @ ..] => place(at).map(|key| {
+                    state.ring.insert(key);
+                }),
                 // An earlier version of this file named the addresses themselves: they only ever stood for
                 // addresses the wallet could be handed again, which the indices now do better.
                 ["address", address]
@@ -126,9 +135,11 @@ impl State {
         }
         let mut chains: Vec<_> = self.issued.iter().collect();
         chains.sort();
-        for ((pit, mixdepth, internal), index) in chains {
-            let chain = if *internal { "change" } else { "receive" };
-            text.push_str(&format!("address {pit} {mixdepth} {chain} {index}\n"));
+        for at in chains {
+            text.push_str(&format!("address {}\n", named(at)));
+        }
+        for (chain, index) in &self.ring {
+            text.push_str(&format!("ring {}\n", named((chain, index))));
         }
         text
     }
@@ -326,6 +337,36 @@ impl Claims {
         let holder = self.holder.clone();
         self.with_lock(false, |state, now| {
             (state.held_elsewhere(&holder, now), false)
+        })
+    }
+
+    /// Write down that the key at `index` of that chain of `pit` signs in the recovery round of a pool. It has to be
+    /// on disk before the signature leaves. Returns whether it is the first time: a key that has signed in one must
+    /// not do so in another.
+    pub fn signs_in_ring(
+        &self,
+        pit: Pit,
+        mixdepth: u32,
+        internal: bool,
+        index: u32,
+    ) -> Result<bool, String> {
+        let key = ((pit.prefix().to_string(), mixdepth, internal), index);
+        self.with_lock(true, |state, _| {
+            let first = state.ring.insert(key);
+            (first, first)
+        })
+    }
+
+    /// The keys of `mixdepth` in `pit` that have signed in the recovery round of a pool, each as whether it is a change
+    /// key, and its index.
+    pub fn signed_in_ring(&self, pit: Pit, mixdepth: u32) -> Result<HashSet<(bool, u32)>, String> {
+        self.with_lock(false, |state, _| {
+            let here = |((of, m, _), _): &&(Chain, u32)| of == pit.prefix() && *m == mixdepth;
+            let keys = state.ring.iter().filter(here);
+            (
+                keys.map(|((_, _, internal), i)| (*internal, *i)).collect(),
+                false,
+            )
         })
     }
 
@@ -625,6 +666,34 @@ mod tests {
     }
 
     #[test]
+    fn a_key_that_signed_in_a_ring_is_remembered_for_good() {
+        let (dir, wallet) = wallet_in_new_dir("ring");
+        let (one, other) = (
+            Claims::open(&wallet).unwrap(),
+            Claims::open(&wallet).unwrap(),
+        );
+        assert!(one.signed_in_ring(Pit::Sw0, 1).unwrap().is_empty());
+        for (change, first) in [(false, true), (true, true), (false, false)] {
+            assert_eq!(one.signs_in_ring(Pit::Sw0, 1, change, 7), Ok(first));
+        }
+        assert_eq!(other.signs_in_ring(Pit::Sw0, 1, true, 7), Ok(false));
+        // Another command sees it, also when the file has been written again for something else.
+        assert!(other.hold_until(&[coin(1)], unix_now() + 60).unwrap());
+        other.fresh_address(&mut fresh_wallet(), 1, false).unwrap();
+        other.release(&[coin(1)]).unwrap();
+        let signed = |mixdepth, pit| other.signed_in_ring(pit, mixdepth).unwrap();
+        assert_eq!(signed(1, Pit::Sw0), HashSet::from([(false, 7), (true, 7)]));
+        // It is of that mixdepth and that pit only.
+        assert!(signed(2, Pit::Sw0).is_empty() && signed(1, Pit::Tr0).is_empty());
+        let file = std::fs::read_to_string(dir.join("wallet.json.claims")).unwrap();
+        assert_eq!(
+            file,
+            "address sw0 1 receive 0\nring sw0 1 receive 7\nring sw0 1 change 7\n"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn an_address_is_handed_out_once_across_commands_and_runs() {
         let (dir, wallet) = wallet_in_new_dir("addresses");
         // Each process derives the wallet anew, so both would start at the same index.
@@ -820,6 +889,9 @@ mod tests {
             "address xx0 0 receive 1\n".to_string(),
             "address sw0 0 receive 2147483648\n".to_string(),
             "address sw0 0 receive -1\n".to_string(),
+            "ring sw0 1 receive\n".to_string(),
+            "ring sw0 1 receive -7\n".to_string(),
+            "ring sw0 1 receive 7 8\n".to_string(),
             "hold it\n".to_string(),
         ] {
             std::fs::write(&file, &damaged).unwrap();
