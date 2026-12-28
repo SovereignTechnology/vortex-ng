@@ -231,21 +231,23 @@ async fn deliver<C: Channel>(
 
 /// Send the round's `!fill`s all at once. Sent one after another, each waits out the route's round trip (a
 /// relay's, say) before the next goes, so the last maker hears of the round long after the first, and a maker
-/// that is itself against the round gets a head start. If a `!fill` cannot go the round is over; the others
-/// have gone by then, and their sessions expire.
+/// that is itself against the round gets a head start. Returns the makers whose `!fill` could not go, and why.
 async fn send_fills<C: Channel>(
     client: &C,
     peers: &HashMap<String, C::Route>,
     chain: &impl ChainLookup,
     fills: Vec<Outgoing>,
-) -> Result<(), NodeError> {
-    let sends = fills
-        .into_iter()
-        .map(|fill| deliver(client, peers, chain, vec![fill]));
-    for sent in futures::future::join_all(sends).await {
-        sent?;
-    }
-    Ok(())
+) -> Vec<(String, NodeError)> {
+    let sends = fills.into_iter().map(|fill| async move {
+        let to = match &fill {
+            Outgoing::Private { to, .. } => Some(to.clone()),
+            _ => None,
+        };
+        let why = deliver(client, peers, chain, vec![fill]).await.err()?;
+        Some((to?, why))
+    });
+    let failed = futures::future::join_all(sends).await;
+    failed.into_iter().flatten().collect()
 }
 
 /// Learn how to reach `nick`. A private line is the authoritative route and replaces what was known; a
@@ -398,10 +400,13 @@ fn maker_step<C: Channel>(
             let now = unix_now();
             let before = maker.progress(&msg.from, now);
             remember(peers, &msg.from, &route, before <= 1);
-            let mut out = Vec::new();
-            for cmd in commands(&msg) {
-                out.extend(blocking(|| maker.handle(&msg.from, cmd, chain, unix_now())));
-            }
+            // Of the commands in one line only one is answered. A taker sends no more, and a stranger must not get a
+            // line full of answers, each to the relays they chose, for the price of one.
+            let out = commands(&msg)
+                .into_iter()
+                .map(|cmd| blocking(|| maker.handle(&msg.from, cmd, chain, unix_now())))
+                .find(|answers| !answers.is_empty())
+                .unwrap_or_default();
             if before >= 1 && maker.progress(&msg.from, unix_now()) > before {
                 peers.insert(msg.from.clone(), route);
             }
@@ -1118,7 +1123,15 @@ pub async fn run_taker_with<C: Channel>(
         .collect();
     let fills = taker.start(chosen).map_err(NodeError::Taker)?;
     blocking(|| steps.before_fill()).map_err(NodeError::BeforeFill)?;
-    send_fills(client, &peers, chain, fills).await?;
+    let unreached = send_fills(client, &peers, chain, fills).await;
+    if let Some((_, why)) = unreached.first() {
+        // How a maker is reached is its own doing (on Nostr, the relays it names), so one that cannot be counts as
+        // one that never answers: the round goes on if it may with those that are left. Nobody has answered yet,
+        // so there is no transaction to send.
+        let why = format!("our !fill could not go ({why})");
+        let nicks: Vec<String> = unreached.iter().map(|(nick, _)| nick.clone()).collect();
+        blocking(|| taker.drop_makers(&nicks, why, chain)).map_err(NodeError::Taker)?;
+    }
     let now = Instant::now();
     let answer_by = now + MAKER_ANSWER_TIME.min(until.saturating_duration_since(now) / 2);
     while let Some(left) = until.checked_duration_since(Instant::now()) {

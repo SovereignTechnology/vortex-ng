@@ -8,7 +8,6 @@
 //! (`vortex-ng-autct`): a joiner sends a proof with its join request, a creator verifies it and admits each
 //! key image once.
 
-use std::net::SocketAddr;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -23,6 +22,7 @@ use vortex_ng_joinstr::pool::{Pool, Transport, accept_credentials};
 use vortex_ng_joinstr::session::{Action, Peer};
 use vortex_ng_nostr::client::unix_now;
 use vortex_ng_nostr::pool::{PoolClient, PoolIncoming, keys_from_secret};
+use vortex_ng_nostr::socks::Outbound;
 
 use crate::{CONNECT_TIMEOUT, NodeError, blocking};
 
@@ -39,10 +39,10 @@ fn now() -> i64 {
 pub async fn pool_client(
     secret: &SecretKey,
     relay: &str,
-    proxy: Option<SocketAddr>,
+    outbound: &Outbound,
 ) -> Result<PoolClient, NodeError> {
     let keys = keys_from_secret(&secret.secret_bytes())?;
-    Ok(PoolClient::connect(keys, relay, proxy, CONNECT_TIMEOUT).await?)
+    Ok(PoolClient::connect(keys, relay, outbound, CONNECT_TIMEOUT).await?)
 }
 
 /// The pools announced on `relay` since `since` that we could join now: well-formed, signed by their own
@@ -50,13 +50,13 @@ pub async fn pool_client(
 /// to prove with). Listens for `wait`.
 pub async fn list_pools(
     relay: &str,
-    proxy: Option<SocketAddr>,
+    outbound: &Outbound,
     since: u64,
     wait: Duration,
     with_autct: bool,
 ) -> Result<Vec<Pool>, NodeError> {
     let keys = vortex_ng_nostr::nostr::key::Keys::generate();
-    let mut client = PoolClient::connect(keys, relay, proxy, CONNECT_TIMEOUT).await?;
+    let mut client = PoolClient::connect(keys, relay, outbound, CONNECT_TIMEOUT).await?;
     client.subscribe_pools(since).await?;
     let until = Instant::now() + wait;
     let mut pools: Vec<Pool> = Vec::new();
@@ -133,7 +133,7 @@ fn autct_error(e: vortex_ng_autct::AutctError) -> NodeError {
 /// is accepted. Returns that key. A pool with an aut-ct requirement needs `prover`.
 pub async fn join_pool(
     pool: &Pool,
-    proxy: Option<SocketAddr>,
+    outbound: &Outbound,
     wait: Duration,
     prover: Option<AutctProver<'_>>,
 ) -> Result<SecretKey, NodeError> {
@@ -163,7 +163,7 @@ pub async fn join_pool(
         }
     };
     let keys = vortex_ng_nostr::nostr::key::Keys::generate();
-    let mut client = PoolClient::connect(keys, &pool.relay, proxy, CONNECT_TIMEOUT).await?;
+    let mut client = PoolClient::connect(keys, &pool.relay, outbound, CONNECT_TIMEOUT).await?;
     client
         .subscribe_direct(unix_now().saturating_sub(5))
         .await?;
@@ -425,10 +425,17 @@ mod tests {
         since: u64,
         input_wait: Duration,
     ) -> Result<Transaction, NodeError> {
-        let pools = list_pools(&url, None, since, Duration::from_secs(2), false).await?;
+        let pools = list_pools(
+            &url,
+            &Outbound::Direct,
+            since,
+            Duration::from_secs(2),
+            false,
+        )
+        .await?;
         let pool = pools.first().expect("the pool is listed").clone();
-        let pool_key = join_pool(&pool, None, WAIT, None).await?;
-        let mut client = pool_client(&pool_key, &pool.relay, None).await?;
+        let pool_key = join_pool(&pool, &Outbound::Direct, WAIT, None).await?;
+        let mut client = pool_client(&pool_key, &pool.relay, &Outbound::Direct).await?;
         let mut peer = peer(i, &pool);
         run_pool(
             &mut peer,
@@ -448,7 +455,7 @@ mod tests {
         since: u64,
         input_wait: Duration,
     ) -> Result<Transaction, NodeError> {
-        let mut client = pool_client(&pool_key, &pool.relay, None).await?;
+        let mut client = pool_client(&pool_key, &pool.relay, &Outbound::Direct).await?;
         client.announce(&pool.announcement()).await?;
         let mut peer = peer(1, &pool);
         let hosting = Some(Hosting {
@@ -502,8 +509,12 @@ mod tests {
         let creator = tokio::spawn(host(pool.clone(), pool_key, since, input_wait));
         let joiner = tokio::spawn(join_and_run(2, url.clone(), since, input_wait));
         // The third peer joins, registers an output, and goes silent.
-        let ghost_key = join_pool(&pool, None, WAIT, None).await.unwrap();
-        let ghost = pool_client(&ghost_key, &url, None).await.unwrap();
+        let ghost_key = join_pool(&pool, &Outbound::Direct, WAIT, None)
+            .await
+            .unwrap();
+        let ghost = pool_client(&ghost_key, &url, &Outbound::Direct)
+            .await
+            .unwrap();
         let output = PoolMessage::Output {
             address: address(&key(150)).to_string(),
         };
@@ -545,7 +556,7 @@ mod tests {
         let partial = Coins(Arc::new(known));
         let host_pool = pool.clone();
         let creator = tokio::spawn(async move {
-            let mut client = pool_client(&pool_key, &host_pool.relay, None).await?;
+            let mut client = pool_client(&pool_key, &host_pool.relay, &Outbound::Direct).await?;
             client.announce(&host_pool.announcement()).await?;
             let mut peer = peer(1, &host_pool);
             let hosting = Some(Hosting {
@@ -602,7 +613,7 @@ mod tests {
         let pool = Pool::create(&pool_key, "pool5", 0.001, 2, now() + 3600, &url, 2.5).unwrap();
         let host_pool = pool.clone();
         let creator = tokio::spawn(async move {
-            let mut client = pool_client(&pool_key, &host_pool.relay, None).await?;
+            let mut client = pool_client(&pool_key, &host_pool.relay, &Outbound::Direct).await?;
             client.announce(&host_pool.announcement()).await?;
             let mut peer = peer(1, &host_pool);
             let hosting = Some(Hosting {
@@ -751,7 +762,7 @@ mod tests {
     /// Send a join request by hand and return the creator's plaintext answer.
     async fn raw_join(pool: &Pool, request: &PoolMessage) -> String {
         let keys = vortex_ng_nostr::nostr::key::Keys::generate();
-        let mut client = PoolClient::connect(keys, &pool.relay, None, CONNECT_TIMEOUT)
+        let mut client = PoolClient::connect(keys, &pool.relay, &Outbound::Direct, CONNECT_TIMEOUT)
             .await
             .unwrap();
         client.subscribe_direct(unix_now() - 5).await.unwrap();
@@ -782,7 +793,7 @@ mod tests {
         let (host_pool, host_server, host_keysets) =
             (pool.clone(), server.clone(), keysets.clone());
         let creator = tokio::spawn(async move {
-            let mut client = pool_client(&pool_key, &host_pool.relay, None).await?;
+            let mut client = pool_client(&pool_key, &host_pool.relay, &Outbound::Direct).await?;
             client.announce(&host_pool.announcement()).await?;
             let mut peer = peer(1, &host_pool);
             let autct = Some(AutctVerifier {
@@ -808,19 +819,25 @@ mod tests {
 
         // The pool is listed only for a client that can prove.
         assert!(
-            list_pools(&url, None, since, Duration::from_secs(2), false)
-                .await
-                .unwrap()
-                .is_empty()
+            list_pools(
+                &url,
+                &Outbound::Direct,
+                since,
+                Duration::from_secs(2),
+                false
+            )
+            .await
+            .unwrap()
+            .is_empty()
         );
-        let listed = list_pools(&url, None, since, Duration::from_secs(2), true)
+        let listed = list_pools(&url, &Outbound::Direct, since, Duration::from_secs(2), true)
             .await
             .unwrap();
         assert_eq!(listed.len(), 1);
 
         // Without a prover we do not even ask; asking without a proof is refused by the creator.
         assert!(matches!(
-            join_pool(&pool, None, WAIT, None).await,
+            join_pool(&pool, &Outbound::Direct, WAIT, None).await,
             Err(NodeError::Pool(_))
         ));
         let plain = PoolMessage::JoinPool {
@@ -850,13 +867,13 @@ mod tests {
             network: "regtest",
         };
         assert_eq!(
-            join_pool(&pool, None, WAIT, Some(prover("coin-a")))
+            join_pool(&pool, &Outbound::Direct, WAIT, Some(prover("coin-a")))
                 .await
                 .unwrap(),
             pool_key
         );
         // The same coin again, from another key and claiming another token: one coin, one slot.
-        let again = join_pool(&pool, None, WAIT, Some(prover("coin-a"))).await;
+        let again = join_pool(&pool, &Outbound::Direct, WAIT, Some(prover("coin-a"))).await;
         assert_eq!(
             again,
             Err(NodeError::Pool(
@@ -873,7 +890,7 @@ mod tests {
         );
         // Another coin is fine.
         assert_eq!(
-            join_pool(&pool, None, WAIT, Some(prover("coin-b")))
+            join_pool(&pool, &Outbound::Direct, WAIT, Some(prover("coin-b")))
                 .await
                 .unwrap(),
             pool_key

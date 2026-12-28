@@ -6,14 +6,20 @@
 //! The nick key is the Nostr key. Seal and wrap timestamps are the current time (not randomized), since
 //! these messages are read live by subscriptions filtered with `since`.
 
+use std::net::IpAddr;
+
 pub mod channel;
 pub mod client;
 pub mod conformance;
 pub mod event;
 pub mod keys;
+mod lines;
 pub mod nip11;
+mod outbox;
 pub mod pool;
 pub mod private;
+mod seen;
+mod transport;
 pub use vortex_ng_channel::socks;
 #[cfg(any(test, feature = "test-util"))]
 pub mod testing;
@@ -51,6 +57,33 @@ pub fn valid_relay_url(url: &str) -> bool {
         && !authority.contains('@')
         // A host as the relay client's URL parser reads it: `wss://:443` names none.
         && nostr::types::Url::parse(url).is_ok_and(|u| u.host_str().is_some_and(|h| !h.is_empty()))
+}
+
+/// Whether the relay `url` is on this machine or its own network: an address that is not [`socks::is_routed`], or a
+/// name that means something only there. Such a relay is ours to choose, never a stranger's, who could make us knock on
+/// our own network with it. A name is judged as written: where it leads is seen when it is connected to
+/// ([`socks::NickConnector::for_strangers`]).
+pub fn is_local_relay(url: &str) -> bool {
+    let Ok(url) = nostr::types::Url::parse(url) else {
+        return false;
+    };
+    let host = url.host_str().unwrap_or_default();
+    let address = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(address) = address.parse::<IpAddr>() {
+        return !socks::is_routed(address);
+    }
+    let name = host.trim_end_matches('.').to_ascii_lowercase();
+    !name.contains('.')
+        || [".localhost", ".local", ".internal", ".lan", ".home.arpa"]
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
+}
+
+/// A number below `n`, drawn at random (0 when `n` is): which entry of a full table gives way, so that nobody who
+/// fills it can tell that a certain one goes.
+pub(crate) fn random_below(n: usize) -> usize {
+    let draw = u32::from_be_bytes(vortex_ng_core::tx::random_bytes::<4>()) as usize;
+    draw % n.max(1)
 }
 
 /// One to [`MAX_RELAY_TAGS`] relay URLs, each one [`valid_relay_url`].
@@ -92,5 +125,58 @@ impl std::error::Error for ChannelError {}
 impl From<nostr::error::Error> for ChannelError {
     fn from(e: nostr::error::Error) -> Self {
         ChannelError::Crypto(e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_relay_on_our_own_network_is_told_from_one_out_there() {
+        for local in [
+            "ws://127.0.0.1:7777",
+            "ws://127.1",
+            "ws://2130706433/",
+            "ws://0.0.0.0:80",
+            "ws://10.0.0.1",
+            "ws://172.16.0.1",
+            "ws://192.168.1.1/admin?x=1",
+            "ws://169.254.169.254/latest",
+            "ws://100.64.0.1",
+            "ws://100.127.255.255",
+            "ws://224.0.0.1",
+            "ws://255.255.255.255",
+            "ws://[::1]:7777",
+            "ws://[::]",
+            "ws://[::ffff:192.168.1.1]",
+            "ws://[64:ff9b::192.168.1.1]",
+            "ws://[2002:c0a8:101::]",
+            "ws://[fd00::1]",
+            "ws://[fe80::1]",
+            "ws://localhost",
+            "ws://LOCALHOST.:80",
+            "ws://relay.localhost",
+            "ws://router",
+            "wss://nas.local",
+            "wss://relay.corp.internal.",
+        ] {
+            assert!(is_local_relay(local), "{local}");
+        }
+        for routed in [
+            "wss://relay.example",
+            "wss://relay.example.:443/path",
+            "ws://8.8.8.8",
+            "ws://100.63.0.1",
+            "ws://100.128.0.1",
+            "ws://172.32.0.1",
+            "wss://[2001:4860:4860::8888]",
+            "wss://[64:ff9b::8.8.8.8]",
+            "ws://localhost.example",
+            "ws://10.example.org",
+            &format!("ws://{}.onion", "a".repeat(56)),
+        ] {
+            assert!(!is_local_relay(routed), "{routed}");
+        }
     }
 }
