@@ -12,12 +12,14 @@
 //! the file says nothing the relays have not seen, and nothing about which coin a commitment was made from.
 
 use std::collections::HashSet;
+use std::fs::OpenOptions;
 use std::io::{Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use vortex_ng_core::bitcoin::hex::DisplayHex;
+
+use crate::files::open_plain;
 
 /// A log is never this large (each coin has three commitments).
 const MAX_BYTES: u64 = 4 * 1024 * 1024;
@@ -35,19 +37,21 @@ impl PodleLog {
         let mut path = wallet.as_os_str().to_owned();
         path.push(".podle");
         let path = PathBuf::from(path);
-        let text = match std::fs::metadata(&path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(e) => return Err(format!("{}: {e}", path.display())),
-            Ok(meta) if meta.len() > MAX_BYTES => {
-                return Err(format!(
-                    "{}: too large to be a commitment log",
-                    path.display()
-                ));
+        let shown = |e: std::io::Error| format!("{}: {e}", path.display());
+        let mut text = String::new();
+        match open_plain(&path, OpenOptions::new().read(true)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(shown(e)),
+            Ok(mut file) => {
+                if file.metadata().map_err(shown)?.len() > MAX_BYTES {
+                    return Err(format!(
+                        "{}: too large to be a commitment log",
+                        path.display()
+                    ));
+                }
+                file.read_to_string(&mut text).map_err(shown)?;
             }
-            Ok(_) => {
-                std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?
-            }
-        };
+        }
         let used = parse(&path, &text)?;
         Ok(PodleLog { path, used })
     }
@@ -65,13 +69,11 @@ impl PodleLog {
     pub fn record(&mut self, commitment: &[u8; 32], by: Instant) -> Result<bool, String> {
         let shown = |e: std::io::Error| format!("{}: {e}", self.path.display());
         let line = commitment.to_lower_hex_string();
-        let mut file = std::fs::OpenOptions::new()
-            .read(true)
-            .append(true)
-            .create(true)
-            .mode(0o600)
-            .open(&self.path)
-            .map_err(shown)?;
+        let mut file = open_plain(
+            &self.path,
+            OpenOptions::new().read(true).append(true).create(true),
+        )
+        .map_err(shown)?;
         // The lock goes with the file.
         loop {
             match file.try_lock() {
@@ -192,6 +194,26 @@ mod tests {
 
     fn later() -> Instant {
         Instant::now() + Duration::from_secs(60)
+    }
+
+    #[test]
+    fn a_link_in_the_logs_place_is_neither_read_nor_written_through() {
+        let dir = std::env::temp_dir().join(format!(
+            "vortex-ng-podle-link-{}-{:016x}",
+            std::process::id(),
+            vortex_ng_core::tx::random_u64()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let wallet = dir.join("wallet.json");
+        let mut log = PodleLog::open(&wallet).unwrap();
+        // An empty file elsewhere would pass for a log that knows of no commitment.
+        let elsewhere = dir.join("elsewhere");
+        std::fs::write(&elsewhere, "").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, dir.join("wallet.json.podle")).unwrap();
+        assert!(PodleLog::open(&wallet).err().unwrap().contains("link"));
+        assert!(log.record(&[1; 32], later()).unwrap_err().contains("link"));
+        assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

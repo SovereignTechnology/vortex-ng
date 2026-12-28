@@ -672,6 +672,7 @@ pub(crate) fn maker(rest: &[String]) -> Result<(), Failure> {
     let outbound = way.outbound()?;
     let chain = node(&args, network)?;
     let (pit_wallet, claims) = open_pit_wallet(wallet_path(&args)?, &file, pit)?;
+    claims.check_writable().map_err(failed)?;
     let mut maker = Maker::new(MakerConfig::new(Vec::new()), pit_wallet).map_err(failed)?;
     // The commitments seen used in earlier runs are still refused (`<wallet>.commitments`).
     let wallet_path = Path::new(args.required("wallet").map_err(Failure::Usage)?);
@@ -735,7 +736,8 @@ pub(crate) fn maker(rest: &[String]) -> Result<(), Failure> {
                 liquidity,
                 offer: None,
             } => println!(
-                "height {height}: nothing to offer ({liquidity} sat available to one round is too little)"
+                "height {height}: nothing to offer ({liquidity} sat available to one round is too little; coins that \
+                 another command, or an earlier run of this one, still holds do not count)"
             ),
             MakerReport::Trouble(why) => eprintln!("vortex-ng: {why}"),
         };
