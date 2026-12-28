@@ -103,8 +103,8 @@ impl Way {
         }
     }
 
-    /// How a command's nicks reach their channels: through Tor, each nick under SOCKS credentials of its own
-    /// (so Tor gives it circuits of its own), or directly.
+    /// How a command reaches its channels: through Tor, each nick, and each message of a joinstr peer, under SOCKS
+    /// credentials of its own (so Tor gives it circuits of its own), or directly.
     pub(crate) fn outbound(self) -> Result<Outbound, Failure> {
         Ok(match self.proxy()? {
             Some(addr) => Outbound::IsolatingProxy(addr),

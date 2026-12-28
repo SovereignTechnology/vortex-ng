@@ -45,6 +45,20 @@ impl AuthSocks {
     /// Listen on `127.0.0.1:<ephemeral>`, with `onions` saying where each onion name (`<name>.onion`, any
     /// port) really is.
     pub async fn start_with_onions(onions: HashMap<String, IpAddr>) -> io::Result<AuthSocks> {
+        AuthSocks::listen(onions, |_| false).await
+    }
+
+    /// Listen on `127.0.0.1:<ephemeral>`, with ways out that lead nowhere: a connection by one of them is made, and
+    /// carries nothing. `dead` says which, by their number: a way out is a username, and they are counted from 0 in the
+    /// order in which they are first used.
+    pub async fn start_with_dead_ways(dead: fn(usize) -> bool) -> io::Result<AuthSocks> {
+        AuthSocks::listen(HashMap::new(), dead).await
+    }
+
+    async fn listen(
+        onions: HashMap<String, IpAddr>,
+        dead: fn(usize) -> bool,
+    ) -> io::Result<AuthSocks> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let addr = listener.local_addr()?;
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -58,7 +72,7 @@ impl AuthSocks {
                 let record = Arc::clone(&record);
                 let onions = Arc::clone(&onions);
                 tokio::spawn(async move {
-                    let _ = serve(conn, record, &onions).await;
+                    let _ = serve(conn, record, &onions, dead).await;
                 });
             }
         });
@@ -109,6 +123,7 @@ async fn serve(
     mut conn: TcpStream,
     seen: Arc<Mutex<Vec<(String, String)>>>,
     onions: &HashMap<String, IpAddr>,
+    dead: fn(usize) -> bool,
 ) -> io::Result<()> {
     // Greeting: only username/password will do.
     let mut head = [0u8; 2];
@@ -158,11 +173,18 @@ async fn serve(
     let mut port = [0u8; 2];
     conn.read_exact(&mut port).await?;
     let port = u16::from_be_bytes(port);
+    let user = String::from_utf8_lossy(&user).into_owned();
+    let mut way = 0;
     if let Ok(mut seen) = seen.lock() {
-        seen.push((
-            String::from_utf8_lossy(&user).into_owned(),
-            format!("{host}:{port}"),
-        ));
+        let mut ways: Vec<&str> = Vec::new();
+        for (known, _) in seen.iter() {
+            if !ways.contains(&known.as_str()) {
+                ways.push(known);
+            }
+        }
+        let known = ways.iter().position(|known| *known == user);
+        way = known.unwrap_or(ways.len());
+        seen.push((user, format!("{host}:{port}")));
     }
     let connected = if host.ends_with(".test") {
         TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await
@@ -186,6 +208,10 @@ async fn serve(
         }
     };
     conn.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+    if dead(way) {
+        tokio::io::copy(&mut conn, &mut tokio::io::sink()).await?;
+        return Ok(());
+    }
     copy_bidirectional(&mut conn, &mut upstream).await?;
     Ok(())
 }

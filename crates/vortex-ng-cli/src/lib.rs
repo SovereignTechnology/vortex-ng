@@ -61,10 +61,10 @@ Usage:
                       [--outpoints]
   vortex-ng lnd-coins --network <network> lnd [--closes-only] [--outpoints]
   vortex-ng pools     --relays <url[,url...]> [--wait <seconds>] [--proxy <address> | --direct]
-  vortex-ng pool join   --wallet <file> --relays <url[,url...]> --pool <id|key> node [--pit sw0|tr0]
+  vortex-ng pool join   --wallet <file> --relays <url[,url...]> --pool <id|key> node
                         [--mixdepth 0-4] [--wait <seconds>] [--proxy <address> | --direct] [--yes]
   vortex-ng pool create --wallet <file> --relays <url> --denomination <sats> --peers <n> node
-                        [--pit sw0|tr0] [--mixdepth 0-4] [--fee-rate <sat/vB>] [--expires <seconds>]
+                        [--mixdepth 0-4] [--fee-rate <sat/vB>] [--expires <seconds>]
                         [--proxy <address> | --direct] [--yes]
   vortex-ng relay-check --relays <url[,url...]> [--proxy <address> | --direct]
   vortex-ng bridge    --network <network> --relays <url[,url...]> --directories <host:port[,...]>
@@ -136,8 +136,9 @@ to; work does not. Regtest only in this pre-release.
 
 Pools are joinstr's (another protocol, over Nostr relays): one coin worth the denomination plus 500 to 5000 sat
 goes in, one output of the denomination less a share of the mining fee comes out, in the next mixdepth; nobody
-is paid. `coinjoin --amount <sats>` leaves a coin of exactly that much in the next mixdepth. Relays see who
-writes to a pool and when, and every peer can read every pool message.
+is paid. The coin is one of the sw0 pit: nearly all the coins in a pool are of that kind, and another one would
+stand out. `coinjoin --amount <sats>` leaves a coin of exactly that much in the next mixdepth. Relays see when
+somebody writes to a pool's key, and every peer can read every pool message.
 
 `coinjoin --sweep` spends every spendable confirmed coin of the pit (`--pit`, sw0 unless given) in the mixdepth
 that no other command holds, with no change. Coins of the other pits stay, and so does a coinbase output under

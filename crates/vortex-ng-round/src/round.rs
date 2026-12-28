@@ -158,7 +158,7 @@ const RPC_IN_WARMUP: i32 = -28;
 ///
 /// `None` when the node surely did nothing with the question. [`ChainError::Transport`] when a try may have got there
 /// and no answer settles it. Any other error is the node's answer, and no earlier try was lost.
-fn ask_through_restart<T>(
+pub fn ask_through_restart<T>(
     chain: &mut CoreRpc,
     network: Network,
     log_in: impl Fn() -> Option<CoreRpc>,
