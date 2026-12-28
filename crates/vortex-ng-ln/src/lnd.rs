@@ -918,7 +918,8 @@ mod tests {
         let info = |key: &str, height: u32| {
             fingerprint(&json!({"identity_pubkey": key, "block_height": height, "alias": "a"}))
         };
-        let (one, other) = ("02".repeat(33), "03".repeat(33));
+        // They differ in the first byte alone. 33 times 03 would be no key: that is not on the curve.
+        let (one, other) = ("02".repeat(33), format!("03{}", "02".repeat(32)));
         let known = info(&one, 1).unwrap();
         assert_eq!(known.len(), 64);
         assert!(!known.contains(&one) && known != info(&other, 1).unwrap());
