@@ -48,7 +48,7 @@ impl Drop for Running {
     }
 }
 
-/// Where everything is. The directory goes with the test, however that ends.
+/// Where everything is. The directory goes with the test, however that ends. When it fails, the logs in there tell why.
 struct Place {
     dir: PathBuf,
     /// A file with the password of our wallets here, made up for this test.
@@ -67,6 +67,9 @@ struct Place {
 
 impl Drop for Place {
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!("{}", logs(&self.dir));
+        }
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
@@ -79,27 +82,24 @@ fn spawn(command: &mut Command, log: &Path) -> Running {
     Running(command.spawn().unwrap())
 }
 
-/// Wait up to `limit` for what `found` looks for. When it does not come, the logs in `dir` tell why.
-async fn wait_for<T>(
-    what: &str,
-    limit: Duration,
-    dir: &Path,
-    mut found: impl FnMut() -> Option<T>,
-) -> T {
+/// Wait up to `limit` for what `found` looks for.
+async fn wait_for<T>(what: &str, limit: Duration, mut found: impl FnMut() -> Option<T>) -> T {
     let until = Instant::now() + limit;
     loop {
         if let Some(found) = found() {
             return found;
         }
-        assert!(Instant::now() < until, "no {what}\n{}", logs(dir));
+        assert!(Instant::now() < until, "no {what}");
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
 }
 
+/// What the logs in `dir` say. A test that fails asks for it, so nothing in here may panic.
 fn logs(dir: &Path) -> String {
     let mut logs: Vec<PathBuf> = std::fs::read_dir(dir)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| Some(entry.ok()?.path()))
         .filter(|path| path.extension().is_some_and(|e| e == "log"))
         .collect();
     logs.sort();
@@ -114,7 +114,7 @@ fn read(log: &Path) -> String {
 
 /// joinstr's daemon, and its command line.
 struct Theirs {
-    _daemon: Running,
+    daemon: Running,
     command: Vec<String>,
     dir: PathBuf,
     api: String,
@@ -145,15 +145,20 @@ impl Theirs {
         daemon.args(["-u", peer]).arg(&place.joinstr);
         daemon.env("JOINSTR_DIR", &dir).env("JOINSTRD_PORT", &port);
         let cli = place.joinstr.join("joinstr-cli.py");
-        let theirs = Theirs {
-            _daemon: spawn(&mut daemon, &log),
+        let mut theirs = Theirs {
+            daemon: spawn(&mut daemon, &log),
             command: vec![place.python.clone(), cli.to_str().unwrap().to_string()],
             dir,
             api: format!("http://127.0.0.1:{port}"),
             log,
         };
-        let up = || theirs.say(&["list", "--my"], "").contains("No my pools");
-        wait_for("joinstr daemon", SOON, &place.dir, || up().then_some(())).await;
+        let up = || {
+            let ended = theirs.daemon.0.try_wait().unwrap();
+            assert!(ended.is_none(), "joinstr's daemon has ended: {ended:?}");
+            let said = theirs.say(&["list", "--my"], "");
+            said.contains("No my pools").then_some(())
+        };
+        wait_for("joinstr daemon", SOON, up).await;
         theirs
     }
 
@@ -174,7 +179,7 @@ impl Theirs {
         drop(stdin);
         let until = Instant::now() + SOON;
         while child.0.try_wait().unwrap().is_none() {
-            let so_far = || format!("{}\n{}", read(&said), read(&self.log));
+            let so_far = || read(&said);
             assert!(Instant::now() < until, "{args:?}: no end\n{}", so_far());
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -184,27 +189,26 @@ impl Theirs {
     /// [`Theirs::say`] something that it has to answer with `expected`.
     fn tell(&self, args: &[&str], answer: &str, expected: &str) -> String {
         let said = self.say(args, answer);
-        let log = || read(&self.log);
-        assert!(said.contains(expected), "{args:?}: {said}\n{}", log());
+        assert!(said.contains(expected), "{args:?}: {said}");
         said
     }
 
     /// The pool that it finds on the relay.
-    async fn sees_a_pool(&self, place: &Place) -> String {
+    async fn sees_a_pool(&self) -> String {
         let listed = || {
             let pools = self.say(&["list"], "");
             let mut ids = pools.lines().filter_map(|line| line.split_once("ID: "));
             ids.next()?.1.split(' ').next().map(str::to_string)
         };
-        wait_for("pool on the relay", SOON, &place.dir, listed).await
+        wait_for("pool on the relay", SOON, listed).await
     }
 
     /// Ask for a place, and wait until the creator has handed out the pool's key.
-    async fn join(&self, place: &Place, pool: &str) {
+    async fn join(&self, pool: &str) {
         self.tell(&["join", "--pool-id", pool], "", "Successfully joined");
         let is_in = || read(&self.log).contains("Received pool credentials");
         let what = "key for joinstr's client";
-        wait_for(what, SOON, &place.dir, || is_in().then_some(())).await;
+        wait_for(what, SOON, || is_in().then_some(())).await;
     }
 
     /// Where the pool stands for it.
@@ -331,10 +335,7 @@ async fn place() -> Option<(Place, impl Sized)> {
         std::process::id(),
         random_u64()
     ));
-    std::fs::create_dir(&dir).unwrap();
     let password = dir.join("password");
-    std::fs::write(&password, format!("{:016x}", random_u64())).unwrap();
-    std::fs::set_permissions(&password, std::fs::Permissions::from_mode(0o600)).unwrap();
     let place = Place {
         dir,
         password: password.to_str().unwrap().to_string(),
@@ -347,6 +348,10 @@ async fn place() -> Option<(Place, impl Sized)> {
         joinstr: PathBuf::from(joinstr),
         python: env("VORTEX_NG_JOINSTR_PYTHON").unwrap(),
     };
+    // From here on `place` takes the directory away again.
+    std::fs::create_dir(&place.dir).unwrap();
+    std::fs::write(&password, format!("{:016x}", random_u64())).unwrap();
+    std::fs::set_permissions(&password, std::fs::Permissions::from_mode(0o600)).unwrap();
     Some((place, (relay, proxy)))
 }
 
@@ -402,9 +407,9 @@ impl Coins {
 }
 
 /// The transaction of a round, once `all` three peers have named one. It has to be the same.
-async fn the_same(place: &Place, mut all: impl FnMut() -> Option<[Txid; 3]>) -> Txid {
-    let txids = wait_for("transaction", ROUND, &place.dir, &mut all).await;
-    assert_eq!(txids, [txids[0]; 3], "{}", logs(&place.dir));
+async fn the_same(all: impl FnMut() -> Option<[Txid; 3]>) -> Txid {
+    let txids = wait_for("transaction", ROUND, all).await;
+    assert_eq!(txids, [txids[0]; 3]);
     txids[0]
 }
 
@@ -428,12 +433,12 @@ async fn a_pool_that_joinstrs_client_creates() {
     let btc = format!("{whole}.{:08}", coins.denomination % 100_000_000);
     let terms = ["--denomination", &btc, "--peers", "3", "--timeout", "1500"];
     creator.tell(&[&["create"], &terms[..]].concat(), "", "Pool created");
-    let pool = joiner.sees_a_pool(&place).await;
+    let pool = joiner.sees_a_pool().await;
     let log = place.dir.join("ours.log");
     let _joined = ours.pool(&place, "join", &["--pool", &pool, "--wait", "10"], &log);
-    joiner.join(&place, &pool).await;
+    joiner.join(&pool).await;
     let mut steps = [0, 0];
-    let txid = the_same(&place, || {
+    let txid = the_same(|| {
         creator.next_step(&pool, &mut steps[0]);
         joiner.next_step(&pool, &mut steps[1]);
         Some([sent(&log)?, creator.sent(&pool)?, joiner.sent(&pool)?])
@@ -460,12 +465,12 @@ async fn a_pool_that_vortex_ng_creates() {
     let terms = ["--denomination", &sats, "--peers", "3", "--expires", "1500"];
     let logs = ["host.log", "guest.log"].map(|log| place.dir.join(log));
     let _hosting = host.pool(&place, "create", &terms, &logs[0]);
-    let pool = joiner.sees_a_pool(&place).await;
+    let pool = joiner.sees_a_pool().await;
     let join = ["--pool", &pool, "--wait", "10"];
     let _joined = guest.pool(&place, "join", &join, &logs[1]);
-    joiner.join(&place, &pool).await;
+    joiner.join(&pool).await;
     let mut step = 0;
-    let txid = the_same(&place, || {
+    let txid = the_same(|| {
         joiner.next_step(&pool, &mut step);
         Some([sent(&logs[0])?, sent(&logs[1])?, joiner.sent(&pool)?])
     });
