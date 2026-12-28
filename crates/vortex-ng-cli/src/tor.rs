@@ -70,12 +70,12 @@ impl Way {
     /// The SOCKS5 address streams go through, if any, once something is found answering there: a command that
     /// would go through a proxy never falls back to connecting directly, and finds out before it holds, commits
     /// or asks anything.
-    pub(crate) fn proxy(self) -> Result<Option<SocketAddr>, Failure> {
+    fn proxy(self) -> Result<Option<SocketAddr>, Failure> {
         match self {
             Way::Direct => {
                 warn(format_args!(
-                    "connecting directly (`--direct`): every relay, directory node and IRC server named sees this \
-                     machine's address."
+                    "connecting directly (`--direct`): every relay, directory node and IRC server named, and every \
+                     relay another peer names, sees this machine's address."
                 ));
                 Ok(None)
             }
@@ -94,8 +94,8 @@ impl Way {
                     failed(format!(
                         "no Tor daemon answers at {DEFAULT_TOR}, which vortex-ng connects through unless told \
                          otherwise: start one, give `--proxy <address>` (its SOCKS port), or `--direct` to \
-                         connect without Tor (every relay, directory node and IRC server named then sees this \
-                         machine's address)"
+                         connect without Tor (every relay, directory node and IRC server named, and every relay \
+                         another peer names, then sees this machine's address)"
                     ))
                 })?;
                 Ok(Some(DEFAULT_TOR))

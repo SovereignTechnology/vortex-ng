@@ -25,6 +25,7 @@ use vortex_ng_joinstr::rules;
 use vortex_ng_joinstr::session::Peer;
 use vortex_ng_node::joinstr::{Hosting, join_pool, list_pools, pool_client, run_pool};
 use vortex_ng_nostr::client::unix_now;
+use vortex_ng_nostr::socks::Outbound;
 use vortex_ng_nostr::testing::mock_relay;
 use vortex_ng_wallet::{PitWallet, Seed};
 
@@ -162,19 +163,27 @@ async fn pool_round(node: &Node, label: &str, pits: &[Pit], ghost: bool) {
             let (pool, pool_key) = if creator {
                 (pool, pool_key)
             } else {
-                let listed = list_pools(&url, None, since, Duration::from_secs(3), false)
-                    .await
-                    .unwrap();
+                let listed = list_pools(
+                    &url,
+                    &Outbound::Direct,
+                    since,
+                    Duration::from_secs(3),
+                    false,
+                )
+                .await
+                .unwrap();
                 let found = listed
                     .into_iter()
                     .find(|p| p.public_key == pool.public_key)
                     .expect("pool listed");
-                let key = join_pool(&found, None, Duration::from_secs(30), None)
+                let key = join_pool(&found, &Outbound::Direct, Duration::from_secs(30), None)
                     .await
                     .unwrap();
                 (found, key)
             };
-            let mut client = pool_client(&pool_key, &pool.relay, None).await.unwrap();
+            let mut client = pool_client(&pool_key, &pool.relay, &Outbound::Direct)
+                .await
+                .unwrap();
             if creator {
                 client.announce(&pool.announcement()).await.unwrap();
             }
@@ -206,10 +215,10 @@ async fn pool_round(node: &Node, label: &str, pits: &[Pit], ghost: bool) {
     }
     if ghost {
         tokio::time::sleep(Duration::from_secs(1)).await;
-        let key = join_pool(&pool, None, Duration::from_secs(30), None)
+        let key = join_pool(&pool, &Outbound::Direct, Duration::from_secs(30), None)
             .await
             .unwrap();
-        let client = pool_client(&key, &url, None).await.unwrap();
+        let client = pool_client(&key, &url, &Outbound::Direct).await.unwrap();
         let address = wallet(Pit::Sw0, &format!("{label}-ghost"))
             .next_receive_address(0)
             .unwrap();

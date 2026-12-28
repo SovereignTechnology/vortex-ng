@@ -1,14 +1,14 @@
-//! TLS over a stream from a [`crate::socks::NickConnector`] (an IRC server, a relay's NIP-11 document): the
-//! certificate is checked against the host name, with no way to turn that off, and no fallback to plain text
-//! when it fails.
+//! TLS over a stream from a [`crate::socks::NickConnector`] (an IRC server, a relay): the certificate is checked
+//! against the host name, with no way to turn that off, and no fallback to plain text when it fails.
 
 use std::sync::Arc;
 
 use crate::socks::BoxedStream;
 use tokio_rustls::TlsConnector;
+use tokio_rustls::rustls::ClientConfig;
+pub use tokio_rustls::rustls::RootCertStore;
 use tokio_rustls::rustls::crypto::ring;
 use tokio_rustls::rustls::pki_types::ServerName;
-use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 
 /// The Mozilla root store.
 #[must_use]

@@ -12,6 +12,9 @@ use crate::{ChannelError, KIND_OFFER, KIND_PUBLIC, check_relays};
 
 /// Longest an offer event may live, seconds.
 pub const MAX_OFFER_TTL: u64 = 3600;
+/// How far an event's `created_at` may be from our clock, seconds: how long the draft has relays keep a gift wrap,
+/// and how old an event it has them accept.
+pub const MAX_CLOCK_SKEW: u64 = 600;
 
 /// Who authored a channel event, as its tags state and the checks confirmed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -235,7 +238,8 @@ pub fn verify_author(event: &Event, kind: u16, network: &str) -> Result<Author, 
 }
 
 /// Check an offer event and return its author and offers. Expired events, events living longer than
-/// [`MAX_OFFER_TTL`], offers of several pits, a `d` tag that does not match, or any `!tbond` are rejected.
+/// [`MAX_OFFER_TTL`] or dated more than [`MAX_CLOCK_SKEW`] ahead (it would outlive that), offers of several pits, a
+/// `d` tag that does not match, or any `!tbond` are rejected.
 pub fn read_offer_event(
     event: &Event,
     network: &str,
@@ -243,6 +247,9 @@ pub fn read_offer_event(
 ) -> Result<(Author, Vec<Offer>), ChannelError> {
     let author = verify_author(event, KIND_OFFER, network)?;
     let created = event.created_at.as_secs();
+    if created > now.saturating_add(MAX_CLOCK_SKEW) {
+        return Err(ChannelError::Invalid("dated in the future"));
+    }
     let expiration: u64 = single(event, "expiration")?
         .parse()
         .map_err(|_| ChannelError::Invalid("expiration"))?;
@@ -400,6 +407,9 @@ mod tests {
         // Expired, wrong network.
         assert!(read_offer_event(&event, "regtest", NOW + 1800).is_err());
         assert!(read_offer_event(&event, "mainnet", NOW).is_err());
+        // Dated ahead it would live longer than an offer may: a clock may be off by so much, and no more.
+        assert!(read_offer_event(&event, "regtest", NOW - MAX_CLOCK_SKEW).is_ok());
+        assert!(read_offer_event(&event, "regtest", NOW - MAX_CLOCK_SKEW - 1).is_err());
     }
 
     #[test]

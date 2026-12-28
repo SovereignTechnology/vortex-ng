@@ -18,11 +18,11 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
-use vortex_ng_channel::socks::{NickConnector, Outbound};
+use vortex_ng_channel::socks::{NickConnector, Outbound, send_now};
 use vortex_ng_channel::{Channel, ChannelError, Incoming, MAX_UNLINKED, Next, SideTasks};
 use vortex_ng_core::bitcoin::secp256k1::Secp256k1;
 use vortex_ng_core::command::{Command, parse_plaintext};
@@ -236,8 +236,7 @@ async fn register(shared: &Shared) -> Result<(Reader, Writer), String> {
         build("USER", &[nick, "0", "*", nick]).ok_or("user")?,
     ]
     .concat();
-    write
-        .write_all(hello.as_bytes())
+    send_now(&mut write, hello.as_bytes())
         .await
         .map_err(|e| e.to_string())?;
     let mut hostid = Hostid::new(&server.host, server.port);
@@ -251,8 +250,7 @@ async fn register(shared: &Shared) -> Result<(Reader, Writer), String> {
             "PING" => {
                 let token = message.params.first().map(String::as_str).unwrap_or("");
                 let pong = build("PONG", &[token]).ok_or("pong")?;
-                write
-                    .write_all(pong.as_bytes())
+                send_now(&mut write, pong.as_bytes())
                     .await
                     .map_err(|e| e.to_string())?;
             }
@@ -263,16 +261,14 @@ async fn register(shared: &Shared) -> Result<(Reader, Writer), String> {
             "376" | "422" => {
                 hostid.freeze();
                 let join = build("JOIN", &[&shared.channel]).ok_or("join")?;
-                write
-                    .write_all(join.as_bytes())
+                send_now(&mut write, join.as_bytes())
                     .await
                     .map_err(|e| e.to_string())?;
             }
             "433" | "436" => return Err("nick in use".into()),
             "JOIN" if message.nick() == Some(nick) => {
                 let mode = build("MODE", &[nick, "+B"]).ok_or("mode")?;
-                write
-                    .write_all(mode.as_bytes())
+                send_now(&mut write, mode.as_bytes())
                     .await
                     .map_err(|e| e.to_string())?;
                 joined = true;
@@ -334,7 +330,7 @@ async fn session(
                 else => break,
             };
             tokio::time::sleep_until(pacer.slot(Instant::now()).into()).await;
-            if writer.write_all(line.as_bytes()).await.is_err() {
+            if send_now(&mut writer, line.as_bytes()).await.is_err() {
                 break;
             }
         }

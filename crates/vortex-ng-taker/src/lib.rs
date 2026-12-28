@@ -1177,8 +1177,8 @@ impl Taker {
         Ok((Vec::new(), Progress::Waiting))
     }
 
-    /// Take a failed maker out of the round. Once the transaction has gone out, every maker in it has to
-    /// sign that transaction, so the round ends; before that it goes on if enough makers remain.
+    /// Take a failed maker out of the round ([`Taker::drop_makers`]). Once the transaction has gone out, every maker
+    /// in it has to sign that transaction, so the round ends; before that it goes on if enough makers remain.
     fn drop_maker(
         &mut self,
         nick: &str,
@@ -1188,8 +1188,10 @@ impl Taker {
         self.drop_makers(&[nick.to_string()], why, chain)
     }
 
-    /// [`Taker::drop_maker`] for several at once: all of them leave, or the round ends.
-    fn drop_makers(
+    /// Take several makers out of the round at once, `why` being what the error says of the first. Once the
+    /// transaction has gone out, or when too few makers would remain, the round ends instead. The transaction goes
+    /// out now if all that remain have answered.
+    pub fn drop_makers(
         &mut self,
         nicks: &[String],
         why: impl Into<String>,

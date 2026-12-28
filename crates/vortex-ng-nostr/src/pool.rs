@@ -8,7 +8,6 @@
 //! arrives here is plaintext from strangers for `vortex-ng-joinstr` to judge.
 
 use std::collections::HashSet;
-use std::net::SocketAddr;
 use std::pin::Pin;
 use std::time::{Duration, Instant};
 
@@ -16,9 +15,11 @@ use futures::{Stream, StreamExt};
 use nostr::key::{Keys, PublicKey, SecretKey};
 use nostr::nips::nip04;
 use nostr::prelude::{Event, EventBuilder, EventId, Filter, FinalizeEvent, Kind, Tag, Timestamp};
-use nostr_sdk::prelude::{Client, ClientNotification, Proxy};
+use nostr_sdk::prelude::{Client, ClientNotification};
 
 use crate::ChannelError;
+use crate::client::relay_client;
+use crate::socks::Outbound;
 
 /// Kind of a joinstr pool announcement.
 pub const KIND_POOL: u16 = 2022;
@@ -82,12 +83,12 @@ pub fn keys_from_secret(secret: &[u8; 32]) -> Result<Keys, ChannelError> {
 }
 
 impl PoolClient {
-    /// Connect `keys` to the pool's `relay` (through `proxy`, a SOCKS5 address, when given). joinstr asks
-    /// for a new Tor circuit per identity: give each key its own proxy (`crate::tor::nick_proxy`).
+    /// Connect `keys` to the pool's `relay`, by a way out of its own ([`Outbound::connector`]): joinstr asks for a
+    /// new Tor circuit per identity.
     pub async fn connect(
         keys: Keys,
         relay: &str,
-        proxy: Option<SocketAddr>,
+        outbound: &Outbound,
         timeout: Duration,
     ) -> Result<PoolClient, ChannelError> {
         if !(relay.starts_with("ws://") || relay.starts_with("wss://")) {
@@ -95,10 +96,7 @@ impl PoolClient {
                 "a pool relay is a ws:// or wss:// URL",
             ));
         }
-        let client = match proxy {
-            Some(addr) => Client::builder().proxy(Proxy::all(addr)).build(),
-            None => Client::builder().build(),
-        };
+        let client = relay_client(outbound.connector(), None);
         // Take the notification stream before subscribing, so no event is missed.
         let notifications = client.notifications();
         client.add_relay(relay).await.map_err(io)?;
@@ -244,7 +242,9 @@ mod tests {
     const WAIT: Duration = Duration::from_secs(10);
 
     async fn connect(keys: Keys, url: &str) -> PoolClient {
-        PoolClient::connect(keys, url, None, WAIT).await.unwrap()
+        PoolClient::connect(keys, url, &Outbound::Direct, WAIT)
+            .await
+            .unwrap()
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -339,9 +339,14 @@ mod tests {
             .unwrap();
         assert_eq!(eve.next(Duration::from_secs(2)).await, None);
         assert!(
-            PoolClient::connect(Keys::generate(), "https://relay.example", None, WAIT)
-                .await
-                .is_err()
+            PoolClient::connect(
+                Keys::generate(),
+                "https://relay.example",
+                &Outbound::Direct,
+                WAIT
+            )
+            .await
+            .is_err()
         );
     }
 }

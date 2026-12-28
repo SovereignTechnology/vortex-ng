@@ -1,8 +1,7 @@
 //! Per-nick Tor through arti (feature `tor`).
 //!
 //! One bootstrapped [`TorClient`] per process; each nick gets [`TorClient::isolated_client`], so its streams
-//! never share a circuit with another nick's, behind its own [`crate::socks::SocksShim`] or as its own
-//! [`crate::socks::NickConnector`]. Host names go to
+//! never share a circuit with another nick's, as its own [`crate::socks::NickConnector`]. Host names go to
 //! arti unresolved: DNS happens at the exit.
 
 use std::io;
@@ -12,8 +11,6 @@ use std::sync::Arc;
 use arti_client::config::TorClientConfigBuilder;
 use arti_client::{DataStream, TorClient};
 use tor_rtcompat::PreferredRuntime;
-
-use crate::socks::{Connector, SocksShim};
 
 /// Bootstrap a Tor client keeping its state and cache in the given directories.
 pub async fn bootstrap(
@@ -28,7 +25,8 @@ pub async fn bootstrap(
         .map_err(|e| io::Error::other(format!("tor bootstrap: {e}")))
 }
 
-/// A nick's isolated Tor client as a SOCKS-shim connector.
+/// A nick's isolated Tor client. A clone is the same nick's.
+#[derive(Clone)]
 pub struct TorConnector {
     client: Arc<TorClient<PreferredRuntime>>,
 }
@@ -46,19 +44,11 @@ impl TorConnector {
             client: base.isolated_client(),
         }
     }
-}
 
-impl Connector for TorConnector {
-    type Stream = DataStream;
-    async fn connect(&self, host: String, port: u16) -> io::Result<DataStream> {
+    pub(crate) async fn connect(&self, host: &str, port: u16) -> io::Result<DataStream> {
         self.client
-            .connect((host.as_str(), port))
+            .connect((host, port))
             .await
             .map_err(|e| io::Error::new(io::ErrorKind::ConnectionRefused, format!("tor: {e}")))
     }
-}
-
-/// A SOCKS shim for one nick on its own isolated Tor circuits; give its address to `NickClient::connect`.
-pub async fn nick_proxy(base: &TorClient<PreferredRuntime>) -> io::Result<SocksShim> {
-    SocksShim::start(TorConnector::isolated(base)).await
 }

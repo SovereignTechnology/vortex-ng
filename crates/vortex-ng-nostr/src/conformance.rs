@@ -6,6 +6,7 @@
 //! [`CHECK_NETWORK`], which no client trades on. Offers are deleted again by the check itself.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures::StreamExt;
@@ -21,7 +22,7 @@ use crate::client::{relay_client, unix_now};
 use crate::event::{MAX_OFFER_TTL, network_hashtag, offer_deletion, offer_event, public_event};
 use crate::keys::NickKeys;
 use crate::private::{MAX_EVENT_CONTENT, MAX_EVENT_MESSAGE, largest_wrap};
-use crate::socks::{NickPath, Outbound};
+use crate::socks::Outbound;
 use crate::{KIND_OFFER, KIND_PUBLIC, nip11};
 
 /// The network the check's events name: no client trades on it, so no taker or maker reads them as real.
@@ -172,22 +173,22 @@ const REFUSALS: [&str; 8] = [
     "error:",
 ];
 
-/// A connection to the relay on a path of its own, answering AUTH with `auth` when given.
+/// A connection to the relay, answering AUTH with a key when given one.
 struct Connection {
     client: Client,
-    _path: NickPath,
     /// Whether it answers AUTH.
     authenticates: bool,
 }
 
 impl Connection {
+    /// By a connector of its own from `outbound`.
     async fn open(
         url: &str,
-        path: NickPath,
+        outbound: &Outbound,
         auth: Option<&nostr::key::Keys>,
         wait: Duration,
     ) -> Result<Connection, String> {
-        let client = relay_client(&path, auth);
+        let client = relay_client(outbound.connector(), auth);
         client
             .add_relay(url)
             .await
@@ -203,7 +204,6 @@ impl Connection {
         }
         Ok(Connection {
             client,
-            _path: path,
             authenticates: auth.is_some(),
         })
     }
@@ -308,13 +308,12 @@ where
     sent
 }
 
-/// Run every check of the draft against the relay at `url`, reaching it the way `outbound` says: a fresh
-/// path for each step. Takes a little over [`Timing::expiry`] seconds, since expiry is waited for.
+/// Run every check of the draft against the relay at `url`, reaching it the way `outbound` says, by a fresh
+/// connector for each step. Takes a little over [`Timing::expiry`] seconds, since expiry is waited for.
 pub async fn check_relay(url: &str, outbound: &Outbound, timing: Timing) -> Vec<Finding> {
     let mut findings = Vec::new();
     let open = |auth: Option<nostr::key::Keys>| async move {
-        let path = outbound.path().await.map_err(|e| e.to_string())?;
-        Connection::open(url, path, auth.as_ref(), timing.wait).await
+        Connection::open(url, outbound, auth.as_ref(), timing.wait).await
     };
 
     // 1. NIP-11.
@@ -904,13 +903,10 @@ where
 
 async fn connections(url: &str, outbound: &Outbound, timing: Timing) -> Vec<Finding> {
     let check = "8 connections from one address";
-    // One path for all of them: through Tor, one circuit, so one exit address.
-    let path = match outbound.path().await {
-        Ok(path) => path,
-        Err(e) => return vec![fail(check, e.to_string())],
-    };
+    // One connector for all of them: through Tor, one circuit, so one exit address.
+    let way = Arc::new(outbound.connector());
     let clients: Vec<Client> = (0..CONNECTIONS)
-        .map(|_| relay_client(&path, None))
+        .map(|_| relay_client(Arc::clone(&way), None))
         .collect();
     join_all(clients.iter().map(|client| async move {
         if client.add_relay(url).await.is_ok() {
