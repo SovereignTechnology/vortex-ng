@@ -123,7 +123,10 @@ one in another way. A transaction that went out after bipnip was told "not yet" 
 - **There are at most 20 new addresses in any 24 hours**: a wallet restored from its words alone looks 25 unpaid ones
   ahead, so one day of a program that asks for one after another by mistake hides no coin from it. One that was made but
   could not be written down is told to nobody. It stays the one for its `intent_id` for as long as the daemon runs, and
-  counts like the others.
+  counts like the others, once more if it is told a day later. No round gets that `intent_id`, nor one whose address is
+  being made. The limit is for a program that asks too often, not for a disk that fails: an address is not counted if
+  the wallet's claims file moved past it and could not be synced, or if the daemon ended before it was written down.
+  With the claims file, a restored wallet looks past those too.
 - **The owner's limits come first**: the largest channel, the most a round may cost and the number of channels in any 24
   hours are options without a default. One more option allows so many rounds of mixes in any 24 hours, none if it is not
   given. A request over one of them is refused. One that still waits when the daemon is started again with lower ones is

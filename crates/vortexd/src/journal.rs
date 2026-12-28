@@ -557,6 +557,8 @@ struct Inner {
     /// The addresses that were made and could not be written down for sure. Nobody was told one. The disk may have it
     /// for its request, so no other gets it. The wallet has moved past it, so it counts like those that were told.
     untold: BTreeMap<IntentId, Issued>,
+    /// The requests whose address is being made ([`Journal::making`]).
+    making: BTreeSet<IntentId>,
     /// The requests whose last change could not be written for sure. The disk has them as they are here or with that
     /// change, and the daemon's next start would go by the disk. Until that is settled ([`Journal::settle`]), nobody is
     /// told a state of theirs, and no round starts.
@@ -570,6 +572,13 @@ struct Inner {
     running: Option<IntentId>,
     /// Counts what changes, for whoever waits for something to.
     changes: u64,
+}
+
+impl Inner {
+    /// Whether `id` was given with a request for an address, wherever that has come.
+    fn has_address(&self, id: &IntentId) -> bool {
+        self.addresses.contains_key(id) || self.untold.contains_key(id) || self.making.contains(id)
+    }
 }
 
 /// Why a request was not taken on.
@@ -591,6 +600,18 @@ pub(crate) struct Journal {
     _lock: File,
     inner: Mutex<Inner>,
     changed: Condvar,
+}
+
+/// See [`Journal::making`].
+pub(crate) struct Making<'a> {
+    journal: &'a Journal,
+    id: IntentId,
+}
+
+impl Drop for Making<'_> {
+    fn drop(&mut self) {
+        self.journal.inner().making.remove(&self.id);
+    }
 }
 
 /// Where the requests on the wallet file `wallet` are kept.
@@ -671,6 +692,7 @@ impl Journal {
                 entries,
                 addresses,
                 untold: BTreeMap::new(),
+                making: BTreeSet::new(),
                 unsure: BTreeSet::new(),
                 unchecked,
                 unfinished: BTreeSet::new(),
@@ -774,7 +796,7 @@ impl Journal {
         if known.is_some_and(|known| known.intent == intent) {
             return Ok(());
         }
-        if known.is_some() || inner.addresses.contains_key(id) {
+        if known.is_some() || inner.has_address(id) {
             return Err(NotAdmitted::Unsure(OTHER_FIELDS.into()));
         }
         let entry = Entry::new(intent, now);
@@ -823,19 +845,30 @@ impl Journal {
             None if inner.entries.contains_key(id) => return Err(OTHER_FIELDS.into()),
             None => {}
         }
+        let recent = |issued: &&Issued| now.saturating_sub(issued.at_unix) < DAY;
         match inner.untold.get(id) {
-            Some(made) if made.own.pit == pit => return Ok(None),
-            Some(_) => return Err(OTHER_FIELDS.into()),
-            None => {}
+            Some(made) if made.own.pit != pit => return Err(OTHER_FIELDS.into()),
+            // It counts already. One that was made longer ago is new to whoever is told today.
+            Some(made) if recent(&made) => return Ok(None),
+            _ => {}
         }
         let today = inner.addresses.values().chain(inner.untold.values());
-        let today = today.filter(|issued| now.saturating_sub(issued.at_unix) < DAY);
-        if today.count() >= ADDRESSES_PER_DAY {
+        if today.filter(recent).count() >= ADDRESSES_PER_DAY {
             return Err(format!(
                 "this daemon hands out {ADDRESSES_PER_DAY} addresses a day at most"
             ));
         }
         Ok(None)
+    }
+
+    /// An address is to be made for `id`, which can take a while: until the end of what this returns, no round gets the
+    /// id. The address would be told to nobody then, and not count.
+    pub(crate) fn making(&self, id: &IntentId) -> Making<'_> {
+        self.inner().making.insert(id.clone());
+        Making {
+            journal: self,
+            id: id.clone(),
+        }
     }
 
     /// The address that was made for `id` before, but not told.
@@ -884,10 +917,10 @@ impl Journal {
         Ok(())
     }
 
-    /// Whether `id` names a request, or an address that was handed out.
+    /// Whether `id` names a request, or an address, told or not.
     pub(crate) fn knows(&self, id: &IntentId) -> bool {
         let inner = self.inner();
-        inner.entries.contains_key(id) || inner.addresses.contains_key(id)
+        inner.entries.contains_key(id) || inner.has_address(id)
     }
 
     pub(crate) fn get(&self, id: &IntentId) -> Option<Entry> {
@@ -1950,6 +1983,27 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_address_told_a_day_after_it_was_made_is_one_of_that_days() {
+        let wallet = wallet("next-day");
+        let now = 1_000_000;
+        let id =
+            |n: usize| -> IntentId { format!("0b9d7c1e-52f4-4a6b-8c3d-{n:012x}").parse().unwrap() };
+        let journal = Journal::open(&wallet).unwrap();
+        let stuck = Stuck::new(&wallet, &id(0));
+        assert!(journal.issue(&id(0), own(Pit::Tr0, 0), now).is_err());
+        drop(stuck);
+        for n in 1..=ADDRESSES_PER_DAY {
+            let later = now + DAY;
+            assert_eq!(journal.address(&id(n), Pit::Tr0, later), Ok(None));
+            journal.issue(&id(n), own(Pit::Tr0, 1), later).unwrap();
+        }
+        assert!(journal.address(&id(0), Pit::Tr0, now + DAY).is_err());
+        assert_eq!(journal.address(&id(0), Pit::Tr0, now + 2 * DAY), Ok(None));
+        assert_eq!(journal.untold(&id(0)), Some(own(Pit::Tr0, 0)));
+        done(&wallet);
+    }
+
+    #[test]
     fn an_address_is_written_down_and_stays_the_one_for_its_id() {
         let wallet = wallet("address");
         let now = 1_000_000;
@@ -1988,6 +2042,13 @@ pub(crate) mod tests {
         }
         assert_eq!(journal.untold(&id(2)), Some(own(Pit::Tr0, 9)));
         assert!(journal.address(&id(2), Pit::Sw0, now).is_err());
+        assert!(journal.knows(&id(2)));
+        let round_under = |id: IntentId| {
+            let mut taken = mix_example();
+            taken["intent_id"] = id.as_str().into();
+            journal.admit(rounds(taken), &limits(1, 9), now)
+        };
+        assert!(matches!(round_under(id(2)), Err(NotAdmitted::Unsure(_))));
         for n in 3..=ADDRESSES_PER_DAY {
             assert_eq!(journal.address(&id(n), Pit::Tr0, now), Ok(None));
             journal.issue(&id(n), own(Pit::Tr0, 8), now).unwrap();
@@ -2001,6 +2062,12 @@ pub(crate) mod tests {
         assert!(journal.address(&id(99), Pit::Tr0, now).is_err());
         assert!(journal.address(&id(1), Pit::Tr0, now).is_ok());
         assert_eq!(journal.address(&id(99), Pit::Tr0, now + DAY), Ok(None));
+        // An id is taken from when its address is being made. If none comes of it, it is free again.
+        let making = journal.making(&id(98));
+        assert!(journal.knows(&id(98)));
+        assert!(matches!(round_under(id(98)), Err(NotAdmitted::Unsure(_))));
+        drop(making);
+        round_under(id(98)).unwrap();
         // Coins would be sent to a damaged one: the daemon does not start.
         drop(journal);
         let path = dir_of(&wallet).join(format!("{}.json", id(1)));

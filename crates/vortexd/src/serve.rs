@@ -271,7 +271,8 @@ fn address(desk: &Desk, id: &IntentId, pit: Pit) -> Result<String, String> {
         .fresh_address
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    // The same request may have come twice, and the other one been first.
+    let _making = desk.journal.making(id);
+    // The same request may have come twice, and the other one been first. Or a round has the id by now.
     if let Some(known) = desk.journal.address(id, pit, unix_now())? {
         return Ok(known);
     }
@@ -643,6 +644,32 @@ mod tests {
         let told = Some(json!({"intent_id": MIX_ID, "address": address_of(Pit::Tr0)}));
         assert_eq!((one(), two()), (told.clone(), told));
         assert_eq!(made.load(Ordering::SeqCst), 1);
+        done(&wallet);
+    }
+
+    #[test]
+    fn no_round_gets_the_id_of_an_address_that_is_being_made() {
+        let wallet = wallet("making");
+        let mut desk = desk(&wallet);
+        let (begins, begun) = std::sync::mpsc::channel();
+        let (go_on, waits) = std::sync::mpsc::channel::<()>();
+        let slow = move |pit| {
+            begins.send(()).unwrap();
+            waits.recv().unwrap();
+            Ok(own(pit, 0))
+        };
+        Arc::get_mut(&mut desk).unwrap().fresh_address = Mutex::new(Box::new(slow));
+        let request = json!({"type": "address", "version": 1, "intent_id": MIX_ID, "pit": "tr0"});
+        let mut address = ask(&desk, &request);
+        begun.recv().unwrap();
+        let mut round = mix_example();
+        round["deadline_unix"] = json!(unix_now() + 3_600);
+        // It is not told `failed`: something may be going on under its id.
+        let answer = ask(&desk, &round)().unwrap();
+        assert!(answer["error"].is_string() && answer.get("state").is_none());
+        go_on.send(()).unwrap();
+        let told = json!({"intent_id": MIX_ID, "address": address_of(Pit::Tr0)});
+        assert_eq!(address(), Some(told));
         done(&wallet);
     }
 

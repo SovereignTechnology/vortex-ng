@@ -462,7 +462,10 @@ vortexd --socket <path> --wallet <file> where node lnd
   theirs. A mix whose round fails ends there, its coins where the round before left them.
 - **An address** to close a channel to is one of mixdepth 0, never given twice, and no more than 20 new ones are handed
   out in any 24 hours. A mix of that mixdepth sweeps what was paid there too. A wallet restored from its words alone
-  looks 25 addresses past the last one that was paid, so ask for no more than you use.
+  looks 25 addresses past the last one that was paid, so ask for no more than you use, and keep `<wallet>.claims` with
+  the words: it says how far to look. If it was lost, or an older one was put back, start `vortexd` before you run any
+  other command on the wallet. The daemon's start counts the addresses in it that were given out; until then a
+  `coinjoin` could pay to one of them, which links the two.
 - **It can be stopped or killed at any moment.** What it has been asked to do is in `<wallet>.intents/`, one file each,
   and the next start goes by them: it lets go of every channel whose transaction never went out, and sends every
   transaction that may be out, until it has the number of confirmations that the request gives as
@@ -470,9 +473,9 @@ vortexd --socket <path> --wallet <file> where node lnd
   on with its next round, but has failed if it was stopped in the middle of one, before that had a transaction. A
   `<wallet>.funding-<txid>.hex` may go once its request's file says `confirmed`.
 - **Never delete one of the files in `<wallet>.intents/`, nor put back an older one.** If the log says that a request's
-  file is older than what happened, there was a transaction that the file does not have. Nobody is told a state of that
-  request then, and no round starts. Stop the daemon and put the newest file back. If there is none, write into the
-  file what it lacks:
+  file is older than what happened, there was a transaction for a channel that the file does not have. Nobody is told a
+  state of that request then, and no round starts. Stop the daemon and put the newest file back. If there is none, write
+  into the file what it lacks:
   - `"broadcast"` as its `state`.
   - The transaction as `tx` in its `round`: the content of the `<wallet>.funding-<txid>.hex`, or what
     `bitcoin-cli getrawtransaction <txid>` answers. If neither has it, a `<wallet>.funding-<txid>.hex.new` may: it was
@@ -481,10 +484,13 @@ vortexd --socket <path> --wallet <file> where node lnd
     hash too: `bitcoin-cli gettxout <txid> <n>` says how many confirmations it has, `bitcoin-cli getblockhash <height>`
     gives the hash for the height of the tip, less those, plus one, and then it is
     `bitcoin-cli getrawtransaction <txid> false <hash>`.
-  - `given_up`: for a mix `false`. For a channel `false` only if `lncli pendingchannels` or `lncli listchannels` has the
-    channel, otherwise `true`. The daemon may have let go of it since, because another transaction took the place of
-    this one. What this one pays into a channel that is gone would be lost, and `true` keeps the daemon from ever
-    sending it.
+  - `given_up`: `false` only if `lncli pendingchannels` or `lncli listchannels` has the channel, otherwise `true`. The
+    daemon may have let go of it since, because another transaction took the place of this one. What this one pays into
+    a channel that is gone would be lost, and `true` keeps the daemon from ever sending it.
+
+  Of a mix the log says nothing like that, and its file needs no repair: its rounds pay this wallet and nobody else.
+  With an older file it can end as `failed` although its last transaction went out, or mix what is left where it was
+  then. `vortex-ng balance` shows the mixdepth that its coins are in, and a new mix can start there.
 - If the log says that a transaction was given up but is in a block now, the chain has changed that deep. The daemon
   leaves the channel alone and tells nobody that it is over. If LND still has the channel (the same two commands), stop
   the daemon and set `given_up` to `false` in the request's file: it goes on from there.
