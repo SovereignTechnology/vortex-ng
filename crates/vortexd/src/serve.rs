@@ -614,10 +614,24 @@ mod tests {
     #[test]
     fn an_address_is_told_only_once_it_is_written_down() {
         let wallet = wallet("told");
+        let desk = desk(&wallet);
+        let request = json!({"type": "address", "version": 1, "intent_id": MIX_ID, "pit": "tr0"});
+        let stuck = Stuck::new(&wallet, &MIX_ID.parse().unwrap());
+        let answer = ask(&desk, &request)().unwrap();
+        assert!(answer["error"].is_string() && answer.get("address").is_none());
+        drop(stuck);
+        let told = json!({"intent_id": MIX_ID, "address": address_of(Pit::Tr0)});
+        assert_eq!(ask(&desk, &request)().unwrap(), told);
+        done(&wallet);
+    }
+
+    #[test]
+    fn an_address_asked_for_twice_at_once_is_made_once() {
+        let wallet = wallet("at-once");
         let mut desk = desk(&wallet);
         let made = Arc::new(AtomicUsize::new(0));
         let count = Arc::clone(&made);
-        // Reading the wallet's chain takes its time.
+        // Reading the wallet's chain takes its time: the second request comes while the first one's is made.
         let slow = move |pit| {
             count.fetch_add(1, Ordering::SeqCst);
             std::thread::sleep(Duration::from_millis(200));
@@ -625,11 +639,6 @@ mod tests {
         };
         Arc::get_mut(&mut desk).unwrap().fresh_address = Mutex::new(Box::new(slow));
         let request = json!({"type": "address", "version": 1, "intent_id": MIX_ID, "pit": "tr0"});
-        let stuck = Stuck::new(&wallet, &MIX_ID.parse().unwrap());
-        let answer = ask(&desk, &request)().unwrap();
-        assert!(answer["error"].is_string() && answer.get("address").is_none());
-        drop(stuck);
-        // Asked for again, and twice at once, it is still the one that was made for it.
         let [mut one, mut two] = [ask(&desk, &request), ask(&desk, &request)];
         let told = Some(json!({"intent_id": MIX_ID, "address": address_of(Pit::Tr0)}));
         assert_eq!((one(), two()), (told.clone(), told));
