@@ -1131,6 +1131,7 @@ fn coinjoin_round(
         spends: from,
         leave: Vec::new(),
         broadcast_by: None,
+        holder: None,
     };
 
     let file = wallet::open(&args)?;
