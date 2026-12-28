@@ -395,17 +395,26 @@ fn hold_all(journal: &Journal, wallet: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Have `entry`'s channel, `funding`, abandoned if it still waits for its transaction: `false` if it does not. Another
-/// LND node than the one that has it would say that too.
-fn abandoned(entry: &Entry, funding: OutPoint, nodes: &impl Nodes) -> Result<bool, String> {
-    let still = |e| format!("the pending channel {funding} is still to be abandoned: {e}");
+fn still_there(funding: OutPoint, why: &str) -> String {
+    format!("the pending channel {funding} is still to be abandoned: {why}")
+}
+
+/// Make sure that the LND node is the one that has `entry`'s channel, `funding`. Any other would say, too, that the
+/// channel does not wait there.
+fn has_channel(entry: &Entry, funding: OutPoint, nodes: &impl Nodes) -> Result<(), String> {
+    let lnd = nodes.lnd().map_err(|e| still_there(funding, &e))?;
     let has_it = entry.round.as_ref().and_then(|round| round.lnd.as_ref());
-    if has_it != Some(&nodes.lnd().map_err(still)?) {
-        return Err(still(
-            "this is not the LND node that has it. Start the daemon with that one".into(),
-        ));
+    if has_it != Some(&lnd) {
+        let why = "this is not the LND node that has it. Start the daemon with that one";
+        return Err(still_there(funding, why));
     }
-    nodes.abandon_waiting(funding).map_err(still)
+    Ok(())
+}
+
+/// Have the channel `funding` abandoned if it still waits for its transaction: `false` if it does not.
+fn let_go(funding: OutPoint, nodes: &impl Nodes) -> Result<bool, String> {
+    let gone = nodes.abandon_waiting(funding);
+    gone.map_err(|e| still_there(funding, &e))
 }
 
 /// Hold the coins that are at stake in `entry` for another while, against every other command on the wallet and the
@@ -784,7 +793,8 @@ impl<'a> Follower<'a> {
                  what happened. The channel stays, and no round starts: see \"The daemon\" in the README"
             ));
         }
-        let gone = abandoned(entry, funding, nodes)?;
+        has_channel(entry, funding, nodes)?;
+        let gone = let_go(funding, nodes)?;
         // A peer that had not signed yet can still have the channel turn up, for as long as the node waits for it.
         let may_come = entry.state == State::Accepted
             && now < asked_unix.saturating_add(FUNDING_WINDOW.as_secs());
@@ -877,6 +887,20 @@ impl<'a> Follower<'a> {
                         entry.reason = Some(why.clone());
                     })?;
                 }
+                // The LND node can take its time to answer, and the chain can change meanwhile: it is looked at once
+                // more, right before the channel goes.
+                if opens {
+                    has_channel(entry, paid, nodes)?;
+                    match scan.look(nodes) {
+                        Ok(Fate::Conflict { confirmations, .. }) if confirmations >= deep => {}
+                        Ok(_) => {
+                            return Err(format!(
+                                "{why}, until the chain changed: the channel stays for now"
+                            ));
+                        }
+                        Err(e) => return Err(node(&e)),
+                    }
+                }
                 self.give_up(entry, paid, &why, nodes)
             }
             // The node may have let go of the channel by now, so the transaction is not sent. But whoever asked has it
@@ -912,7 +936,8 @@ impl<'a> Follower<'a> {
     }
 
     /// The transaction of `entry`'s round is given up because of `why`, which still holds: let go of the channel it was to
-    /// fund with `paid`, if it was to fund one, which the disk says by now, and tell.
+    /// fund with `paid`, if it was to fund one, on the node that has it ([`has_channel`]), and tell. The disk says by now
+    /// that a channel's is given up.
     fn give_up(
         &self,
         entry: &Entry,
@@ -922,7 +947,7 @@ impl<'a> Follower<'a> {
     ) -> Result<(), String> {
         if matches!(entry.intent, Intent::Open(_)) {
             // First the channel, then the word: whoever asked may open another one as soon as it is given.
-            abandoned(entry, paid, nodes)?;
+            let_go(paid, nodes)?;
         }
         change(self.journal, &self.wallet, entry.intent.id(), |entry| {
             entry.state = State::Conflicted;
@@ -994,6 +1019,8 @@ mod tests {
         waits: Cell<Option<bool>>,
         /// Which LND node that is.
         lnd: Cell<&'static str>,
+        /// So many blocks leave the chain while it is asked that.
+        leave: Cell<usize>,
         did: RefCell<Vec<&'static str>>,
     }
 
@@ -1006,6 +1033,7 @@ mod tests {
                 takes: Cell::new(true),
                 waits: Cell::new(Some(true)),
                 lnd: Cell::new("A"),
+                leave: Cell::new(0),
                 did: RefCell::new(Vec::new()),
             }
         }
@@ -1049,6 +1077,7 @@ mod tests {
             Ok(tx.compute_txid())
         }
         fn lnd(&self) -> Result<String, String> {
+            self.chain.reorg(self.leave.take());
             Ok(self.lnd.get().into())
         }
         fn abandon_waiting(&self, _: OutPoint) -> Result<bool, String> {
@@ -2308,11 +2337,19 @@ mod tests {
         nodes.chain.mine(vec![]);
         // The contract's example gives up at three.
         assert_eq!(look(), (State::Broadcast, vec![]));
+        assert!(!journal.get(&intent().id).unwrap().given_up);
         nodes.chain.mine(vec![]);
         nodes.waits.set(None);
         assert_eq!(look(), (State::Broadcast, vec![]));
         assert_eq!(held(&wallet), spent());
         nodes.waits.set(Some(true));
+        // It leaves the chain while the LND node says which one it is, and comes back.
+        nodes.leave.set(3);
+        assert_eq!(look(), (State::Broadcast, vec![]));
+        assert_eq!(held(&wallet), spent());
+        for block in [vec![conflict.clone()], vec![], vec![]] {
+            nodes.chain.mine(block);
+        }
         assert_eq!(look(), (State::Conflicted, vec!["abandoned"]));
         let line = told(&journal, &intent().id).0;
         assert_eq!(line["intent_id"], ID);

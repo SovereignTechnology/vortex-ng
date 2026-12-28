@@ -11,8 +11,8 @@ stays refused. `RingIntent` is not.
 
 bipnip agrees who opens which Lightning channel to whom, and asks an executor for the funding transaction; and for
 mixing the coins before that, and after the channel is closed. Its `docs/executor-api.md` is the contract for that: one
-JSON request per connection on a unix socket, then a line for each state the request comes to. vortex-ng adopts it with
-this record. The two projects share no code, and either can be released alone.
+JSON request per connection on a unix socket, then a line for the state the request is in whenever that has changed.
+vortex-ng adopts it with this record. The two projects share no code, and either can be released alone.
 
 `vortex-ng coinjoin --open-channel` (ADR 0004) already runs such a round, watched by a person. A daemon has nobody to
 read "do not abandon this channel" and act on it, so it has to know, at any moment and after any crash, which of two
@@ -81,7 +81,9 @@ one in another way. A transaction that went out after bipnip was told "not yet" 
   it comes to that, and the chain can change before it is back. Nothing keeps the transaction from confirming then, and
   whoever asked has it too. So the channel stays, if it is still there, the request stays at `broadcast`, its coins are
   held, and the log says why, until a conflict is deep enough again. If the transaction itself is in a block by then,
-  the log asks for a person: only LND can say whether the channel is still there.
+  the log asks for a person: only LND can say whether the channel is still there. The chain is looked at once more when
+  LND has answered, right before the channel goes. No look can rule out a change in the moment after it: that is part of
+  the risk that `conflict_confirmations` is chosen for.
   A mix has no channel that could be gone, so its conflict ends it in one step.
 - **A mix is rounds in a row, and each spends what the one before it paid this wallet, and nothing else.** The first
   sweeps the mixdepth it is given, or spends the one coin a `RemixIntent` names; from there on the journal says where

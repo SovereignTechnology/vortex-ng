@@ -447,7 +447,8 @@ vortexd --socket <path> --wallet <file> where node lnd
   fails before anything is sent; a mix waits for them, until its deadline. The other commands leave alone what `vortexd`
   holds in turn: every coin that a transaction of an open request spends, and the one coin that a mix goes on with.
   Before its first round, a request holds nothing yet but the coin that a `remix_intent` names.
-- A request is sent as one line of JSON, and answered with a line for each state it comes to. To see it again after a
+- A request is sent as one line of JSON, and answered with a line for the state it is in and one whenever that has
+  changed. A state that was soon over can be skipped: each line has all that is known by then. To see it again after a
   lost connection, send the same line again: nothing is started twice. Once its deadline has passed, do that before
   going another way: only an answer given after the deadline says for sure whether the transaction can still go out. A
   line with `error` and no `state` is no such answer. At most 16 channels and 16 mixes can be open at once. All their
@@ -492,8 +493,9 @@ vortexd --socket <path> --wallet <file> where node lnd
   With an older file it can end as `failed` although its last transaction went out, or mix what is left where it was
   then. `vortex-ng balance` shows the mixdepth that its coins are in, and a new mix can start there.
 - If the log says that a transaction was given up but is in a block now, the chain has changed that deep. The daemon
-  leaves the channel alone and tells nobody that it is over. If LND still has the channel (the same two commands), stop
-  the daemon and set `given_up` to `false` in the request's file: it goes on from there.
+  leaves the channel alone and tells nobody that it is over. Stop the daemon first: while it runs, it can still let go
+  of the channel. If LND has the channel then (the same two commands), set `given_up` to `false` in the request's file
+  and start the daemon: it goes on from there.
 - **While a request is open, start it only with the LND node that the request began with.** The request's file says
   which that is, by a hash. With another node the daemon still follows the transaction, but it cannot let go of the
   channel. So it tells neither `failed` nor `conflicted` for that request, and its log says why.

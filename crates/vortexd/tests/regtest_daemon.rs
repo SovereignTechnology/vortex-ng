@@ -139,6 +139,8 @@ struct Orders {
     before_test: Option<Act>,
     /// The node says that it is still reading blocks.
     behind: bool,
+    /// The methods that were called since the last [`Proxy::looked`].
+    calls: Vec<String>,
 }
 
 /// Stands between the daemon and its Bitcoin node.
@@ -170,7 +172,11 @@ impl Proxy {
         let mut requests = BufReader::new(client.try_clone().unwrap());
         while let Some((head, body)) = message(&mut requests) {
             let call: Value = serde_json::from_slice(&body).unwrap();
-            let hold = orders.lock().unwrap().hold;
+            let hold = {
+                let mut orders = orders.lock().unwrap();
+                orders.calls.push(call["method"].to_string());
+                orders.hold
+            };
             if hold.is_some_and(|method| call["method"] == method) {
                 let _ = tell.send(());
                 // Until the daemon is gone.
@@ -212,6 +218,24 @@ impl Proxy {
 
     fn behind(&self, is: bool) {
         self.orders.lock().unwrap().behind = is;
+    }
+
+    /// Do `act`, after which the daemon has blocks to read, and wait until it has done what follows from them: its next
+    /// look at the chain has begun. After the last block that it reads, a look asks for the tip once more.
+    fn looked<T>(&self, act: impl FnOnce() -> T) -> T {
+        self.orders.lock().unwrap().calls.clear();
+        let done = act();
+        for _ in 0..1200 {
+            let calls = self.orders.lock().unwrap().calls.clone();
+            let read = calls.iter().rposition(|method| method == "\"getblock\"");
+            let since = calls.iter().skip(read.unwrap_or(calls.len()));
+            let tips = since.filter(|method| *method == "\"getblockchaininfo\"");
+            if tips.count() >= 2 {
+                return done;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        panic!("the daemon has not looked at the chain for two minutes");
     }
 
     /// Wait until a call is held back.
@@ -821,9 +845,8 @@ fn scenario(env: &[String], relay_url: &str) {
     let mut answers = daemon.ask_again(&asked);
     assert_eq!(funding_tx(&answers.until("broadcast")), tx);
     sent(&tx);
-    mine(1);
-    // It has looked, and as with a conflict, one block is not enough.
-    std::thread::sleep(Duration::from_secs(15));
+    proxy.looked(|| mine(1));
+    // As with a conflict, one block is not enough.
     let entry: Value = serde_json::from_slice(&std::fs::read(journal(&asked)).unwrap()).unwrap();
     assert_eq!(entry["state"], "broadcast");
     mine(1);
@@ -846,12 +869,11 @@ fn scenario(env: &[String], relay_url: &str) {
     });
     rpc.broadcast(&other).unwrap();
     mine(1);
-    let running = daemon.start();
+    let running = proxy.looked(|| daemon.start());
     let mut answers = daemon.ask_again(&asked);
     let line = answers.until("broadcast");
     let point = line["funding_outpoint"].as_str().unwrap().to_string();
-    // It has looked, and one block is not enough to give the channel up.
-    std::thread::sleep(Duration::from_secs(15));
+    // One block is not enough to give the channel up.
     assert_eq!(pending(), [point.as_str()]);
     mine(1);
     let line = answers.until("conflicted");
