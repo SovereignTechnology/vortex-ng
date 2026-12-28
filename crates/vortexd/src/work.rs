@@ -48,8 +48,8 @@ pub(crate) struct Manner {
     pub(crate) avoid_used: bool,
 }
 
-/// The round that opens the channel `intent` asks for.
-pub(crate) fn plan(intent: &OpenIntent, manner: &Manner, wallet: &Path) -> Plan {
+/// The round that opens the channel `intent` asks for, while the other requests are where `journal` has them.
+pub(crate) fn plan(intent: &OpenIntent, manner: &Manner, wallet: &Path, journal: &Journal) -> Plan {
     Plan {
         wallet: wallet.to_owned(),
         pit: funding_pit(intent.kind),
@@ -74,6 +74,9 @@ pub(crate) fn plan(intent: &OpenIntent, manner: &Manner, wallet: &Path) -> Plan 
             kind: intent.kind,
         }),
         spends: None,
+        // They are held for as long as this daemon runs, but only if `<wallet>.claims` can be written. No round but this
+        // one can add to them before it is over.
+        leave: journal.sent().iter().flat_map(coins_of).collect(),
         broadcast_by: Some(intent.broadcast_by()),
     }
 }
@@ -256,7 +259,7 @@ fn one_round(
         journal,
         id,
     };
-    let plan = plan(&entry.intent, manner, wallet);
+    let plan = plan(&entry.intent, manner, wallet, journal);
     coinjoin(&plan, session.file(), chain, &running)
         .map(|_| ())
         .map_err(text)
@@ -574,11 +577,14 @@ impl<'a> Follower<'a> {
         };
         // Whoever asked says how deep a transaction has to be for no other to take its place. That goes for both.
         let deep = entry.intent.conflict_confirmations;
+        let taken = |by: Txid, confirmations: u32| {
+            format!(
+                "{by} spends one of the funding transaction's inputs, {confirmations} confirmation(s) deep"
+            )
+        };
         match scan.look(nodes) {
             Ok(Fate::Conflict { by, confirmations }) if confirmations >= deep => {
-                let why = format!(
-                    "{by} spends one of the funding transaction's inputs, {confirmations} confirmation(s) deep"
-                );
+                let why = taken(by, confirmations);
                 // First the disk, then the channel. If the daemon stopped in between and the conflict left the chain,
                 // the next start would send the transaction for a channel that is gone.
                 if !entry.given_up {
@@ -591,8 +597,9 @@ impl<'a> Follower<'a> {
                 // more, right before the channel goes.
                 has_channel(entry, funding, nodes)?;
                 match scan.look(nodes) {
-                    Ok(Fate::Conflict { confirmations, .. }) if confirmations >= deep => {
-                        self.give_up(entry, funding, &why, nodes)
+                    // It may be another one by now.
+                    Ok(Fate::Conflict { by, confirmations }) if confirmations >= deep => {
+                        self.give_up(entry, funding, &taken(by, confirmations), nodes)
                     }
                     Ok(_) => Err(format!(
                         "{why}, until the chain changed: the channel stays for now"
@@ -729,8 +736,9 @@ mod tests {
         waits: Cell<Option<bool>>,
         /// Which LND node that is.
         lnd: Cell<&'static str>,
-        /// So many blocks leave the chain while it is asked that.
+        /// So many blocks leave the chain while it is asked that, and then these come.
         leave: Cell<usize>,
+        come: RefCell<Vec<Vec<Transaction>>>,
         did: RefCell<Vec<&'static str>>,
     }
 
@@ -744,6 +752,7 @@ mod tests {
                 waits: Cell::new(Some(true)),
                 lnd: Cell::new("A"),
                 leave: Cell::new(0),
+                come: RefCell::new(Vec::new()),
                 did: RefCell::new(Vec::new()),
             }
         }
@@ -788,6 +797,9 @@ mod tests {
         }
         fn lnd(&self) -> Result<String, String> {
             self.chain.reorg(self.leave.take());
+            for block in self.come.take() {
+                self.chain.mine(block);
+            }
             Ok(self.lnd.get().into())
         }
         fn abandon_waiting(&self, _: OutPoint) -> Result<bool, String> {
@@ -1577,14 +1589,18 @@ mod tests {
         nodes.leave.set(3);
         assert_eq!(look(), (State::Broadcast, vec![]));
         assert_eq!(held(&wallet), spent());
-        for block in [vec![conflict.clone()], vec![], vec![]] {
+        for block in [vec![conflict], vec![], vec![]] {
             nodes.chain.mine(block);
         }
+        // Another one is in its place when the LND node has answered: that is the one to name.
+        let other = crate::scan::tests::tx(&[1, 8], 1);
+        nodes.leave.set(3);
+        *nodes.come.borrow_mut() = vec![vec![other.clone()], vec![], vec![], vec![]];
         assert_eq!(look(), (State::Conflicted, vec!["abandoned"]));
         let line = told(&journal, &intent().id).0;
         let reason = line["reason"].as_str().unwrap();
-        assert!(reason.contains("3 confirmation(s) deep"), "{reason}");
-        assert!(reason.contains(&conflict.compute_txid().to_string()));
+        assert!(reason.contains("4 confirmation(s) deep"), "{reason}");
+        assert!(reason.contains(&other.compute_txid().to_string()));
         // What the conflict left of its coins can go into the next round at once, even if the keeper was slower.
         assert!(held(&wallet).is_empty());
         keeper.hold(&sent);
@@ -1594,10 +1610,15 @@ mod tests {
 
     #[test]
     fn a_rounds_time_ends_before_the_deadline_and_its_cost_is_the_requests() {
-        let intent = intent();
-        let plan = plan(&intent, &manner(), Path::new("w.json"));
+        let wallet = wallet("plan");
+        let journal = stopped_after(&wallet, &all(&ours()));
+        let intent = other('2');
+        let plan = plan(&intent, &manner(), &wallet, &journal);
         assert!(plan.check().is_ok());
-        assert_eq!(plan.wallet, Path::new("w.json"));
+        assert_eq!(plan.wallet, wallet);
+        // The transaction of another request may be out: this round takes none of its coins, whoever holds them.
+        assert!(held(&wallet).is_empty());
+        assert_eq!(HashSet::from_iter(plan.leave), spent());
         assert_eq!((plan.pit, plan.amount), (Pit::Tr0, Some(2_000_000)));
         assert_eq!((plan.mixdepth, plan.min_confirmations), (4, 1));
         assert_eq!(plan.max_cost, Some(6_000));
@@ -1616,5 +1637,6 @@ mod tests {
         assert_eq!((open.peer, open.capacity_sat), (intent.peer, 2_000_000));
         assert_eq!(open.peer_address.as_deref(), Some("node.example:9735"));
         assert_eq!((open.announce, open.kind), (false, intent.kind));
+        done(&wallet);
     }
 }

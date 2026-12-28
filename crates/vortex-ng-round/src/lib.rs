@@ -137,6 +137,9 @@ pub struct Plan {
     pub pays: Pays,
     /// A coin the round must spend, or not run: the one the round before it in a mix paid.
     pub spends: Option<OutPoint>,
+    /// Coins of the wallet that the round leaves alone even if no command holds them: those of a transaction that may
+    /// be out, say, which only the program that runs the round knows of.
+    pub leave: Vec<OutPoint>,
     /// The Unix second after which the round broadcasts nothing. It does not start with less than a round's time left
     /// before it. The clock is looked at right before the call that sends the transaction, and that call may take a
     /// minute: a deadline that others go by has to be later by that much. Before [`Stage::Broadcasting`] nothing is
@@ -292,6 +295,7 @@ mod tests {
             source: Source::Wallet,
             pays: Pays::Wallet,
             spends: None,
+            leave: Vec::new(),
             broadcast_by: None,
         }
     }

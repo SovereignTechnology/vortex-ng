@@ -81,9 +81,11 @@ one in another way. A transaction that went out after bipnip was told "not yet" 
   it comes to that, and the chain can change before it is back. Nothing keeps the transaction from confirming then, and
   whoever asked has it too. So the channel stays, if it is still there, the request stays at `broadcast`, its coins are
   held, and the log says why, until a conflict is deep enough again. If the transaction itself is in a block by then,
-  the log asks for a person: only LND can say whether the channel is still there. The chain is looked at once more when
-  LND has answered, right before the channel goes. No look can rule out a change in the moment after it: that is part of
-  the risk that `conflict_confirmations` is chosen for.
+  the log asks for a person: only LND can say whether the channel is still there. If it is not, that person ends the
+  request, and the README says how: no state of the contract tells of a channel that is lost, and the daemon does not
+  tell `conflicted` for it by itself. The chain is looked at once more when LND has answered, right before the channel
+  goes. No look can rule out a change in the moment after it: that is part of the risk that `conflict_confirmations` is
+  chosen for.
 - **The owner's limits come first**: the largest channel, the most a round may cost and the number of channels in any 24
   hours are options without a default. A request over one of them is refused. One that still waits when the daemon is
   started again with lower ones is looked at once more: if its channel or its fee is too large now, or the number a day
@@ -93,7 +95,8 @@ one in another way. A transaction that went out after bipnip was told "not yet" 
   unspent to it, and a round that spent it would take the other request's channel away. The daemon holds these coins in
   `<wallet>.claims` for ten minutes at a time, from when the transaction is written down, renewed whether or not a node
   answers. It takes the holds anew before every round, the first after a restart included. If it cannot, the round does
-  not start.
+  not start. The round is told of these coins as well, and leaves them alone even if a hold has run out by the time it
+  chooses its own.
 - **The socket is for its owner**: mode 600, in a directory nobody else can enter, and the other end must run as the
   same user. A request's fields are all required and none may be unknown.
 - **Mainnet is refused**, as everywhere in vortex-ng.

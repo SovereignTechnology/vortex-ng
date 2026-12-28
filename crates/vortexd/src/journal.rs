@@ -837,6 +837,16 @@ pub(crate) mod tests {
         let mut given_up = sent.clone();
         given_up["given_up"] = true.into();
         lose(&given_up, |v| v["state"] = "confirmed".into());
+        // The README has a person write this if the channel of such a transaction is lost: the request is over then.
+        given_up["state"] = "conflicted".into();
+        given_up["reason"] = "the channel is lost".into();
+        std::fs::write(&path, given_up.to_string()).unwrap();
+        let journal = Journal::open(&wallet).unwrap();
+        let (line, more) = told(&journal, &intent().id);
+        assert_eq!(line["state"], "conflicted");
+        assert_eq!(line["reason"], "the channel is lost");
+        assert!(!more && journal.sent().is_empty() && journal.to_follow().is_empty());
+        drop(journal);
         for change in [
             |v: &mut Value| v["round"] = Value::Null,
             |v: &mut Value| v["round"]["tx"] = Value::Null,

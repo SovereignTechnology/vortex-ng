@@ -1,5 +1,6 @@
 //! One CoinJoin as the taker, and what keeps its coins and its channel safe.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -57,6 +58,14 @@ fn time_left(by: Option<u64>, wait: u32, now_unix: u64) -> Result<(), Failure> {
         ));
     }
     Ok(())
+}
+
+/// The coins that a round as `plan` says must not spend: those that another command on the wallet holds (a maker's round,
+/// a joinstr pool), and those that the program which runs it wants left alone.
+fn not_to_spend(claims: &Claims, plan: &Plan) -> Result<HashSet<OutPoint>, String> {
+    let mut held = claims.held_by_others()?;
+    held.extend(&plan.leave);
+    Ok(held)
 }
 
 /// Whether a round may broadcast nothing any more at `now_unix`: its coins are held for it until `held_until`, and the
@@ -568,9 +577,9 @@ pub fn coinjoin(
             }
         },
     };
-    // Coins another command on this wallet holds (a maker's round, a joinstr pool) are not ours to spend. Nor are those
-    // that a transaction in no block yet spends (`choose_unspent`): they would only end the round further down.
-    let mut held = claims.held_by_others().map_err(failed)?;
+    // A coin that a transaction in no block yet spends goes in there too, once it is chosen (`choose_unspent`): it would
+    // only end the round further down.
+    let mut held = not_to_spend(&claims, plan).map_err(failed)?;
     // A sweep's coins: all of the mixdepth it may spend. The amount the offers are chosen for is what is left
     // after the most the makers may charge and the mining fee estimate; the round itself pays that or less.
     let to_sweep = if sweep {
@@ -1164,10 +1173,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_round_takes_nothing_from_a_node_on_another_network() {
+    /// A sweep of a wallet in a new directory, which is to be removed.
+    fn sweep(name: &str) -> (PathBuf, Plan) {
         let dir = std::env::temp_dir().join(format!(
-            "vortex-ng-other-network-{:016x}",
+            "vortex-ng-{name}-{:016x}",
             vortex_ng_core::tx::random_u64()
         ));
         std::fs::create_dir(&dir).unwrap();
@@ -1189,8 +1198,33 @@ mod tests {
             source: Source::Wallet,
             pays: Pays::Wallet,
             spends: None,
+            leave: Vec::new(),
             broadcast_by: None,
         };
+        (dir, plan)
+    }
+
+    #[test]
+    fn a_round_leaves_alone_what_others_hold_and_what_its_program_says() {
+        let coin = |byte: u8| OutPoint {
+            txid: Txid::from_byte_array([byte; 32]),
+            vout: 0,
+        };
+        let (dir, mut plan) = sweep("leaves");
+        plan.leave = vec![coin(2)];
+        let [other, own] = [(); 2].map(|()| Claims::open(&plan.wallet).unwrap());
+        let until = unix_now() + 600;
+        assert!(other.hold_until(&[coin(1)], until).unwrap());
+        assert!(own.hold_until(&[coin(3)], until).unwrap());
+        // Nobody holds the second one. The third is the round's own.
+        let left = not_to_spend(&own, &plan).unwrap();
+        assert_eq!(left, HashSet::from([coin(1), coin(2)]));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_round_takes_nothing_from_a_node_on_another_network() {
+        let (dir, plan) = sweep("other-network");
         let file = WalletFile::generate(Network::Signet, 12, 0).unwrap();
         let node = RestartingNode::start(0, false);
         let chain = node.mix_node(Duration::from_secs(20)).chain;
