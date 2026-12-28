@@ -593,19 +593,22 @@ impl<'a> Follower<'a> {
                         entry.reason = Some(why.clone());
                     })?;
                 }
-                // The LND node can take its time to answer, and the chain can change meanwhile: it is looked at once
-                // more, right before the channel goes.
-                has_channel(entry, funding, nodes)?;
-                match scan.look(nodes) {
+                // The LND node can take its time to answer, and the chain can change meanwhile.
+                let mut still = |but: &str| match scan.look(nodes) {
                     // It may be another one by now.
                     Ok(Fate::Conflict { by, confirmations }) if confirmations >= deep => {
-                        self.give_up(entry, funding, &taken(by, confirmations), nodes)
+                        Ok(taken(by, confirmations))
                     }
-                    Ok(_) => Err(format!(
-                        "{why}, until the chain changed: the channel stays for now"
-                    )),
+                    Ok(_) => Err(format!("{why}, until the chain changed: {but}")),
                     Err(e) => Err(node(&e)),
-                }
+                };
+                has_channel(entry, funding, nodes)?;
+                still("the channel stays for now")?;
+                // First the channel, then the word: whoever asked may open another one as soon as it is given.
+                let_go(funding, nodes)?;
+                // The channel does not wait any more once its transaction has confirmed, either.
+                let why = still("nobody is told that it is over for now")?;
+                self.given_up(entry, &why)
             }
             // The node may have let go of the channel by now, so the transaction is not sent. But whoever asked has it
             // too, and nothing keeps it from confirming any more: a channel that is still there stays, and nobody is
@@ -640,18 +643,9 @@ impl<'a> Follower<'a> {
         }
     }
 
-    /// `entry`'s transaction is given up because of `why`, which still holds, and the disk says so: let go of its
-    /// channel, `funding`, on the node that has it ([`has_channel`]), and tell.
-    fn give_up(
-        &self,
-        entry: &Entry,
-        funding: OutPoint,
-        why: &str,
-        nodes: &impl Nodes,
-    ) -> Result<(), String> {
+    /// `entry`'s transaction is given up because of `why`, which still holds, and its channel is gone: tell.
+    fn given_up(&self, entry: &Entry, why: &str) -> Result<(), String> {
         let id = &entry.intent.id;
-        // First the channel, then the word: whoever asked may open another one as soon as it is given.
-        let_go(funding, nodes)?;
         let over = |entry: &mut Entry| {
             entry.state = State::Conflicted;
             entry.reason = Some(why.into());
@@ -736,8 +730,10 @@ mod tests {
         waits: Cell<Option<bool>>,
         /// Which LND node that is.
         lnd: Cell<&'static str>,
-        /// So many blocks leave the chain while it is asked that, and then these come.
+        /// So many blocks leave the chain while it is asked that, or, if `late`, to let go of the channel, and then these
+        /// come.
         leave: Cell<usize>,
+        late: Cell<bool>,
         come: RefCell<Vec<Vec<Transaction>>>,
         did: RefCell<Vec<&'static str>>,
     }
@@ -752,12 +748,19 @@ mod tests {
                 waits: Cell::new(Some(true)),
                 lnd: Cell::new("A"),
                 leave: Cell::new(0),
+                late: Cell::new(false),
                 come: RefCell::new(Vec::new()),
                 did: RefCell::new(Vec::new()),
             }
         }
         fn did(&self) -> Vec<&'static str> {
             std::mem::take(&mut *self.did.borrow_mut())
+        }
+        fn change_chain(&self) {
+            self.chain.reorg(self.leave.take());
+            for block in self.come.take() {
+                self.chain.mine(block);
+            }
         }
     }
 
@@ -796,14 +799,16 @@ mod tests {
             Ok(tx.compute_txid())
         }
         fn lnd(&self) -> Result<String, String> {
-            self.chain.reorg(self.leave.take());
-            for block in self.come.take() {
-                self.chain.mine(block);
+            if !self.late.get() {
+                self.change_chain();
             }
             Ok(self.lnd.get().into())
         }
         fn abandon_waiting(&self, _: OutPoint) -> Result<bool, String> {
             let waits = self.waits.get().ok_or("connection refused")?;
+            if self.late.get() {
+                self.change_chain();
+            }
             if waits {
                 self.did.borrow_mut().push("abandoned");
                 self.waits.set(Some(false));
@@ -1557,6 +1562,45 @@ mod tests {
         assert_eq!(fate.unwrap(), Fate::Confirmed { confirmations: 1 });
         // A chain that is shorter than that is read from its first block.
         assert_eq!(round_at(3).from_height, 0);
+    }
+
+    #[test]
+    fn a_conflict_that_is_gone_once_the_channel_is_is_told_to_nobody() {
+        // LND does not have the channel among those that wait: its transaction confirmed, or it was let go before. Or
+        // LND lets go of it now.
+        for (waits, did) in [(false, vec![]), (true, vec!["abandoned"])] {
+            let wallet = wallet("late");
+            let tx = ours();
+            let journal = stopped_after(&wallet, &all(&tx));
+            let claims = Claims::open(&wallet).unwrap();
+            Keeper::new(&journal, &claims).hold(&journal.sent());
+            let mut follower = Follower::new(&journal, &wallet, &claims);
+            let nodes = Fake::new();
+            nodes.waits.set(Some(waits));
+            let mut look = || {
+                follower.look(&journal.to_follow(), &nodes, ASKED);
+                (state(&journal), nodes.did())
+            };
+            let conflict = vec![crate::scan::tests::tx(&[2, 9], 1)];
+            for block in [conflict.clone(), vec![], vec![]] {
+                nodes.chain.mine(block);
+            }
+            nodes.late.set(true);
+            nodes.leave.set(3);
+            *nodes.come.borrow_mut() = vec![vec![tx], vec![], vec![], vec![]];
+            assert_eq!(look(), (State::Broadcast, did));
+            assert!(journal.get(&intent().id).unwrap().given_up);
+            // Nor later, while that stays so. Its coins are still held.
+            assert_eq!(look(), (State::Broadcast, vec![]));
+            assert_eq!(held(&wallet), spent());
+            nodes.chain.reorg(4);
+            for block in [conflict, vec![], vec![], vec![], vec![]] {
+                nodes.chain.mine(block);
+            }
+            let (state, _) = look();
+            assert_eq!(state, State::Conflicted);
+            done(&wallet);
+        }
     }
 
     #[test]

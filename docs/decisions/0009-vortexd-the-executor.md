@@ -84,8 +84,9 @@ one in another way. A transaction that went out after bipnip was told "not yet" 
   the log asks for a person: only LND can say whether the channel is still there. If it is not, that person ends the
   request, and the README says how: no state of the contract tells of a channel that is lost, and the daemon does not
   tell `conflicted` for it by itself. The chain is looked at once more when LND has answered, right before the channel
-  goes. No look can rule out a change in the moment after it: that is part of the risk that `conflict_confirmations` is
-  chosen for.
+  goes, and again when it is gone, right before `conflicted` is told: a channel whose transaction has confirmed does not
+  wait at LND any more, either. No look can rule out a change in the moment after it: that is part of the risk that
+  `conflict_confirmations` is chosen for.
 - **The owner's limits come first**: the largest channel, the most a round may cost and the number of channels in any 24
   hours are options without a default. A request over one of them is refused. One that still waits when the daemon is
   started again with lower ones is looked at once more: if its channel or its fee is too large now, or the number a day
@@ -135,9 +136,11 @@ Five things the contract left open are settled here, and bipnip's copy is to say
   killed there, or the LND node is away when the round lets go of it, the request has `failed`, and LND keeps that open
   until it restarts or loses the peer. It holds no coins.
 - What is `confirmed` or `conflicted` stays so. If the chain changes deeper than `conflict_confirmations` after that, a
-  channel that was let go does not come back, and nobody sends a transaction again: whoever asks picks the number for
-  what that would cost. A change that reaches more than a hundred blocks below the round's start can hide a conflict from
-  the daemon. The request then stays at `broadcast`, and the log says that the node does not take its transaction.
+  channel that was let go does not come back, and the daemon does not send a transaction again. It cannot take back the
+  copies that are out, though: it gave one to whoever asked, and any node that saw the transaction has one. Whoever
+  asked must not send it after `conflicted`, and picks the number for what it would cost if somebody did. A change that
+  reaches more than a hundred blocks below the round's start can hide a conflict from the daemon. The request then stays
+  at `broadcast`, and the log says that the node does not take its transaction.
 - The peer is not told that a channel was let go. One that had signed keeps its side pending for up to 2016 blocks if it
   runs LND, and by default takes no other open from the same node meanwhile. One that had only accepted the open may
   refuse another for about ten minutes.
