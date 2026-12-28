@@ -5714,6 +5714,7 @@ version = "0.0.1"
 dependencies = [
  "arti-client",
  "tokio",
+ "tokio-happy-eyeballs",
  "tokio-rustls",
  "tor-rtcompat",
  "vortex-ng-core",
@@ -5829,11 +5830,13 @@ dependencies = [
 name = "vortex-ng-nostr"
 version = "0.0.1"
 dependencies = [
+ "async-wsocket",
  "futures",
  "nostr",
  "nostr-sdk",
  "serde_json",
  "tokio",
+ "tokio-tungstenite",
  "vortex-ng-channel",
  "vortex-ng-core",
 ]

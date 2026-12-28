@@ -5,7 +5,7 @@ use std::path::Path;
 
 use vortex_ng_core::bitcoin::Network;
 use vortex_ng_ln::lnd::Lnd;
-use vortex_ng_round::lnd::pit_of;
+use vortex_ng_round::lnd::{on_network, pit_of};
 
 use crate::Failure;
 use crate::args::Args;
@@ -28,14 +28,7 @@ pub(crate) fn connect(args: &Args, network: Network) -> Result<Lnd, Failure> {
         Path::new(required("lnd-macaroon")?),
     )
     .map_err(failed)?;
-    let on = lnd.network().map_err(failed)?;
-    if on != network_name(network) {
-        return Err(failed(format!(
-            "the LND node is on {on}, not {}",
-            network_name(network)
-        )));
-    }
-    Ok(lnd)
+    on_network(lnd, network)
 }
 
 /// `vortex-ng lnd-coins`: the node's confirmed coins, with the ones a channel close paid it marked by the

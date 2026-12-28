@@ -10,7 +10,6 @@ use std::sync::Arc;
 use futures::StreamExt;
 use nostr_sdk::prelude::{
     Client, ClientNotification, Event, EventBuilder, EventId, Filter, FinalizeEvent, Keys, Kind,
-    MockRelay,
 };
 use vortex_ng_chain::Utxo;
 use vortex_ng_core::bitcoin::block::{Header, Version as BlockVersion};
@@ -22,12 +21,16 @@ use vortex_ng_core::bitcoin::{
     Amount, Block, CompactTarget, Network, OutPoint, ScriptBuf, Sequence, TxIn, TxMerkleNode,
     TxOut, Txid, Witness, absolute,
 };
+use vortex_ng_core::bond::BondProof;
 use vortex_ng_core::line::sign_line;
 use vortex_ng_core::offer::Pit;
 use vortex_ng_core::protocol::NOSTR_HOSTID;
 use vortex_ng_maker::MakerConfig;
 use vortex_ng_nostr::client::NickClient;
+use vortex_ng_nostr::event::public_event;
 use vortex_ng_nostr::keys::NickKeys;
+use vortex_ng_nostr::private::wrap_line;
+use vortex_ng_nostr::testing::mock_relay;
 use vortex_ng_nostr::{KIND_OFFER, KIND_PUBLIC};
 use vortex_ng_taker::{MAX_PUBKEY_CANDIDATES, podle_for};
 use vortex_ng_wallet::{PitWallet, Seed};
@@ -60,7 +63,20 @@ fn funded(
     who: &str,
     value: u64,
     bond: Option<u64>,
-    salt: u8,
+    nth: u8,
+    utxos: &mut HashMap<OutPoint, Utxo>,
+) -> PitWallet {
+    funded_with(pit, who, &[value], bond, nth, utxos)
+}
+
+/// [`funded`], with a UTXO of each of `values`. A maker does not show a UTXO of an open round to another
+/// taker, and nothing spends or confirms here, so it needs one for every taker it is to serve.
+fn funded_with(
+    pit: Pit,
+    who: &str,
+    values: &[u64],
+    bond: Option<u64>,
+    nth: u8,
     utxos: &mut HashMap<OutPoint, Utxo>,
 ) -> PitWallet {
     let mut wallet = PitWallet::new(
@@ -74,15 +90,16 @@ fn funded(
         lock_time: absolute::LockTime::ZERO,
         input: vec![TxIn {
             previous_output: OutPoint {
-                txid: Txid::from_byte_array([salt; 32]),
+                txid: Txid::from_byte_array([nth; 32]),
                 vout: 0,
             },
             script_sig: ScriptBuf::new(),
             sequence: Sequence::MAX,
             witness: Witness::new(),
         }],
-        output: [(value, address.script_pubkey())]
-            .into_iter()
+        output: values
+            .iter()
+            .map(|value| (*value, address.script_pubkey()))
             .chain(bond.map(|b| (b, wallet.bond_address(120).unwrap().script_pubkey())))
             .map(|(v, spk)| TxOut {
                 value: Amount::from_sat(v),
@@ -98,7 +115,7 @@ fn funded(
             merkle_root: TxMerkleNode::all_zeros(),
             time: genesis.header.time + 600,
             bits: CompactTarget::from_consensus(0x207f_ffff),
-            nonce: u32::from(salt),
+            nonce: u32::from(nth),
         },
         txdata: vec![funding.clone()],
     };
@@ -125,7 +142,7 @@ fn funded(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_whole_coinjoin_over_a_nostr_relay() {
-    let relay = MockRelay::run().await.unwrap();
+    let relay = mock_relay().await;
     let url = relay.url().await.to_string();
     let pit = Pit::Tr0;
     let mut utxos = HashMap::new();
@@ -982,7 +999,7 @@ async fn one_maker_on_three_channels_serves_a_taker_on_each() {
     use vortex_ng_onion::testing::TestDirectory;
     use vortex_ng_onion::{OnionChannel, OnionConfig};
 
-    let relay = MockRelay::run().await.unwrap();
+    let relay = mock_relay().await;
     let url = relay.url().await.to_string();
     let directory = TestDirectory::start("regtest", None).await;
     let irc = TestIrc::start(Some("TestNet")).await;
@@ -1001,10 +1018,10 @@ async fn one_maker_on_three_channels_serves_a_taker_on_each() {
     };
     let pit = Pit::Sw0;
     let mut utxos = HashMap::new();
-    let maker_wallet = funded(
+    let maker_wallet = funded_with(
         pit,
         "three-maker",
-        2_000_000,
+        &[500_000; 3],
         Some(1_000_000),
         70,
         &mut utxos,
@@ -1411,10 +1428,89 @@ async fn coinjoin_over_direct_connections(late: bool) {
     }
 }
 
+/// Somebody who reads only on a relay that takes connections and never says a word asks a maker for its offers. The
+/// next to ask is answered all the same, long before that relay has had its time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_maker_answers_others_while_one_askers_relay_is_silent() {
+    let relay = mock_relay().await;
+    let url = relay.url().await.to_string();
+    let mut utxos = HashMap::new();
+    let wallet = funded(Pit::Sw0, "beset", 500_000, None, 130, &mut utxos);
+    let chain = SharedChain(Arc::new(utxos));
+    let connect = || {
+        NickClient::connect(
+            NickKeys::generate(),
+            "regtest",
+            std::slice::from_ref(&url),
+            None,
+            CONNECT_TIMEOUT,
+        )
+    };
+    let (mut maker_client, stranger, mut taker) = (
+        connect().await.unwrap(),
+        connect().await.unwrap(),
+        connect().await.unwrap(),
+    );
+    let maker_nick = maker_client.nick().to_string();
+    let maker = tokio::spawn(async move {
+        let offer = Offer::parse("sw0absoffer", "0 10000 10000000 100 500").unwrap();
+        let mut maker = Maker::new(MakerConfig::new(vec![offer]), wallet).unwrap();
+        let until = Instant::now() + Duration::from_secs(60);
+        run_maker(&mut maker, &mut maker_client, &chain, "regtest", until).await
+    });
+    // Its offer is out, so it listens.
+    taker.listen(true, false).await.unwrap();
+    let hear = async |taker: &mut NickClient, wanted: fn(&Incoming<_>) -> bool, within: u64| {
+        let until = Instant::now() + Duration::from_secs(within);
+        while let Some(left) = until.checked_duration_since(Instant::now()) {
+            match taker.receive(left).await {
+                Next::Message(message) if wanted(&message) => return true,
+                _ => {}
+            }
+        }
+        false
+    };
+    assert!(hear(&mut taker, |m| matches!(m, Incoming::Offers { .. }), 10).await);
+    let silent = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let reads_on = format!("ws://{}", silent.local_addr().unwrap());
+    let ask = public_event(
+        stranger.keys(),
+        "regtest",
+        "!orderbook",
+        &[&reads_on],
+        unix_now(),
+    )
+    .unwrap();
+    stranger.publish(&ask).await.unwrap();
+    let (_held, _) = tokio::time::timeout(Duration::from_secs(10), silent.accept())
+        .await
+        .expect("the maker answers the stranger")
+        .unwrap();
+    taker.ask_orderbook().await.unwrap();
+    // The silent relay has half a minute to take its line.
+    assert!(
+        hear(&mut taker, |m| matches!(m, Incoming::Private { .. }), 5).await,
+        "{maker_nick} did not answer in time"
+    );
+    maker.abort();
+}
+
 /// A third maker announces an offer and then never answers its `!fill`: a taker allowed to go on with two does.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_round_goes_on_without_a_maker_that_never_answers() {
-    let relay = MockRelay::run().await.unwrap();
+    round_without_the_third_maker(true).await;
+}
+
+/// The same with a third maker whose offer names only a relay that nobody can reach, so that no `!fill` gets there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_round_goes_on_without_a_maker_its_fill_cannot_reach() {
+    round_without_the_third_maker(false).await;
+}
+
+async fn round_without_the_third_maker(reachable: bool) {
+    let relay = mock_relay().await;
     let url = relay.url().await.to_string();
     let pit = Pit::Sw0;
     let mut utxos = HashMap::new();
@@ -1423,7 +1519,8 @@ async fn a_round_goes_on_without_a_maker_that_never_answers() {
         .collect();
     let mut taker_wallet = funded(pit, "left-taker", 600_000, None, 110, &mut utxos);
     let chain = SharedChain(Arc::new(utxos));
-    let until = Instant::now() + Duration::from_secs(24);
+    // Half a minute goes by before a `!fill` that cannot go is given up.
+    let until = Instant::now() + Duration::from_secs(if reachable { 24 } else { 75 });
     let mut handles = Vec::new();
     for (i, wallet) in maker_wallets.into_iter().enumerate() {
         let (chain, url) = (chain.clone(), url.clone());
@@ -1438,6 +1535,12 @@ async fn a_round_goes_on_without_a_maker_that_never_answers() {
             run_maker(&mut maker, &mut client, &chain, "regtest", until).await
         }));
     }
+    // Nobody listens there any more.
+    let closed = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let gone = format!("ws://{}", closed.local_addr().unwrap());
+    drop(closed);
+    let taker_keys = NickKeys::generate();
+    let taker_key = taker_keys.nostr().public_key();
     // Answers `!orderbook` like any maker, and nothing else.
     let mut silent = NickClient::connect(
         NickKeys::generate(),
@@ -1452,17 +1555,29 @@ async fn a_round_goes_on_without_a_maker_that_never_answers() {
     let quiet = tokio::spawn(async move {
         while Instant::now() < until {
             let next = silent.receive(Duration::from_millis(200)).await;
-            if let Next::Message(Incoming::Public {
-                nick,
-                commands,
-                route,
-            }) = next
-                && commands.iter().any(|c| matches!(c, Command::Orderbook))
-            {
-                let body = "2 10000 10000000 100 500";
-                let _ = silent
-                    .send_private(&route, &nick, "sw0absoffer", body)
-                    .await;
+            let Next::Message(Incoming::Public { nick, commands, .. }) = next else {
+                continue;
+            };
+            if commands.iter().any(|c| matches!(c, Command::Orderbook)) {
+                let line = sign_line(
+                    &Secp256k1::signing_only(),
+                    silent.keys().secret(),
+                    &nick,
+                    "sw0absoffer",
+                    "2 10000 10000000 100 500",
+                    NOSTR_HOSTID,
+                )
+                .unwrap();
+                let read_on = if reachable {
+                    silent.relays()
+                } else {
+                    std::slice::from_ref(&gone)
+                };
+                for wrap in
+                    wrap_line(silent.keys(), &taker_key, &line, read_on, unix_now()).unwrap()
+                {
+                    let _ = silent.publish(&wrap).await;
+                }
             }
         }
     });
@@ -1492,7 +1607,7 @@ async fn a_round_goes_on_without_a_maker_that_never_answers() {
     .allow_fewer_makers(2)
     .unwrap();
     let mut client = NickClient::connect(
-        NickKeys::generate(),
+        taker_keys,
         "regtest",
         std::slice::from_ref(&url),
         None,
@@ -1631,10 +1746,51 @@ fn a_line_of_thousands_of_commands_is_not_read() {
     assert_eq!(commands(&msg(answer)).len(), 2);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_line_of_several_commands_gets_one_answer() {
+    use vortex_ng_channel::testing::{MockRoute, Sent, mock_channel};
+    use vortex_ng_core::nick::NickIdentity;
+
+    let mut utxos = HashMap::new();
+    let wallet = funded(Pit::Tr0, "one-answer", 500_000, None, 60, &mut utxos);
+    let chain = SharedChain(Arc::new(utxos));
+    let offer = Offer::parse("tr0absoffer", "0 10000 10000000 100 500").unwrap();
+    let mut maker = Maker::new(MakerConfig::new(vec![offer]), wallet).unwrap();
+    let (mut channel, handle) = mock_channel("J5maker", true);
+    // No offer has this number, so each `!fill` alone is answered with an `!error`.
+    let fill = format!("7 1000000 {} P{}", "ab".repeat(32), "cd".repeat(32));
+    let more = format!("{fill}!fill {fill}!fill {fill}");
+    // What gets no answer does not count as the one that does.
+    let after_a_stray = format!("1!fill {fill}!fill {fill}");
+    let lines = [
+        ("a", "fill", &fill),
+        ("b", "fill", &more),
+        ("c", "cancel", &after_a_stray),
+    ];
+    for (route, command, body) in lines {
+        handle.deliver_private(&NickIdentity::generate(), "J5maker", command, body, route);
+    }
+    handle.close();
+    let until = Instant::now() + Duration::from_secs(30);
+    run_maker(&mut maker, &mut channel, &chain, "regtest", until)
+        .await
+        .unwrap();
+    let answers: Vec<(MockRoute, String)> = handle
+        .sent()
+        .into_iter()
+        .filter_map(|sent| match sent {
+            Sent::Private { route, command, .. } => Some((route, command)),
+            _ => None,
+        })
+        .collect();
+    let one = |route: &str| (MockRoute(route.into()), "error".to_string());
+    assert_eq!(answers, [one("a"), one("b"), one("c")]);
+}
+
 #[test]
 fn past_the_cap_a_channel_keeps_a_sample_of_who_answered() {
     let mut book: ChannelAnswers<u8> = ChannelAnswers::new();
-    let mut no_bonds = |_: &str, _: &str| false;
+    let mut no_bonds = |_: &str, _: &str| None;
     for i in 0..MAX_ANSWERING_NICKS {
         assert!(
             book.place(&format!("J5first{i}"), &0, i as u64, 0, None, &mut no_bonds)
@@ -1659,52 +1815,129 @@ fn past_the_cap_a_channel_keeps_a_sample_of_who_answered() {
     assert_eq!(book.answers.len(), MAX_ANSWERING_NICKS);
 }
 
+/// Bond number `n`, worth `value`.
+fn numbered_bond(n: usize, value: u64) -> VerifiedBond {
+    let outpoint = OutPoint {
+        txid: Txid::from_byte_array([7; 32]),
+        vout: n as u32,
+    };
+    VerifiedBond { outpoint, value }
+}
+
+/// A claim to bond number `n`, whose proof is just that number.
+fn claim(n: usize) -> Option<Claim> {
+    Some(Claim {
+        proof: n.to_string(),
+        bond: numbered_bond(n, 0).outpoint,
+    })
+}
+
 #[test]
 fn past_the_cap_a_real_bond_keeps_its_place_and_gets_one() {
     let mut book: ChannelAnswers<u8> = ChannelAnswers::new();
     let asked = std::cell::Cell::new(0usize);
-    let mut real = |maker: &str, _: &str| {
+    let mut real = |maker: &str, proof: &str| {
         asked.set(asked.get() + 1);
-        maker.starts_with("J5bond")
+        let real = maker.starts_with("J5bond");
+        real.then(|| numbered_bond(proof.parse().unwrap(), 1))
     };
-    // Every nick shows a proof; only the bonds' stand up.
+    // Every nick claims a bond; only two of the bonds are real.
     for i in 0..MAX_ANSWERING_NICKS {
         let nick = if i == 0 {
             "J5bond0".to_string()
         } else {
             format!("J5first{i}")
         };
-        let answer = book.place(&nick, &0, i as u64, 0, None, &mut real).unwrap();
-        answer.proof = Some("a proof".into());
+        assert!(
+            book.place(&nick, &0, i as u64, 0, claim(i), &mut real)
+                .is_some()
+        );
     }
     // Nothing is asked of the chain while there are places left.
     assert_eq!(asked.get(), 0);
     // Later nicks land inside the table and push others out, but never the bond.
-    for i in 0..5 * MAX_ANSWERING_NICKS as u64 {
-        book.place(
-            &format!("J5later{i}"),
-            &0,
-            0,
-            i * 7_919,
-            Some("a proof"),
-            &mut real,
-        );
+    for i in 0..5 * MAX_ANSWERING_NICKS {
+        let (nick, draw) = (format!("J5later{i}"), i as u64 * 7_919);
+        book.place(&nick, &0, 0, draw, claim(10_000 + i), &mut real);
     }
     assert!(book.answers.contains_key("J5bond0"));
     assert_eq!(book.answers.len(), MAX_ANSWERING_NICKS);
     // A draw past the table turns a newcomer away, unless its bond is real.
     let past = MAX_ANSWERING_NICKS as u64;
     assert!(
-        book.place("J5plain", &0, 0, past, Some("a proof"), &mut real)
+        book.place("J5plain", &0, 0, past, claim(20_000), &mut real)
             .is_none()
     );
     assert!(
-        book.place("J5bond1", &0, 0, past, Some("a proof"), &mut real)
+        book.place("J5bond1", &0, 0, past, claim(20_001), &mut real)
             .is_some()
     );
     assert!(book.answers.contains_key("J5bond0") && book.answers.contains_key("J5bond1"));
     // The proofs held when the places ran out, then one per newcomer.
     assert!(asked.get() > MAX_ANSWERING_NICKS);
+}
+
+#[test]
+fn a_bond_holds_one_place_however_many_nicks_show_it() {
+    let mut book: ChannelAnswers<u8> = ChannelAnswers::new();
+    let asked = std::cell::Cell::new(0usize);
+    let mut real = |_: &str, proof: &str| {
+        asked.set(asked.get() + 1);
+        Some(numbered_bond(proof.parse().unwrap(), 1))
+    };
+    for i in 0..MAX_ANSWERING_NICKS {
+        let nick = format!("J5same{i}");
+        assert!(book.place(&nick, &0, 0, 0, claim(1), &mut real).is_some());
+    }
+    // A maker with a bond of its own gets a place, and keeps it whatever comes after.
+    assert!(
+        book.place("J5other", &0, 0, 0, claim(2), &mut real)
+            .is_some()
+    );
+    for i in 0..5 * MAX_ANSWERING_NICKS {
+        let nick = format!("J5again{i}");
+        book.place(&nick, &0, 0, i as u64 * 7_919, claim(1), &mut real);
+    }
+    // A nick that claims it only once it has a place holds that place without it.
+    book.place("J5slow", &0, 0, 0, None, &mut real).unwrap();
+    let slow = book.placed("J5slow", claim(1), &mut real).unwrap();
+    assert!(slow.claim.is_some() && slow.bond.is_none());
+    assert!(book.answers.contains_key("J5other"));
+    let held = book.answers.values().filter(|a| a.bond.is_some()).count();
+    assert_eq!(held, 2);
+    assert_eq!(asked.get(), 2, "once per bond, not per nick");
+}
+
+#[test]
+fn when_every_place_is_held_by_a_bond_the_more_valuable_ones_stay() {
+    let mut book: ChannelAnswers<u8> = ChannelAnswers::new();
+    // Each bond is worth its number.
+    let mut real = |_: &str, proof: &str| {
+        let n = proof.parse().unwrap();
+        Some(numbered_bond(n, n as u64))
+    };
+    for i in 0..MAX_ANSWERING_NICKS {
+        let nick = format!("J5bond{}", 100 + i);
+        assert!(
+            book.place(&nick, &0, 0, 0, claim(100 + i), &mut real)
+                .is_some()
+        );
+    }
+    // Worth less than the least of them, or nothing: turned away, however lucky the draw.
+    assert!(
+        book.place("J5small", &0, 0, 0, claim(99), &mut real)
+            .is_none()
+    );
+    assert!(book.place("J5plain", &0, 0, 0, None, &mut real).is_none());
+    // Worth more: the least valuable goes, even if the draw is unlucky.
+    let unlucky = MAX_ANSWERING_NICKS as u64;
+    assert!(
+        book.place("J5large", &0, 0, unlucky, claim(50_000), &mut real)
+            .is_some()
+    );
+    assert!(!book.answers.contains_key("J5bond100"));
+    assert!(book.answers.contains_key("J5bond101"));
+    assert_eq!(book.answers.len(), MAX_ANSWERING_NICKS);
 }
 
 #[tokio::test]
@@ -1918,22 +2151,27 @@ async fn a_flood_of_nicks_does_not_push_out_a_real_bond() {
             "a",
         );
     }
+    // The gathering ends with the last line, however long a busy machine takes to check them all.
+    handle.close();
     let bonded = [early.nick().to_string(), late.nick().to_string()];
     let mut asked = 0usize;
     let book = fetch_orderbook_with_bonds(
         &mut channel,
         "regtest",
-        // Room to check every line's signatures in an unoptimised build.
-        Duration::from_secs(15),
+        Duration::from_secs(300),
         |_| Some(0),
         |maker, _proof, us| {
             asked += 1;
             assert_eq!(us, "J5taker");
-            bonded.iter().any(|nick| nick == maker)
+            let n = bonded.iter().position(|nick| nick == maker)?;
+            Some(numbered_bond(n, 1))
         },
     )
     .await
     .unwrap();
+    // It did: had its time run out instead, some of the flood would still be there to read.
+    let left = channel.receive(Duration::from_millis(100)).await;
+    assert!(matches!(left, Next::Timeout), "{left:?} was not read");
     for nick in &bonded {
         assert!(book.proofs.contains_key(nick), "{nick} kept its place");
     }
@@ -1945,6 +2183,51 @@ async fn a_flood_of_nicks_does_not_push_out_a_real_bond() {
         asked > MAX_ANSWERING_NICKS && asked <= MAX_BOND_LOOKUPS,
         "{asked}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_bond_shown_by_many_nicks_does_not_keep_out_another() {
+    use vortex_ng_channel::testing::mock_channel;
+    use vortex_ng_core::bitcoin::secp256k1::{Secp256k1, SecretKey};
+    use vortex_ng_core::bond::BondTemplate;
+    use vortex_ng_core::nick::NickIdentity;
+
+    let secp = Secp256k1::new();
+    let (mut channel, handle) = mock_channel("J5taker", false);
+    let answer = |maker: &NickIdentity, bond: u8| {
+        let key = SecretKey::from_slice(&[bond; 32]).unwrap();
+        let outpoint = numbered_bond(bond.into(), 1).outpoint;
+        let proof = BondTemplate::new(&secp, &key, outpoint, 1_893_456_000, 300)
+            .proof(&secp, "J5taker", maker.nick())
+            .to_base64()
+            .unwrap();
+        let line = format!("0 10000 100000000 0 500!tbond {proof}");
+        handle.deliver_private(maker, "J5taker", "sw0absoffer", &line, "a");
+    };
+    // As many nicks as there are places answer first, all with the same real bond, then a maker with its own.
+    for _ in 0..MAX_ANSWERING_NICKS {
+        answer(&NickIdentity::generate(), 1);
+    }
+    let late = NickIdentity::generate();
+    answer(&late, 2);
+    handle.close();
+    let mut asked = 0usize;
+    let book = fetch_orderbook_with_bonds(
+        &mut channel,
+        "regtest",
+        // The gathering ends with the last line, however long that takes in an unoptimised build.
+        Duration::from_secs(300),
+        |_| Some(0),
+        |_, proof, _| {
+            asked += 1;
+            let outpoint = BondProof::from_base64(proof).unwrap().outpoint;
+            Some(VerifiedBond { outpoint, value: 1 })
+        },
+    )
+    .await
+    .unwrap();
+    assert!(book.proofs.contains_key(late.nick()), "it got no place");
+    assert_eq!(asked, 2, "once per bond, not per nick");
 }
 
 /// A mock channel whose `!fill`s all wait until `parties` of them have been asked for: sent one after
@@ -2031,13 +2314,13 @@ async fn the_fills_of_a_round_go_out_together() {
         .collect();
     let chain = SharedChain(Arc::new(HashMap::new()));
     // Sent one at a time, the first waits for the other two, which never start.
-    tokio::time::timeout(
+    let unreached = tokio::time::timeout(
         Duration::from_secs(10),
         send_fills(&client, &peers, &chain, fills),
     )
     .await
-    .expect("every fill is asked for before any has gone")
-    .unwrap();
+    .expect("every fill is asked for before any has gone");
+    assert!(unreached.is_empty(), "{unreached:?}");
     let filled = handle
         .sent()
         .iter()
@@ -2239,7 +2522,7 @@ impl RoundSteps for Fills {
 async fn a_round_leaves_out_the_makers_it_is_told_to_avoid() {
     // Three bonded makers offer. One is avoided by its nick, another by its bond (as a maker with a new nick
     // would show the same bond); the round must go to the third, and report it with its bond.
-    let relay = MockRelay::run().await.unwrap();
+    let relay = mock_relay().await;
     let url = relay.url().await.to_string();
     let pit = Pit::Tr0;
     let mut utxos = HashMap::new();
@@ -2405,7 +2688,7 @@ async fn the_taker_signs_only_after_the_step_before_signing_has_passed() {
     // The step a channel's funding_signed waits in. First it fails: the round ends with nothing of the
     // taker's signed. Then, with a fresh commitment, it passes: it saw the whole unsigned transaction paying
     // the taker's output, before any signature of the taker's.
-    let relay = MockRelay::run().await.unwrap();
+    let relay = mock_relay().await;
     let url = relay.url().await.to_string();
     let pit = Pit::Tr0;
     let mut utxos = HashMap::new();

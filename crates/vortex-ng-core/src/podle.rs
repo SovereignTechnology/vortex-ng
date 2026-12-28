@@ -242,13 +242,14 @@ impl Podle {
     }
 
     /// Verify the proof against a `!fill` commitment for any index in `indices` (JMP-0001
-    /// "Verification" steps 1 and 2). The UTXO binding is [`Podle::check_binding`].
+    /// "Verification" steps 1 and 2), and say which index it is for. The UTXO binding is
+    /// [`Podle::check_binding`].
     pub fn verify<C: Signing + Verification>(
         &self,
         secp: &Secp256k1<C>,
         commitment: &[u8; 32],
         indices: &[u8],
-    ) -> Result<(), PodleError> {
+    ) -> Result<u8, PodleError> {
         if &self.commitment() != commitment {
             return Err(PodleError::CommitmentMismatch);
         }
@@ -286,7 +287,7 @@ impl Podle {
             transcript.extend_from_slice(&self.p.serialize());
             transcript.extend_from_slice(&self.p2.serialize());
             if sha256(&transcript) == self.e {
-                return Ok(());
+                return Ok(index);
             }
         }
         Err(PodleError::InvalidProof)
@@ -517,7 +518,10 @@ mod tests {
             assert_eq!(proof.s.to_lower_hex_string(), *s, "s for key {kb}");
             assert_eq!(proof.e.to_lower_hex_string(), *e, "e for key {kb}");
             assert_eq!(proof.commitment().to_lower_hex_string(), *commitment);
-            proof.verify(&secp, &proof.commitment(), &[*index]).unwrap();
+            assert_eq!(
+                proof.verify(&secp, &proof.commitment(), &[*index]),
+                Ok(*index)
+            );
         }
     }
 
@@ -552,6 +556,17 @@ mod tests {
     }
 
     #[test]
+    fn reduce_mod_n_borrows_from_the_next_byte() {
+        // n + 255 carries out of the last byte, so taking n away has to borrow from the byte before it.
+        let mut n_plus_255 = CURVE_ORDER;
+        n_plus_255[30] += 1;
+        n_plus_255[31] -= 1;
+        let mut want = [0u8; 32];
+        want[31] = 255;
+        assert_eq!(reduce_mod_n(n_plus_255), want);
+    }
+
+    #[test]
     fn generate_verify_round_trip_and_binding() {
         let secp = Secp256k1::new();
         let sk = key(1);
@@ -560,7 +575,10 @@ mod tests {
             let commitment = parse_commitment(&proof.commitment_string()).unwrap();
             let parsed = Podle::parse_revelation(&proof.revelation()).unwrap();
             assert_eq!(parsed, proof);
-            parsed.verify(&secp, &commitment, &DEFAULT_INDICES).unwrap();
+            assert_eq!(
+                parsed.verify(&secp, &commitment, &DEFAULT_INDICES),
+                Ok(index)
+            );
             let wpkh = bitcoin::ScriptBuf::new_p2wpkh(
                 &bitcoin::CompressedPublicKey(proof.p).wpubkey_hash(),
             );

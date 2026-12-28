@@ -14,9 +14,7 @@ use std::time::{Duration, Instant};
 
 use vortex_ng_chain::ChainLookup;
 pub use vortex_ng_channel::{Channel, ChannelError, Incoming, Next};
-use vortex_ng_core::bitcoin::secp256k1::Secp256k1;
 use vortex_ng_core::bitcoin::{OutPoint, Transaction, TxOut};
-use vortex_ng_core::bond::BondProof;
 use vortex_ng_core::command::{Command, ENCRYPTED, Outgoing, parse_plaintext};
 use vortex_ng_core::line::PrivMsg;
 use vortex_ng_core::offer::{Offer, Pit};
@@ -46,8 +44,8 @@ pub const MAX_KNOWN_PEERS: usize = 10_000;
 /// A taker asks again (`!orderbook`) at most this often while it discovers makers that have not answered.
 pub const REASK_INTERVAL: Duration = Duration::from_secs(1);
 /// Most maker nicks a taker keeps answers from per channel in one gathering, and most offers it keeps per nick.
-/// Past this a random sample of the nicks is kept, so whoever answers first cannot fill the book; a nick whose
-/// bond proof stands up on the chain keeps its place, and gets one (see [`fetch_orderbook_with_bonds`]).
+/// Past this a random sample of the nicks is kept, so whoever answers first cannot fill the book; a nick with a
+/// real bond gets a place and keeps it (see [`fetch_orderbook_with_bonds`]).
 pub const MAX_ANSWERING_NICKS: usize = 1_000;
 /// See [`MAX_ANSWERING_NICKS`].
 pub const MAX_OFFERS_PER_NICK: usize = 16;
@@ -233,30 +231,23 @@ async fn deliver<C: Channel>(
 
 /// Send the round's `!fill`s all at once. Sent one after another, each waits out the route's round trip (a
 /// relay's, say) before the next goes, so the last maker hears of the round long after the first, and a maker
-/// that is itself against the round gets a head start. If a `!fill` cannot go the round is over; the others
-/// have gone by then, and their sessions expire.
+/// that is itself against the round gets a head start. Returns the makers whose `!fill` could not go, and why.
 async fn send_fills<C: Channel>(
     client: &C,
     peers: &HashMap<String, C::Route>,
     chain: &impl ChainLookup,
     fills: Vec<Outgoing>,
-) -> Result<(), NodeError> {
-    let sends = fills
-        .into_iter()
-        .map(|fill| deliver(client, peers, chain, vec![fill]));
-    for sent in futures::future::join_all(sends).await {
-        sent?;
-    }
-    Ok(())
-}
-
-/// Whether `proof` is a `!tbond` that `maker` made out to `me`. A proof names the taker it is for, so unlike the
-/// rest of a signed line it cannot have been harvested from another exchange and delivered here.
-fn proof_for_us(proof: &str, me: &str, maker: &str) -> bool {
-    BondProof::from_base64(proof).is_ok_and(|p| {
-        p.verify_signatures(&Secp256k1::verification_only(), me, maker)
-            .is_ok()
-    })
+) -> Vec<(String, NodeError)> {
+    let sends = fills.into_iter().map(|fill| async move {
+        let to = match &fill {
+            Outgoing::Private { to, .. } => Some(to.clone()),
+            _ => None,
+        };
+        let why = deliver(client, peers, chain, vec![fill]).await.err()?;
+        Some((to?, why))
+    });
+    let failed = futures::future::join_all(sends).await;
+    failed.into_iter().flatten().collect()
 }
 
 /// Learn how to reach `nick`. A private line is the authoritative route and replaces what was known; a
@@ -409,10 +400,13 @@ fn maker_step<C: Channel>(
             let now = unix_now();
             let before = maker.progress(&msg.from, now);
             remember(peers, &msg.from, &route, before <= 1);
-            let mut out = Vec::new();
-            for cmd in commands(&msg) {
-                out.extend(blocking(|| maker.handle(&msg.from, cmd, chain, unix_now())));
-            }
+            // Of the commands in one line only one is answered. A taker sends no more, and a stranger must not get a
+            // line full of answers, each to the relays they chose, for the price of one.
+            let out = commands(&msg)
+                .into_iter()
+                .map(|cmd| blocking(|| maker.handle(&msg.from, cmd, chain, unix_now())))
+                .find(|answers| !answers.is_empty())
+                .unwrap_or_default();
             if before >= 1 && maker.progress(&msg.from, unix_now()) > before {
                 peers.insert(msg.from.clone(), route);
             }
@@ -633,25 +627,35 @@ impl<R> Default for Orderbook<R> {
     }
 }
 
+/// A `!tbond` proof a maker made out to us, and the bond it names. Its signatures hold; whether the maker has
+/// that bond, only the chain can say. A proof names the taker it is for, so unlike the rest of a signed line it
+/// cannot have been harvested from another exchange and delivered here.
+#[derive(Clone)]
+struct Claim {
+    proof: String,
+    bond: OutPoint,
+}
+
 /// What one maker answered on one channel.
 struct Answer<R> {
     route: R,
     offers: Vec<Offer>,
-    /// The first `!tbond` proof made out to the nick the maker knows us by there.
-    proof: Option<String>,
-    /// Whether that proof stands for a real bond, once the chain was asked (only while its channel is full).
-    bonded: Option<bool>,
+    /// The first bond it claimed to the nick it knows us by there.
+    claim: Option<Claim>,
+    /// The real bond it holds its place with, once the chain was asked (only while its channel is full).
+    bond: Option<VerifiedBond>,
     /// When its first line came, in order of arrival.
     arrived: u64,
 }
 
 /// The answers gathered on one channel: at most [`MAX_ANSWERING_NICKS`] nicks, a random sample of those heard
-/// once there are more. Nicks cost nothing, bonds do: once the channel is full, a nick whose bond proof stands
-/// up on the chain keeps its place, and a newcomer with one gets a place.
+/// once there are more. Nicks cost nothing, bonds do: once the channel is full, a nick with a real bond gets a
+/// place and keeps it, unless every place is held by a bond and a more valuable one comes. A bond holds one place,
+/// however many nicks show it.
 struct ChannelAnswers<R> {
     answers: HashMap<String, Answer<R>>,
     nicks_heard: u64,
-    /// Whether the places have run out, and the proofs of the nicks holding them were checked.
+    /// Whether the places have run out, and the bonds of the nicks holding them were looked up.
     full: bool,
 }
 
@@ -664,68 +668,123 @@ impl<R: Clone> ChannelAnswers<R> {
         }
     }
 
-    /// The place for `nick`'s answer, if it has or gets one. `draw` is a random number; `proof` is the bond
-    /// proof made out to us that `nick`'s line carries, and `real` says whether a proof stands for a real
-    /// bond, asking the chain (called only once the places have run out).
+    /// The place for `nick`'s answer, if it has or gets one. `draw` is a random number, `claim` the bond that
+    /// `nick`'s line shows, and `verify` looks up the bond behind a maker's proof on the chain (called only once
+    /// the places have run out).
     fn place(
         &mut self,
         nick: &str,
         route: &R,
         arrived: u64,
         draw: u64,
-        proof: Option<&str>,
-        real: &mut dyn FnMut(&str, &str) -> bool,
+        claim: Option<Claim>,
+        verify: &mut dyn FnMut(&str, &str) -> Option<VerifiedBond>,
     ) -> Option<&mut Answer<R>> {
-        if !self.answers.contains_key(nick) {
-            self.nicks_heard += 1;
-            let mut bonded = None;
-            if self.answers.len() >= MAX_ANSWERING_NICKS {
-                if !self.full {
-                    self.full = true;
-                    for (maker, answer) in &mut self.answers {
-                        if let Some(shown) = &answer.proof {
-                            answer.bonded = Some(real(maker, shown));
-                        }
-                    }
-                }
-                bonded = proof.map(|shown| real(nick, shown));
-                // A nick without a real bond is sampled as before; one with a bond always gets in. Either
-                // way it takes the place of a nick without one, at random.
-                let at = draw % self.nicks_heard;
-                if bonded != Some(true) && at >= MAX_ANSWERING_NICKS as u64 {
-                    return None;
-                }
-                let open: Vec<&String> = self
+        if self.answers.contains_key(nick) {
+            return self.placed(nick, claim, verify);
+        }
+        self.nicks_heard += 1;
+        let mut bond = None;
+        if self.answers.len() >= MAX_ANSWERING_NICKS {
+            if !self.full {
+                self.full = true;
+                let claims: Vec<(String, Claim)> = self
                     .answers
                     .iter()
-                    .filter(|(_, answer)| answer.bonded != Some(true))
-                    .map(|(name, _)| name)
+                    .filter_map(|(maker, answer)| Some((maker.clone(), answer.claim.clone()?)))
                     .collect();
-                if open.is_empty() {
-                    return None;
+                for (maker, claim) in claims {
+                    let bond = self.bond_behind(&maker, &claim, verify);
+                    if let Some(answer) = self.answers.get_mut(&maker) {
+                        answer.bond = bond;
+                    }
                 }
-                let out = open[(draw % open.len() as u64) as usize].clone();
-                self.answers.remove(&out);
             }
-            self.answers.insert(
-                nick.to_string(),
-                Answer {
-                    route: route.clone(),
-                    offers: Vec::new(),
-                    proof: None,
-                    bonded,
-                    arrived,
-                },
-            );
+            bond = claim
+                .as_ref()
+                .and_then(|claim| self.bond_behind(nick, claim, verify));
+            // A nick without a bond gets in by the draw alone; one with a bond does not depend on it.
+            let at = draw % self.nicks_heard;
+            if bond.is_none() && at >= MAX_ANSWERING_NICKS as u64 {
+                return None;
+            }
+            let out = self.gives_way(bond, draw)?;
+            self.answers.remove(&out);
+        }
+        self.answers.insert(
+            nick.to_string(),
+            Answer {
+                route: route.clone(),
+                offers: Vec::new(),
+                claim,
+                bond,
+                arrived,
+            },
+        );
+        self.answers.get_mut(nick)
+    }
+
+    /// The answer of `nick` if it has a place, with the bond its line shows, unless it claimed one before.
+    fn placed(
+        &mut self,
+        nick: &str,
+        claim: Option<Claim>,
+        verify: &mut dyn FnMut(&str, &str) -> Option<VerifiedBond>,
+    ) -> Option<&mut Answer<R>> {
+        let answer = self.answers.get(nick)?;
+        if let Some(claim) = claim.filter(|_| answer.claim.is_none()) {
+            let bond = if self.full {
+                self.bond_behind(nick, &claim, verify)
+            } else {
+                None
+            };
+            let answer = self.answers.get_mut(nick)?;
+            answer.claim = Some(claim);
+            answer.bond = bond;
         }
         self.answers.get_mut(nick)
+    }
+
+    /// The real bond behind what `nick` claims, by the chain. None, without asking it, if another nick holds a
+    /// place with that bond.
+    fn bond_behind(
+        &self,
+        nick: &str,
+        claim: &Claim,
+        verify: &mut dyn FnMut(&str, &str) -> Option<VerifiedBond>,
+    ) -> Option<VerifiedBond> {
+        let mut held = self.answers.values().filter_map(|answer| answer.bond);
+        if held.any(|bond| bond.outpoint == claim.bond) {
+            return None;
+        }
+        verify(nick, &claim.proof)
+    }
+
+    /// Who gives up its place to a newcomer with this `bond`: a nick without one, at random, or once every place
+    /// is held by a bond, the least valuable of them if the newcomer's is worth more.
+    fn gives_way(&self, bond: Option<VerifiedBond>, draw: u64) -> Option<String> {
+        let open: Vec<&String> = self
+            .answers
+            .iter()
+            .filter(|(_, answer)| answer.bond.is_none())
+            .map(|(name, _)| name)
+            .collect();
+        if !open.is_empty() {
+            return Some(open[(draw % open.len() as u64) as usize].clone());
+        }
+        let (name, least) = self
+            .answers
+            .iter()
+            .filter_map(|(name, answer)| Some((name, answer.bond?.value)))
+            .min_by_key(|(_, value)| *value)?;
+        (bond?.value > least).then(|| name.clone())
     }
 }
 
 /// One answer per maker. Every answer kept holds an offer the taker can use; a maker heard on several channels
 /// is taken from one where it showed a bond proof made out to us, if any, and then from the earliest.
 fn settle<R>(channels: HashMap<usize, ChannelAnswers<R>>) -> Orderbook<R> {
-    let rank = |answer: &Answer<R>| (answer.proof.is_none(), answer.arrived);
+    let rank = |answer: &Answer<R>| (answer.claim.is_none(), answer.arrived);
     let mut best: HashMap<String, Answer<R>> = HashMap::new();
     for (nick, answer) in channels.into_values().flat_map(|c| c.answers) {
         match best.get(&nick) {
@@ -741,8 +800,8 @@ fn settle<R>(channels: HashMap<usize, ChannelAnswers<R>>) -> Orderbook<R> {
     for (nick, answer) in makers {
         book.offers
             .extend(answer.offers.into_iter().map(|offer| (nick.clone(), offer)));
-        if let Some(proof) = answer.proof {
-            book.proofs.insert(nick.clone(), proof);
+        if let Some(claim) = answer.claim {
+            book.proofs.insert(nick.clone(), claim.proof);
         }
         book.peers.insert(nick, answer.route);
     }
@@ -770,33 +829,36 @@ pub async fn fetch_orderbook_for<C: Channel>(
     gather: Duration,
     cost: impl Fn(&Offer) -> Option<u64>,
 ) -> Result<Orderbook<C::Route>, NodeError> {
-    fetch_orderbook_with_bonds(client, network, gather, cost, |_, _, _| false).await
+    fetch_orderbook_with_bonds(client, network, gather, cost, |_, _, _| None).await
 }
 
-/// [`fetch_orderbook_for`], where `bond_is_real(maker, proof, us)` says whether `maker`'s `!tbond` proof,
-/// made out to the nick `us` it knows us by, stands for a real bond, by the chain. It is asked only once a
-/// channel's places for answers have run out ([`MAX_ANSWERING_NICKS`]), at most [`MAX_BOND_LOOKUPS`] times in
-/// all and never past the end of `gather`: from then on a nick with a real bond keeps its place and a newcomer
-/// with one gets a place, so a flood of nicks, which cost nothing, cannot push a bonded maker out of the
-/// taker's sample. Past those limits nicks are sampled at random again.
+/// [`fetch_orderbook_for`], where `real_bond(maker, proof, us)` looks up on the chain the bond that `maker`'s
+/// `!tbond` proof, made out to the nick `us` it knows us by, stands for: `None` if there is none, or it is worth
+/// nothing. It is asked only once a channel's places for answers have run out ([`MAX_ANSWERING_NICKS`]), at most
+/// [`MAX_BOND_LOOKUPS`] times in all and never past the end of `gather`: from then on a nick with a real bond gets
+/// a place and keeps it, so a flood of nicks, which cost nothing, cannot push a bonded maker out of the taker's
+/// sample. A bond holds one place on a channel, however many nicks show it, and once every place is held by a
+/// bond, a more valuable one takes the place of the least valuable: to keep a maker out takes as many bonds as
+/// there are places, each worth at least as much as its own. Past those limits, which a flood of forged proofs can
+/// use up, nicks are sampled at random again.
 pub async fn fetch_orderbook_with_bonds<C: Channel>(
     client: &mut C,
     network: &str,
     gather: Duration,
     cost: impl Fn(&Offer) -> Option<u64>,
-    mut bond_is_real: impl FnMut(&str, &str, &str) -> bool,
+    mut real_bond: impl FnMut(&str, &str, &str) -> Option<VerifiedBond>,
 ) -> Result<Orderbook<C::Route>, NodeError> {
     let _ = network;
     let gather_until = Instant::now() + gather;
     // Checking costs chain lookups, which a slow node makes slow: never more than allowed, nor past the
     // gathering's end.
     let mut lookups = 0usize;
-    let mut real = |maker: &str, proof: &str, us: &str| {
+    let mut look_up = |maker: &str, proof: &str, us: &str| {
         if lookups >= MAX_BOND_LOOKUPS || Instant::now() >= gather_until {
-            return false;
+            return None;
         }
         lookups += 1;
-        bond_is_real(maker, proof, us)
+        real_bond(maker, proof, us)
     };
     client.listen(true, false).await?;
     client.ask_orderbook().await?;
@@ -832,60 +894,55 @@ pub async fn fetch_orderbook_with_bonds<C: Channel>(
                 let answers = channels
                     .entry(client.channel_of(&route))
                     .or_insert_with(ChannelAnswers::new);
-                let full = answers.full;
-                let mut real_here = |maker: &str, proof: &str| real(maker, proof, &us);
+                let mut verify = |maker: &str, proof: &str| look_up(maker, proof, &us);
                 // Only a nick that answers with an offer we can use gets a place: senders of anything else
                 // cannot grow the taker's state.
                 let has_usable = line
                     .iter()
                     .any(|c| matches!(c, Command::Offer(offer) if cost(offer).is_some()));
+                // Signatures are checked only for a nick that may get a place, or has one and claimed no bond yet.
+                let known = answers.answers.get(&msg.from);
+                let claim = if known.map_or(has_usable, |answer| answer.claim.is_none()) {
+                    line.iter().find_map(|c| match c {
+                        Command::Tbond(proof) => Some(Claim {
+                            bond: claimed_bond(proof, &us, &msg.from)?,
+                            proof: proof.clone(),
+                        }),
+                        _ => None,
+                    })
+                } else {
+                    None
+                };
                 let answer = if has_usable {
                     arrived += 1;
                     let draw = u64::from_be_bytes(vortex_ng_core::tx::random_bytes::<8>());
-                    let proof = line.iter().find_map(|c| match c {
-                        Command::Tbond(proof) if proof_for_us(proof, &us, &msg.from) => {
-                            Some(proof.as_str())
-                        }
-                        _ => None,
-                    });
-                    answers.place(&msg.from, &route, arrived, draw, proof, &mut real_here)
+                    answers.place(&msg.from, &route, arrived, draw, claim, &mut verify)
                 } else {
-                    answers.answers.get_mut(&msg.from)
+                    answers.placed(&msg.from, claim, &mut verify)
                 };
                 let Some(answer) = answer else {
                     continue;
                 };
                 for cmd in line {
-                    match cmd {
-                        Command::Offer(offer) => {
-                            let Some(price) = cost(&offer) else {
-                                continue;
-                            };
-                            let same = answer.offers.iter().position(|known| {
-                                known.oid == offer.oid && known.offer_type == offer.offer_type
-                            });
-                            match same {
-                                Some(index) => {
-                                    if cost(&answer.offers[index]).is_none_or(|old| price < old) {
-                                        answer.offers[index] = offer;
-                                    }
-                                }
-                                None if answer.offers.len() < MAX_OFFERS_PER_NICK => {
-                                    answer.offers.push(offer);
-                                }
-                                None => {}
+                    let Command::Offer(offer) = cmd else {
+                        continue;
+                    };
+                    let Some(price) = cost(&offer) else {
+                        continue;
+                    };
+                    let same = answer.offers.iter().position(|known| {
+                        known.oid == offer.oid && known.offer_type == offer.offer_type
+                    });
+                    match same {
+                        Some(index) => {
+                            if cost(&answer.offers[index]).is_none_or(|old| price < old) {
+                                answer.offers[index] = offer;
                             }
                         }
-                        Command::Tbond(proof)
-                            if answer.proof.is_none() && proof_for_us(&proof, &us, &msg.from) =>
-                        {
-                            // A proof that comes after the places ran out is checked as it comes.
-                            if full && answer.bonded.is_none() {
-                                answer.bonded = Some(real_here(&msg.from, &proof));
-                            }
-                            answer.proof = Some(proof);
+                        None if answer.offers.len() < MAX_OFFERS_PER_NICK => {
+                            answer.offers.push(offer);
                         }
-                        _ => {}
+                        None => {}
                     }
                 }
             }
@@ -995,13 +1052,12 @@ pub async fn run_taker_with<C: Channel>(
     let network = channel_network(cfg.network);
     // Only asked once a channel's places for answers run out; the tip is read the first time.
     let mut tip: Option<Option<u32>> = None;
-    let bond_is_real = |maker: &str, proof: &str, us: &str| {
+    let real_bond = |maker: &str, proof: &str, us: &str| {
         blocking(|| {
-            let height = *tip.get_or_insert_with(|| chain.tip_height().ok());
-            height.is_some_and(|height| {
-                verify_bond(proof, us, maker, chain, height, unix_now(), cfg.bond_params)
-                    .is_ok_and(|bond| bond.value > 0)
-            })
+            let height = (*tip.get_or_insert_with(|| chain.tip_height().ok()))?;
+            verify_bond(proof, us, maker, chain, height, unix_now(), cfg.bond_params)
+                .ok()
+                .filter(|bond| bond.value > 0)
         })
     };
     let Orderbook {
@@ -1013,7 +1069,7 @@ pub async fn run_taker_with<C: Channel>(
         network,
         gather,
         |offer| usable_fee(offer, cfg),
-        bond_is_real,
+        real_bond,
     )
     .await?;
     let candidates = candidate_nicks(&offers, cfg);
@@ -1067,7 +1123,15 @@ pub async fn run_taker_with<C: Channel>(
         .collect();
     let fills = taker.start(chosen).map_err(NodeError::Taker)?;
     blocking(|| steps.before_fill()).map_err(NodeError::BeforeFill)?;
-    send_fills(client, &peers, chain, fills).await?;
+    let unreached = send_fills(client, &peers, chain, fills).await;
+    if let Some((_, why)) = unreached.first() {
+        // How a maker is reached is its own doing (on Nostr, the relays it names), so one that cannot be counts as
+        // one that never answers: the round goes on if it may with those that are left. Nobody has answered yet,
+        // so there is no transaction to send.
+        let why = format!("our !fill could not go ({why})");
+        let nicks: Vec<String> = unreached.iter().map(|(nick, _)| nick.clone()).collect();
+        blocking(|| taker.drop_makers(&nicks, why, chain)).map_err(NodeError::Taker)?;
+    }
     let now = Instant::now();
     let answer_by = now + MAKER_ANSWER_TIME.min(until.saturating_duration_since(now) / 2);
     while let Some(left) = until.checked_duration_since(Instant::now()) {

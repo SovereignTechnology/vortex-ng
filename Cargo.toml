@@ -61,14 +61,20 @@ serde_json = { version = "1", features = ["raw_value"] }
 # rust-nostr's relay client. 0.45.7 (2026-11-28) is the only unyanked 0.45.x: it fixes a NIP-42 auth bypass in
 # LocalRelay (tests only here), on top of 0.45.6's verification-cache fix. The 7-day rule is met from 2026-12-05.
 nostr-sdk = { version = "=0.45.7" }
+# The message type of nostr-sdk's websocket transports (vortex-ng-nostr brings its own): the version nostr-sdk
+# already brings in, and no feature it does not.
+async-wsocket = { version = "=0.17.0", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "sync", "io-util"] }
+# Reaches a host over whichever of IPv6 and IPv4 answers (RFC 8305). Already in the tree through nostr-sdk.
+tokio-happy-eyeballs = "=0.1.0"
 futures = "0.3"
-# The aut-ct client (vortex-ng-autct). tokio-tungstenite is the version nostr-sdk already brings in, so there
-# is one copy. argon2 and aes-gcm-siv are held one generation back on purpose: 0.6.0 and 0.12.1 are on
-# RustCrypto's next generation (aead 0.6, cipher 0.5, digest 0.11) while crypto_box and nostr are on the
-# current one, and taking them would put two copies of nine crypto crates in the tree. Move them together
-# with crypto_box and nostr.
+# Websockets: to relays (vortex-ng-nostr) and to an aut-ct server (vortex-ng-autct). The version nostr-sdk
+# already brings in, so there is one copy.
 tokio-tungstenite = { version = "=0.28.0", default-features = false, features = ["connect", "handshake"] }
+# The aut-ct client (vortex-ng-autct). argon2 and aes-gcm-siv are held one generation back on purpose: 0.6.0 and
+# 0.12.1 are on RustCrypto's next generation (aead 0.6, cipher 0.5, digest 0.11) while crypto_box and nostr are on
+# the current one, and taking them would put two copies of nine crypto crates in the tree. Move them together with
+# crypto_box and nostr.
 argon2 = { version = "=0.5.3", default-features = false, features = ["alloc"] }
 # Wipes secrets (seed words, passwords, derived keys) from memory when dropped. Already in the tree through
 # the crypto crates.
