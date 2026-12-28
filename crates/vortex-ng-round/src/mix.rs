@@ -14,6 +14,7 @@ use vortex_ng_wallet::file::WalletFile;
 use vortex_ng_wallet::{MIXDEPTHS, PitWallet, WalletError};
 
 use crate::avoid::{AVOID_FOR_SECS, AvoidLog};
+use crate::claims::Claims;
 use crate::coins::{open_pit_wallet, to_sweep};
 use crate::{Failure, failed};
 
@@ -24,7 +25,7 @@ pub const DEPTH: u32 = PODLE_MIN_CONFIRMATIONS;
 const MIX_POLL: Duration = Duration::from_secs(10);
 
 /// The longest a mix waits for a round's coin to reach the confirmations the next round needs (a day of blocks,
-/// for a transaction with a low fee), or for a node that does not answer.
+/// for a transaction with a low fee), for another command's hold on it to end, or for a node that does not answer.
 const MIX_WAIT_LIMIT: Duration = Duration::from_secs(24 * 3600);
 
 /// Times in a row that a node which was there all along may fail a mix's wallet sync before the mix stops.
@@ -32,6 +33,17 @@ const MIX_SYNCS: u32 = 3;
 
 /// How often a mix that waits says so.
 const MIX_TELL: Duration = Duration::from_secs(30 * 60);
+
+/// What a mix makes of a coin that its node does not have.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Missing {
+    /// It may still come, unless it was seen confirmed: a node that restarts takes a while to read its mempool back.
+    MayCome,
+    /// It had confirmed, so something else has spent it, and the mix stops.
+    WasSpent,
+    /// The round goes without it.
+    NotNeeded,
+}
 
 /// A mix's node, which may be away for a while: a mix runs for hours, and a node is restarted meanwhile. `connect`
 /// logs in to it anew, since Bitcoin Core has a new cookie after a restart; `poll` is how often it is asked again.
@@ -113,14 +125,13 @@ impl<C: Fn() -> Result<CoreRpc, Failure>> MixNode<C> {
     }
 
     /// Waits until every coin of `coins` is [`PODLE_MIN_CONFIRMATIONS`] deep: the depth makers want of the coin a
-    /// round commits to. With `skip_spent`, a coin the node no longer has (spent since) is waited for no more.
-    /// Without it, a coin that had confirmed and is gone was spent by something else, which stops the mix; one
-    /// that never confirmed is waited for (a node that restarts takes a while to read its mempool back). A coin
-    /// that is not mined, or a chain with no new blocks, stops the mix after the limit; a node that does not answer
-    /// is waited for ([`MixNode::back`]), and the time it was away does not count towards the coin's limit.
-    fn wait_deep(&mut self, coins: &[OutPoint], skip_spent: bool) -> Result<(), Failure> {
+    /// round commits to. `missing` is what to make of one that the node does not have. A coin that is not mined, or a
+    /// chain with no new blocks, stops the mix after the limit; a node that does not answer is waited for
+    /// ([`MixNode::back`]), and the time it was away, which is returned, does not count towards the coin's limit.
+    fn wait_deep(&mut self, coins: &[OutPoint], missing: Missing) -> Result<Duration, Failure> {
         let mut confirmed: HashSet<OutPoint> = HashSet::new();
-        let mut started = Instant::now();
+        let started = Instant::now();
+        let mut away = Duration::ZERO;
         let mut told: Option<Instant> = None;
         loop {
             let mut shallow = None;
@@ -133,8 +144,8 @@ impl<C: Fn() -> Result<CoreRpc, Failure>> MixNode<C> {
                         }
                         format!("{} confirmation(s)", utxo.confirmations)
                     }
-                    Ok(None) if skip_spent => continue,
-                    Ok(None) if confirmed.contains(coin) => {
+                    Ok(None) if missing == Missing::NotNeeded => continue,
+                    Ok(None) if missing == Missing::WasSpent || confirmed.contains(coin) => {
                         return Err(failed(format!(
                             "{coin}, the coin of the round before, was spent by something else (another command \
                              on this wallet?): the mix stops here"
@@ -144,7 +155,7 @@ impl<C: Fn() -> Result<CoreRpc, Failure>> MixNode<C> {
                     Err(e) => {
                         let asked = Instant::now();
                         self.back()?;
-                        started += asked.elapsed();
+                        away += asked.elapsed();
                         format!("not known ({e})")
                     }
                 };
@@ -152,9 +163,9 @@ impl<C: Fn() -> Result<CoreRpc, Failure>> MixNode<C> {
                 break;
             }
             let Some((coin, depth)) = shallow else {
-                return Ok(());
+                return Ok(away);
             };
-            if started.elapsed() >= self.limit {
+            if started.elapsed().saturating_sub(away) >= self.limit {
                 return Err(failed(format!(
                     "{coin}: {depth} after {} hours: the mix stops here",
                     self.limit.as_secs() / 3600
@@ -169,10 +180,71 @@ impl<C: Fn() -> Result<CoreRpc, Failure>> MixNode<C> {
             std::thread::sleep(self.poll);
         }
     }
+
+    /// Waits until no other command on this wallet holds `coin`, the one the next round has to spend. A maker that
+    /// signed for it holds it for [`vortex_ng_maker::SIGNED_HOLD`], also when its taker sends nothing, and one that has
+    /// spent it may hold it for longer: the mix stops then. So it does when the coin is still held after the limit, and
+    /// the time the node was away does not count towards that one either.
+    fn wait_free(&mut self, claims: &Claims, coin: OutPoint) -> Result<(), Failure> {
+        let started = Instant::now();
+        let mut away = Duration::ZERO;
+        let mut told: Option<Instant> = None;
+        loop {
+            // Looked at before the node is asked: whoever let go of the coin may have spent it before.
+            let held = claims.held_by_others().map_err(failed)?.contains(&coin);
+            // Decided on that look, not after the wait for the node or for blocks: the hold may have ended by then.
+            if held && started.elapsed().saturating_sub(away) >= self.limit {
+                return Err(failed(format!(
+                    "{coin}: another command on this wallet still holds it after {} hours: the mix stops here",
+                    self.limit.as_secs() / 3600
+                )));
+            }
+            away += self.wait_deep(&[coin], Missing::WasSpent)?;
+            if !held {
+                return Ok(());
+            }
+            if told.is_none_or(|at| at.elapsed() >= MIX_TELL) {
+                println!("Waiting for {coin}: another command on this wallet holds it.");
+                told = Some(Instant::now());
+            }
+            std::thread::sleep(self.poll);
+        }
+    }
+
+    /// Waits for `coin`, which the last round paid and the next one goes on with: until it is deep, for the `gap`
+    /// between the two rounds, in minutes, and until no other command on this wallet holds it.
+    fn wait_for_ours(&mut self, claims: &Claims, coin: OutPoint, gap: u64) -> Result<(), Failure> {
+        // Until it confirms, the wallet does not count it.
+        self.wait_deep(&[coin], Missing::MayCome)?;
+        if gap > 0 {
+            println!("Waiting {gap} minute(s) before the next round.");
+            std::thread::sleep(Duration::from_secs(gap * 60));
+        }
+        self.wait_free(claims, coin)
+    }
+
+    /// Waits until each of `coins`, which the next round is to sweep, is deep or gone. That can take hours, and another
+    /// command may have taken the one that the last round paid (`ours`) meanwhile: then it is waited for again. It may
+    /// have done so before `coins` were read, so that there are none.
+    fn wait_for_all(
+        &mut self,
+        claims: &Claims,
+        coins: &[OutPoint],
+        ours: Option<OutPoint>,
+    ) -> Result<(), Failure> {
+        if coins.is_empty() && ours.is_none() {
+            return Err(failed(
+                "no coin of this pit to sweep that no other command on this wallet holds",
+            ));
+        }
+        self.wait_deep(coins, Missing::NotNeeded)?;
+        ours.map_or(Ok(()), |coin| self.wait_free(claims, coin))
+    }
 }
 
 /// The coins a mix round's sweep takes from `mixdepth` now, chosen as a round that sweeps it chooses them
-/// ([`to_sweep`]).
+/// ([`to_sweep`]). Those that a transaction in no block yet has spent are still among them: the wait for their depth
+/// drops them.
 fn round_coins(
     path: &Path,
     file: &WalletFile,
@@ -249,31 +321,28 @@ pub fn mix<C: Fn() -> Result<CoreRpc, Failure>>(
     // once more after the last, for the week from there.
     let mut used_in_mix: Vec<UsedMaker> = Vec::new();
     let mut previous: Option<OutPoint> = None;
+    let claims = Claims::open(&plan.wallet).map_err(failed)?;
     for k in 0..rounds {
         let mixdepth = (from + k % MIXDEPTHS) % MIXDEPTHS;
         if let Some(coin) = previous {
-            // The coin the last round paid to this mixdepth: until it confirms, the wallet does not count it.
-            node.wait_deep(&[coin], false)?;
             let span = gap_high - gap_low + 1;
             let gap = gap_low + vortex_ng_core::tx::random_u64() % span;
-            if gap > 0 {
-                println!("Waiting {gap} minute(s) before the next round.");
-                std::thread::sleep(Duration::from_secs(gap * 60));
-            }
+            node.wait_for_ours(&claims, coin, gap)?;
         }
         // Every coin this round sweeps is five deep, the depth makers want of a commitment: the coins the sweep
         // would take now (none another command holds) are waited for, any spent meanwhile dropped, and the round
         // takes no coin shallower than that (`--min-confirmations`), a payment that arrived meanwhile included.
-        // The node may have gone away during the gap.
         node.back()?;
         let coins = round_coins(&plan.wallet, file, pit, node, mixdepth)?;
-        if coins.is_empty() {
-            return Err(failed(format!(
-                "round {} of {rounds}: mixdepth {mixdepth} holds no coin of this pit to sweep",
+        let in_this_round = |e| match e {
+            Failure::Failed(why) => failed(format!(
+                "round {} of {rounds} (mixdepth {mixdepth}): {why}",
                 k + 1
-            )));
-        }
-        node.wait_deep(&coins, true)?;
+            )),
+            other => other,
+        };
+        node.wait_for_all(&claims, &coins, previous)
+            .map_err(in_this_round)?;
         println!("Round {} of {rounds}: sweeping mixdepth {mixdepth}.", k + 1);
         if !used_in_mix.is_empty() {
             avoid_log
@@ -284,13 +353,7 @@ pub fn mix<C: Fn() -> Result<CoreRpc, Failure>>(
                     ))
                 })?;
         }
-        let (ours, used) = round(mixdepth, previous).map_err(|e| match e {
-            Failure::Failed(why) => failed(format!(
-                "round {} of {rounds} (mixdepth {mixdepth}): {why}",
-                k + 1
-            )),
-            other => other,
-        })?;
+        let (ours, used) = round(mixdepth, previous).map_err(in_this_round)?;
         used_in_mix.extend(used);
         if k + 1 == rounds {
             // The mix itself is done, and each of these is in the ledger from its own round.
@@ -381,7 +444,8 @@ mod tests {
         // A few polls find nobody.
         let node = RestartingNode::start(8, false);
         let mut waiting = node.mix_node(Duration::from_secs(20));
-        if let Err(Failure::Failed(why) | Failure::Usage(why)) = waiting.wait_deep(&[coin], false) {
+        let deep = waiting.wait_deep(&[coin], Missing::MayCome);
+        if let Err(Failure::Failed(why) | Failure::Usage(why)) = deep {
             panic!("the mix stopped: {why}");
         }
         // The node took only its new cookie, so the mix logged in again.
@@ -481,6 +545,189 @@ mod tests {
     }
 
     #[test]
+    fn a_mix_waits_for_a_coin_another_command_holds() {
+        let dir = std::env::temp_dir().join(format!(
+            "vortex-ng-mix-claims-{}-{:016x}",
+            std::process::id(),
+            vortex_ng_core::tx::random_u64()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let wallet = dir.join("wallet.json");
+        let (maker, ours) = (
+            Claims::open(&wallet).unwrap(),
+            Claims::open(&wallet).unwrap(),
+        );
+        let coin = |byte| OutPoint {
+            txid: Txid::from_byte_array([byte; 32]),
+            vout: 0,
+        };
+        let node = RestartingNode::start(0, false);
+        let mut waiting = node.mix_node(Duration::from_secs(60));
+        assert!(maker.hold_until(&[coin(7)], unix_now() + 3_600).unwrap());
+        // Its own hold, or one on another coin, is nothing to wait for.
+        assert!(ours.hold_until(&[coin(8)], unix_now() + 3_600).unwrap());
+        assert!(waiting.wait_for_ours(&ours, coin(8), 0).is_ok());
+        assert!(waiting.wait_for_ours(&ours, coin(9), 0).is_ok());
+        // The maker's is, for as long as it lasts. So it is when the maker has taken the coin while the mix waited for
+        // others, or while it read which coins there are: then it found none.
+        for others in [None, Some(vec![coin(7), coin(9)]), Some(Vec::new())] {
+            assert!(maker.hold_until(&[coin(7)], unix_now() + 3_600).unwrap());
+            let let_go = Instant::now() + Duration::from_millis(300);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    std::thread::sleep(let_go.saturating_duration_since(Instant::now()));
+                    maker.release(&[coin(7)]).unwrap();
+                });
+                let waited = match &others {
+                    Some(coins) => waiting.wait_for_all(&ours, coins, Some(coin(7))),
+                    None => waiting.wait_for_ours(&ours, coin(7), 0),
+                };
+                assert!(waited.is_ok());
+                assert!(Instant::now() >= let_go);
+            });
+        }
+        // The first round of a mix waits for nobody's.
+        let Err(Failure::Failed(why)) = waiting.wait_for_all(&ours, &[], None) else {
+            panic!("there is nothing to sweep")
+        };
+        assert!(why.contains("no coin of this pit to sweep"), "{why}");
+        // The maker's next round goes through, once the mix has found the coin deep enough. It may let go of the coin
+        // then, or not for a long time.
+        for lets_go in [true, false] {
+            node.spent.store(false, Ordering::SeqCst);
+            assert!(maker.hold_until(&[coin(7)], unix_now() + 3_600).unwrap());
+            let shown = node.shown.load(Ordering::SeqCst);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    while node.shown.load(Ordering::SeqCst) == shown {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    node.spent.store(true, Ordering::SeqCst);
+                    if lets_go {
+                        maker.release(&[coin(7)]).unwrap();
+                    }
+                });
+                let Err(Failure::Failed(why)) = waiting.wait_for_ours(&ours, coin(7), 0) else {
+                    panic!("the coin is gone")
+                };
+                assert!(why.contains("spent by something else"), "{why}");
+            });
+        }
+        // To the limit, and no longer.
+        node.spent.store(false, Ordering::SeqCst);
+        assert!(maker.hold_until(&[coin(7)], unix_now() + 3_600).unwrap());
+        waiting.limit = Duration::from_millis(100);
+        let Err(Failure::Failed(why)) = waiting.wait_for_ours(&ours, coin(7), 0) else {
+            panic!("it is still held")
+        };
+        assert!(why.contains("still holds it"), "{why}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_time_a_node_is_away_does_not_count_towards_the_wait_for_a_hold() {
+        let dir = std::env::temp_dir().join(format!(
+            "vortex-ng-mix-away-{}-{:016x}",
+            std::process::id(),
+            vortex_ng_core::tx::random_u64()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let wallet = dir.join("wallet.json");
+        let (maker, ours) = (
+            Claims::open(&wallet).unwrap(),
+            Claims::open(&wallet).unwrap(),
+        );
+        let coin = OutPoint {
+            txid: Txid::from_byte_array([7; 32]),
+            vout: 0,
+        };
+        assert!(maker.hold_until(&[coin], unix_now() + 3_600).unwrap());
+        let node = RestartingNode::start(0, false);
+        let there = node.mix_node(Duration::from_secs(60));
+        // It has restarted then, and says from now on that the coin is deep.
+        assert!(there.chain.utxo(&coin).is_ok());
+        // The mix finds it away, and there again after longer than the limit.
+        let logins = Cell::new(0);
+        let mut waiting = MixNode {
+            network: Network::Regtest,
+            chain: gone_after_login(),
+            connect: || {
+                logins.set(logins.get() + 1);
+                std::thread::sleep(Duration::from_millis(2_500));
+                (there.connect)()
+            },
+            poll: Duration::from_millis(20),
+            limit: Duration::from_secs(2),
+        };
+        let shown = node.shown.load(Ordering::SeqCst);
+        std::thread::scope(|scope| {
+            // The maker lets go of the coin after the mix has looked for its hold twice, the second time with the node
+            // back.
+            scope.spawn(|| {
+                let end = Instant::now() + Duration::from_secs(30);
+                while node.shown.load(Ordering::SeqCst) < shown + 2 && Instant::now() < end {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                maker.release(&[coin]).unwrap();
+            });
+            assert!(waiting.wait_free(&ours, coin).is_ok());
+        });
+        assert_eq!(logins.get(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_time_a_coin_takes_to_confirm_counts_towards_the_wait_for_a_hold() {
+        let dir = std::env::temp_dir().join(format!(
+            "vortex-ng-mix-shallow-{}-{:016x}",
+            std::process::id(),
+            vortex_ng_core::tx::random_u64()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let wallet = dir.join("wallet.json");
+        let (maker, ours) = (
+            Claims::open(&wallet).unwrap(),
+            Claims::open(&wallet).unwrap(),
+        );
+        let coin = OutPoint {
+            txid: Txid::from_byte_array([7; 32]),
+            vout: 0,
+        };
+        assert!(maker.hold_until(&[coin], unix_now() + 3_600).unwrap());
+        let node = RestartingNode::start(0, false);
+        // It has restarted then, and stays.
+        assert!(node.mix_node(Duration::ZERO).chain.utxo(&coin).is_ok());
+        let mut waiting = node.mix_node(Duration::from_secs(4));
+        waiting.poll = Duration::from_millis(100);
+        node.shallow.store(3, Ordering::SeqCst);
+        let deep = waiting.wait_deep(&[coin], Missing::WasSpent);
+        assert!(matches!(deep, Ok(Duration::ZERO)), "it was never away");
+        // A quarter of the limit goes by until the coin is deep, and the rest after it: not all of it again.
+        node.shallow.store(10, Ordering::SeqCst);
+        let shown = node.shown.load(Ordering::SeqCst);
+        let Err(Failure::Failed(why)) = waiting.wait_free(&ours, coin) else {
+            panic!("it is still held")
+        };
+        assert!(why.contains("still holds it"), "{why}");
+        let looks = node.shown.load(Ordering::SeqCst) - shown;
+        assert!(looks < 35, "{looks}");
+        // The hold ends while the coin confirms, which takes until after the limit: nothing to stop for.
+        (waiting.poll, waiting.limit) = (Duration::from_millis(1_500), Duration::from_secs(1));
+        node.shallow.store(1, Ordering::SeqCst);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let end = Instant::now() + Duration::from_secs(30);
+                while node.shallow.load(Ordering::SeqCst) > 0 && Instant::now() < end {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                maker.release(&[coin]).unwrap();
+            });
+            assert!(waiting.wait_free(&ours, coin).is_ok());
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_mix_stops_when_its_coin_was_spent_elsewhere() {
         let coin = OutPoint {
             txid: Txid::from_byte_array([7; 32]),
@@ -489,15 +736,15 @@ mod tests {
         // Seen with a confirmation, then gone: it was spent, and no wait brings it back.
         let node = RestartingNode::start(0, true);
         let mut waiting = node.mix_node(Duration::from_secs(20));
-        let Err(Failure::Failed(why)) = waiting.wait_deep(&[coin], false) else {
+        let Err(Failure::Failed(why)) = waiting.wait_deep(&[coin], Missing::MayCome) else {
             panic!("the coin is gone")
         };
         assert!(why.contains("spent by something else"), "{why}");
         // A round that only wants to know which of its coins are left goes on without it.
-        assert!(matches!(waiting.wait_deep(&[coin], true), Ok(())));
+        assert!(waiting.wait_deep(&[coin], Missing::NotNeeded).is_ok());
         // One that never confirmed may only be missing from a mempool being read back: waited for, to the limit.
         waiting.limit = Duration::from_millis(100);
-        let Err(Failure::Failed(why)) = waiting.wait_deep(&[coin], false) else {
+        let Err(Failure::Failed(why)) = waiting.wait_deep(&[coin], Missing::MayCome) else {
             panic!("the coin never came")
         };
         assert!(why.contains("not on the node"), "{why}");
@@ -511,7 +758,7 @@ mod tests {
         };
         let node = RestartingNode::start(usize::MAX, false);
         let mut waiting = node.mix_node(Duration::from_millis(300));
-        let Err(Failure::Failed(why)) = waiting.wait_deep(&[coin], false) else {
+        let Err(Failure::Failed(why)) = waiting.wait_deep(&[coin], Missing::MayCome) else {
             panic!("the node never came back")
         };
         assert!(why.contains("the mix stops here"), "{why}");

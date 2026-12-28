@@ -20,8 +20,13 @@ use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 use vortex_ng_chain::{Auth, CoreRpc};
+use vortex_ng_core::bitcoin::secp256k1::SecretKey;
 use vortex_ng_core::bitcoin::{Address, Network, OutPoint, Txid};
 use vortex_ng_core::tx::random_u64;
+use vortex_ng_joinstr::pool::Pool;
+use vortex_ng_node::joinstr::pool_client;
+use vortex_ng_nostr::client::unix_now;
+use vortex_ng_nostr::socks::Outbound;
 use vortex_ng_nostr::testing::mock_relay;
 
 /// Regtest halves the subsidy every 150 blocks.
@@ -230,6 +235,26 @@ async fn a_maker_and_a_pool_share_one_wallet_without_sharing_a_coin() {
         args.extend(node.iter().map(|s| s.to_string()));
         args
     };
+
+    // A pool that stays open for a week is not listed, since the coin would be held as long: none is.
+    let key = SecretKey::from_slice(&[9; 32]).unwrap();
+    let week = i64::try_from(unix_now()).unwrap() + 7 * 86_400;
+    let long = Pool::create(&key, "long", 0.001, 2, week, &relay_url, 1.0).unwrap();
+    let client = pool_client(&key, &relay_url, &Outbound::Direct)
+        .await
+        .unwrap();
+    client.announce(&long.announcement()).await.unwrap();
+    client.shutdown().await;
+    let mut join = vec!["pool".to_string(), "join".to_string()];
+    join.extend(wallet_args(&c));
+    join.extend(["--pool", "long", "--wait", "5", "--yes"].map(String::from));
+    let refused = run(&join);
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        !refused.status.success() && said.contains("has to close within a day"),
+        "{said}"
+    );
+    assert!(!std::fs::read_to_string(format!("{c}.claims")).is_ok_and(|t| t.contains("coin ")));
 
     // A's maker, on the relay.
     let mut running = Running(Vec::new());

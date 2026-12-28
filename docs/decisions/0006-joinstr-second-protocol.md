@@ -171,10 +171,21 @@ so both would start at the same next address.
   each chain (pit, mixdepth, receiving or change), which a wallet is moved past before it hands out the next,
   however many were handed out before. A maker holds the coins it shows a taker for a session's lifetime, and
   for ten minutes once it has signed, when the taker can send the transaction at any time; a `coinjoin` holds
-  its coins for its round, a pool for the pool's. Coins someone else holds are not offered, counted in a
-  maker's liquidity, or chosen. A coin whose round reached the node stays held until its hold runs out, by
-  when the node shows it spent. So does one whose pool round has failed after our signed input may have gone
-  out: another peer can still finish it.
+  its coins for its round, a pool until twenty minutes after its close, since its round can go on for the first
+  ten. Coins someone else holds are not offered, counted in a maker's liquidity, or chosen. A coin whose round
+  reached the node stays held until its hold runs out, by when the node shows it spent.
+- A signed input can be used by whoever has it for as long as its coin is unspent, so such a hold outlives a round that
+  did not finish (issue #73). It is taken before the signature leaves, so it stands when the command is stopped or
+  killed, and a later, shorter one does not cut it. A pool's is taken before anything is sent: a command that is
+  stopped before its input is out leaves the coin held as well. No time is certain. An honest taker is done within a
+  maker's ten minutes, also one that opens a channel in the round. A stranger that asks for a signature and sends
+  nothing keeps the coin that long from other commands on the wallet, up to three times with each coin of its own: from
+  a `mix` that goes on with it, and from a maker that was started again, which cannot tell its earlier run's holds from
+  another command's.
+- The file is replaced whole, by a new one renamed into its place, so a failed write or a crash loses no claim. The
+  new one belongs to the user the old one did, so a command run as root does not lock the others out of a file
+  that is there already. The directory must be writable, not only the file: a maker checks that before it offers
+  anything.
 - The maker crate still does no I/O: it reaches the file through a `WalletClaims` trait.
 - No mixdepth is reserved for pools: a pool takes a coin of the right size from the mixdepth it is told, and
   pays the next one, as a JoinMarket round does. A coin of the right size comes from a `coinjoin` of that

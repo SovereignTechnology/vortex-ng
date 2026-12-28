@@ -396,10 +396,19 @@ connection open after it, and to pass every call on that connection to the same 
   stops. Makers see ordinary rounds (issue #63; phase 1 of
   bipnip's CoinJoin channel cycle).
 - The commands that spend coins share `<wallet>.claims` beside the wallet file: every coin a maker's round, a
-  `coinjoin`, a pool or `vortexd` holds, until when, and the highest address index handed out on each chain, read and
-  written under a file lock. A coin one of them holds is never put into another's transaction and no address
-  is handed out twice, so a `maker` and `pool` commands can run on one wallet at the same time (issue #51).
-  Stop them all before you update vortex-ng: a command of an older version can miss what a newer one writes.
+  `coinjoin`, a pool or `vortexd` holds, until when, and the highest address index handed out on each chain,
+  read and written under a file lock. A coin one of them holds is never put into another's transaction and no
+  address is handed out twice, so a `maker` and `pool` commands can run on one wallet at the same time (issue
+  #51). All commands on one wallet must come from the same build: stop them all before you update vortex-ng,
+  since one of an older version can miss what a newer one writes. A coin a maker signed for stays held for ten
+  minutes when the round does not finish, and one that went into a pool until twenty minutes after the pool
+  closes: others have the signature, and may still use it. The pool's hold stands from your yes to "Proceed?"
+  on, also when the command is stopped before its input is out; one that ends by itself before that lets go of
+  the coin at once. While it asks, it holds the coin for ten minutes at the most, also when you stop it there.
+  Before each round from its second on, a `mix` waits until its coin is free, for a day at the most each time; a
+  command that takes the coin while a round is starting ends the mix. A maker that was started again waits as
+  well, since it cannot tell its earlier run from another command. The wallet's directory must be writable, not
+  only the files in it.
 - **Tor by default.** `orderbook`, `maker`, `coinjoin` and the pool commands go through a Tor daemon's SOCKS
   port: `127.0.0.1:9050`, or the one `--proxy <address>` names. If none answers there, the command stops
   rather than connect without Tor. Every nick reaches its channels under SOCKS credentials of its own, so Tor
