@@ -43,6 +43,18 @@
   alone in two, both documented differences: the old `"type": "create"` again, and a join request sent from the
   pool's own key, which the harness's rules say a creator does not answer (joinstr-kmp and floresta refuse it too).
   In the other 14 it sides with rust-joinstr (10) or the Python clients (4).
+- `joinstr-interop/run.sh`: joinstr pools that vortex-ng shares with joinstr's own command line client, each run
+  as its users run it, on regtest, in a throwaway VM (it installs packages and runs upstream code). joinstr's
+  daemon and client are at the commit in `docs/upstream-pins.md` and not changed on disk: `peer.py` replaces, in
+  memory, the two functions of the daemon that ask the internet something.
+  `crates/vortex-ng-cli/tests/joinstr_interop.rs` runs two pools of three, one that joinstr's client creates and
+  one that vortex-ng creates, over a relay that only a proxy can reach. All three peers have to come to the same
+  transaction, and it has to confirm. Not covered: Tor, and joinstr's Electrum plugin, and with it the recovery
+  round, which its command line client does not have.
+  Run: `kata-run --net --cwd ~/Projects/vortex-ng -- bash tools/joinstr-interop/run.sh`.
+  **Run 2026-12-27** (Kata, agentrun; joinstr `d1290d6c`, Bitcoin Core 32.1): both pools finished, and each
+  transaction confirmed. joinstr's client registers its coin as its node makes the PSBT, which is version 2 since
+  Bitcoin Core 32: the first run stopped there, because vortex-ng read version 0 only.
 - `jmng-interop/run.sh`: a CoinJoin between a vortex-ng taker and joinmarket-ng's makers over the Nostr message
   channel, on regtest, run from a joinmarket-ng checkout that has the channel (its header says how). It starts
   Bitcoin Core 32.1 with a wallet, funds and starts joinmarket-ng's two test makers with the relay as their only
