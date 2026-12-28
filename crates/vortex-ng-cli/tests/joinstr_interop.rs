@@ -48,9 +48,11 @@ impl Drop for Running {
     }
 }
 
-/// Where everything is.
+/// Where everything is. The directory goes with the test, however that ends.
 struct Place {
     dir: PathBuf,
+    /// A file with the password of our wallets here, made up for this test.
+    password: String,
     rpc: CoreRpc,
     /// The node, and what is in its cookie file.
     node: String,
@@ -61,6 +63,12 @@ struct Place {
     /// joinstr's `cli` directory, and a Python that has what it needs.
     joinstr: PathBuf,
     python: String,
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
 }
 
 /// Start `command`, with its output in `log`.
@@ -149,24 +157,28 @@ impl Theirs {
         theirs
     }
 
-    /// What its command line says to `args`, with `answer` typed at its question.
+    /// What its command line says to `args`, with `answer` typed at its question. It has to end [`SOON`].
     fn say(&self, args: &[&str], answer: &str) -> String {
-        let mut child = Command::new(&self.command[0])
-            .args(&self.command[1..])
-            .args(args)
-            .env("JOINSTR_DIR", &self.dir)
-            .env("JOINSTR_API_URL", &self.api)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut stdin = child.stdin.take().unwrap();
+        let said = self.dir.join("said");
+        let out = std::fs::File::create(&said).unwrap();
+        let mut command = Command::new(&self.command[0]);
+        command.args(&self.command[1..]).args(args);
+        command.env("JOINSTR_DIR", &self.dir);
+        command.env("JOINSTR_API_URL", &self.api);
+        command.stdin(Stdio::piped());
+        command.stdout(out.try_clone().unwrap()).stderr(out);
+        let mut child = Running(command.spawn().unwrap());
+        let mut stdin = child.0.stdin.take().unwrap();
         // It may not ask.
         let _ = stdin.write_all(answer.as_bytes());
         drop(stdin);
-        let said = child.wait_with_output().unwrap();
-        String::from_utf8_lossy(&[said.stdout, said.stderr].concat()).into_owned()
+        let until = Instant::now() + SOON;
+        while child.0.try_wait().unwrap().is_none() {
+            let so_far = || format!("{}\n{}", read(&said), read(&self.log));
+            assert!(Instant::now() < until, "{args:?}: no end\n{}", so_far());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        read(&said)
     }
 
     /// [`Theirs::say`] something that it has to answer with `expected`.
@@ -249,13 +261,10 @@ struct Ours {
 
 impl Ours {
     fn new(place: &Place, name: &str) -> Ours {
-        let password = place.dir.join("password");
-        std::fs::write(&password, "a test password").unwrap();
-        std::fs::set_permissions(&password, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let file = |path: PathBuf| path.to_str().unwrap().to_string();
+        let wallet = place.dir.join(format!("{name}.json"));
         let ours = Ours {
-            wallet: file(place.dir.join(format!("{name}.json"))),
-            password: file(password),
+            wallet: wallet.to_str().unwrap().to_string(),
+            password: place.password.clone(),
         };
         ours.done("new", &["--network", "regtest"]);
         ours
@@ -323,8 +332,12 @@ async fn place() -> Option<(Place, impl Sized)> {
         random_u64()
     ));
     std::fs::create_dir(&dir).unwrap();
+    let password = dir.join("password");
+    std::fs::write(&password, format!("{:016x}", random_u64())).unwrap();
+    std::fs::set_permissions(&password, std::fs::Permissions::from_mode(0o600)).unwrap();
     let place = Place {
         dir,
+        password: password.to_str().unwrap().to_string(),
         rpc,
         node,
         cookie: std::fs::read_to_string(&cookie_file).unwrap(),
@@ -426,7 +439,6 @@ async fn a_pool_that_joinstrs_client_creates() {
         Some([sent(&log)?, creator.sent(&pool)?, joiner.sent(&pool)?])
     });
     coins.check(&place, txid.await);
-    let _ = std::fs::remove_dir_all(&place.dir);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -458,5 +470,4 @@ async fn a_pool_that_vortex_ng_creates() {
         Some([sent(&logs[0])?, sent(&logs[1])?, joiner.sent(&pool)?])
     });
     coins.check(&place, txid.await);
-    let _ = std::fs::remove_dir_all(&place.dir);
 }

@@ -50,7 +50,7 @@ pid=$!
 cookie="$work/data/regtest/.cookie"
 for _ in $(seq 1 60); do [ -s "$cookie" ] && break; sleep 1; done
 [ -s "$cookie" ] || { echo "bitcoind did not start" >&2; exit 97; }
-cli() { "$bin/bitcoin-cli" -regtest -datadir="$work/data" -rpcport="$PORT" -rpcwait "$@"; }
+cli() { "$bin/bitcoin-cli" -regtest -datadir="$work/data" -rpcport="$PORT" -rpcwait -rpcwaittimeout=60 "$@"; }
 # joinstr's client signs with the node's wallet: one for each of its peers in the two pools.
 addresses=
 for wallet in creator joiner joiner2; do
