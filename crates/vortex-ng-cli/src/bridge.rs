@@ -24,6 +24,7 @@ use vortex_ng_node::channel_network;
 use vortex_ng_nostr::socks::Outbound;
 use vortex_ng_onion::{Directory, Tunnel};
 use vortex_ng_round::round::runtime;
+use vortex_ng_round::warn;
 use zeroize::Zeroizing;
 
 use crate::Failure;
@@ -196,10 +197,10 @@ pub(crate) async fn tunnel(
                     .iter()
                     .any(|(bridge, _)| *bridge == announcement.bridge),
             ) {
-                Some(why) => eprintln!("vortex-ng: not using bridge {name}: {why}"),
+                Some(why) => warn(format_args!("not using bridge {name}: {why}")),
                 None => found.push((index, announcement)),
             },
-            Err(why) => eprintln!("vortex-ng: not using bridge {name}: {why}"),
+            Err(why) => warn(format_args!("not using bridge {name}: {why}")),
         }
     }
     if found.is_empty() {
@@ -218,13 +219,13 @@ pub(crate) async fn tunnel(
         } else {
             "named by an earlier `--bridge`; give one with `--directories host:port#id`"
         };
-        eprintln!(
-            "vortex-ng: not using bridge {} for the directory node {}: it announces {} for it, not {} ({why})",
+        warn(format_args!(
+            "not using bridge {} for the directory node {}: it announces {} for it, not {} ({why})",
             short_key(&conflict.bridge),
             conflict.location,
             identity_shown(conflict.announced.as_deref()),
             identity_shown(conflict.used.as_deref()),
-        );
+        ));
     }
     let reached = through.directories().to_vec();
     let chosen = if directories.is_empty() {

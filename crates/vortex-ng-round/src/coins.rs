@@ -16,7 +16,7 @@ use vortex_ng_wallet::PitWallet;
 
 use crate::claims::Claims;
 use crate::podle_log::PodleLog;
-use crate::{Failure, failed, not_mainnet};
+use crate::{Failure, Host, failed, not_mainnet};
 
 /// Which of the wallet's coins a round takes, among those nobody else holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,6 +98,7 @@ pub(crate) fn outpoints_of(coins: &[Coin]) -> Vec<OutPoint> {
 /// of those the wallet has read. It goes into `held` then, and `choose` runs again. The node is asked about chosen
 /// coins only, so it hears of none that the round has no use for.
 pub(crate) fn choose_unspent<T>(
+    host: &dyn Host,
     chain: &impl ChainLookup,
     mixdepth: u32,
     held: &mut HashSet<OutPoint>,
@@ -115,9 +116,9 @@ pub(crate) fn choose_unspent<T>(
         if spent == 0 {
             return Ok(chosen);
         }
-        println!(
+        host.say(format_args!(
             "Left out: {spent} coin(s) of mixdepth {mixdepth} that a transaction in no block yet has spent."
-        );
+        ));
     }
 }
 
@@ -214,6 +215,7 @@ pub(crate) fn commit_to_one(
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
+    use std::sync::Mutex;
 
     use vortex_ng_chain::Utxo;
     use vortex_ng_core::bitcoin::blockdata::constants::genesis_block;
@@ -230,6 +232,31 @@ mod tests {
 
     /// A node that has this coin unspent, and no other; and the coins it was asked about.
     struct Node(OutPoint, RefCell<Vec<OutPoint>>);
+
+    /// A program that has nothing for a round, and keeps what it is told.
+    #[derive(Default)]
+    struct Told(Mutex<Vec<String>>);
+
+    impl Host for Told {
+        fn lnd(&self) -> Result<vortex_ng_ln::lnd::Lnd, Failure> {
+            Err(failed("no LND node"))
+        }
+        fn confirm(&self) -> Result<(), Failure> {
+            Ok(())
+        }
+        fn channels(
+            &self,
+            _: &tokio::runtime::Runtime,
+        ) -> Result<vortex_ng_channel::set::ChannelSet, Failure> {
+            Err(failed("no channels"))
+        }
+        fn log_in_again(&self) -> Option<vortex_ng_chain::CoreRpc> {
+            None
+        }
+        fn say(&self, line: std::fmt::Arguments<'_>) {
+            self.0.lock().unwrap().push(line.to_string());
+        }
+    }
 
     impl ChainLookup for Node {
         fn utxo(&self, outpoint: &OutPoint) -> Result<Option<Utxo>, String> {
@@ -292,6 +319,7 @@ mod tests {
         // The wallet has them all unspent, the node only the second, and another command holds the fourth.
         let node = Node(coins[1], RefCell::default());
         let mut held = HashSet::from([coins[3]]);
+        let host = Told::default();
         let left = |held: &HashSet<OutPoint>| {
             let any = Pick {
                 least: 1,
@@ -307,13 +335,17 @@ mod tests {
             let first = left(held)[0];
             Ok((first, vec![first]))
         };
-        let chosen = choose_unspent(&node, 0, &mut held, first).unwrap();
+        let chosen = choose_unspent(&host, &node, 0, &mut held, first).unwrap();
         assert_eq!(chosen, coins[1]);
         assert_eq!(node.1.take(), coins[..2]);
         assert_eq!(held, HashSet::from([coins[0], coins[3]]));
+        // It is the round's host that hears of it: a daemon may have no standard output to print it on.
+        let told =
+            "Left out: 1 coin(s) of mixdepth 0 that a transaction in no block yet has spent.";
+        assert_eq!(*host.0.lock().unwrap(), [told]);
         // One that takes all it may is left with that one as well.
         let all = |held: &HashSet<OutPoint>| Ok((left(held), left(held)));
-        let chosen = choose_unspent(&node, 0, &mut held, all).unwrap();
+        let chosen = choose_unspent(&host, &node, 0, &mut held, all).unwrap();
         assert_eq!(chosen, [coins[1]]);
         assert_eq!(node.1.take(), [coins[1], coins[2], coins[1]]);
         // Without a coin left, the choice's own error is what is said.
@@ -322,7 +354,7 @@ mod tests {
             left if left.is_empty() => Err(failed("no coin left")),
             left => Ok(((), left)),
         };
-        let Err(Failure::Failed(why)) = choose_unspent(&node, 0, &mut held, none) else {
+        let Err(Failure::Failed(why)) = choose_unspent(&host, &node, 0, &mut held, none) else {
             panic!("they are all spent")
         };
         assert_eq!(why, "no coin left");

@@ -242,6 +242,31 @@ impl Claims {
         })
     }
 
+    /// Hold `coins` for `seconds`, for whoever asks again and again: a hold that has half of that left stays as it is, so
+    /// the file is written only now and then. A coin that another process holds is held beside it, so that nobody can
+    /// take it when that hold ends.
+    pub fn keep_holding(&self, coins: &[OutPoint], seconds: u64) -> Result<(), String> {
+        let holder = self.holder.clone();
+        self.with_lock(true, |state, now| {
+            let enough = now.saturating_add(seconds / 2);
+            let until = now.saturating_add(seconds);
+            let mut changed = false;
+            for coin in coins {
+                let ours = state
+                    .coins
+                    .iter_mut()
+                    .find(|(held, who, _)| held == coin && *who == holder);
+                match ours {
+                    Some((_, _, ends)) if *ends >= enough => continue,
+                    Some((_, _, ends)) => *ends = until,
+                    None => state.coins.push((*coin, holder.clone(), until)),
+                }
+                changed = true;
+            }
+            ((), changed)
+        })
+    }
+
     /// Make sure that claims can be written. A maker asks before it offers anything: it would find out in the middle
     /// of its first round otherwise, and refuse that taker and every one after it.
     pub fn check_writable(&self) -> Result<(), String> {
@@ -451,6 +476,48 @@ mod tests {
         assert!(claims.hold_until(&[coin(1)], kept).unwrap());
         let end = WalletClaims::hold(&claims, &[coin(1), coin(2)], 600).unwrap();
         assert_eq!(end, Some(kept));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_hold_asked_for_again_and_again_is_renewed_and_stands_beside_anothers() {
+        let (dir, wallet) = wallet_in_new_dir("keep");
+        let (maker, daemon) = (
+            Claims::open(&wallet).unwrap(),
+            Claims::open(&wallet).unwrap(),
+        );
+        let now = unix_now();
+        assert!(maker.hold_until(&[coin(1)], now + 600).unwrap());
+        // One of them is the maker's, and stays so. It is not free for a moment once the maker lets it go.
+        daemon.keep_holding(&[coin(1), coin(2)], 1_000).unwrap();
+        let both = HashSet::from([coin(1), coin(2)]);
+        assert_eq!(maker.held_by_others().unwrap(), both);
+        assert_eq!(daemon.held_by_others().unwrap(), HashSet::from([coin(1)]));
+        maker.release(&[coin(1)]).unwrap();
+        assert_eq!(maker.held_by_others().unwrap(), both);
+        assert!(daemon.held_by_others().unwrap().is_empty());
+        // With half of it left nothing is written; with less it starts again, and a longer one is never cut short.
+        let file = dir.join("wallet.json.claims");
+        let ends = |coin: OutPoint| -> u64 {
+            let text = std::fs::read_to_string(&file).unwrap();
+            let line = text
+                .lines()
+                .find(|l| l.contains(&coin.to_string()))
+                .unwrap();
+            line.rsplit(' ').next().unwrap().parse().unwrap()
+        };
+        let hold_anew = |coin: OutPoint, until: u64| {
+            daemon.release(&[coin]).unwrap();
+            assert!(daemon.hold_until(&[coin], until).unwrap());
+        };
+        hold_anew(coin(1), now + 700);
+        hold_anew(coin(2), now + 5_000);
+        daemon.keep_holding(&[coin(1), coin(2)], 1_000).unwrap();
+        assert_eq!((ends(coin(1)), ends(coin(2))), (now + 700, now + 5_000));
+        hold_anew(coin(1), now + 300);
+        daemon.keep_holding(&[coin(1), coin(2)], 1_000).unwrap();
+        assert!(ends(coin(1)) >= now + 1_000);
+        assert_eq!(ends(coin(2)), now + 5_000);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

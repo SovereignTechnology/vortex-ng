@@ -1,6 +1,6 @@
 //! One CoinJoin as the taker, and what keeps its coins and its channel safe.
 
-use std::io::Write;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -25,12 +25,13 @@ use vortex_ng_wallet::MIXDEPTHS;
 use vortex_ng_wallet::file::WalletFile;
 
 use crate::avoid::{AVOID_FOR_SECS, AvoidLog};
+use crate::claims::Claims;
 use crate::coins::{
     Pick, choose_unspent, commit_to_one, open_pit_wallet, outpoints_of, spendable_coins,
     taker_failed,
 };
 use crate::podle_log::PodleLog;
-use crate::{Failure, Host, Pays, Plan, Source, Stage, failed, lnd, network_name};
+use crate::{Failure, Host, Pays, Plan, Source, Stage, failed, lnd, network_name, warn};
 
 /// How long a coinjoin's coins stay held past its round's deadline. The deadline is checked between messages, so
 /// the round may still be answering, signing or checking its last one when the deadline passes.
@@ -58,6 +59,20 @@ fn time_left(by: Option<u64>, wait: u32, now_unix: u64) -> Result<(), Failure> {
         ));
     }
     Ok(())
+}
+
+/// The coins that a round as `plan` says must not spend: those that another command on the wallet holds (a maker's round,
+/// a joinstr pool), and those that the program which runs it wants left alone.
+fn not_to_spend(claims: &Claims, plan: &Plan) -> Result<HashSet<OutPoint>, String> {
+    let mut held = claims.held_by_others()?;
+    held.extend(&plan.leave);
+    Ok(held)
+}
+
+/// Whether a round may broadcast nothing any more at `now_unix`: its coins are held for it until `held_until`, and the
+/// program that runs it may have set an earlier end ([`Plan::broadcast_by`]).
+fn time_is_up(now_unix: u64, held_until: u64, by: Option<u64>) -> bool {
+    now_unix >= held_until || by.is_some_and(|by| now_unix >= by)
 }
 
 /// The most each maker may charge in a round that may cost `most` sat in all: an equal share of what the mining fee is
@@ -136,16 +151,6 @@ const ASK_AGAIN: Duration = Duration::from_secs(2);
 
 /// Bitcoin Core's answer while it starts (`RPC_IN_WARMUP`).
 const RPC_IN_WARMUP: i32 = -28;
-
-/// Print a line where the reader of the output being gone must not stop the command: `println!` panics then.
-fn say(text: impl std::fmt::Display) {
-    let _ = writeln!(std::io::stdout(), "{text}");
-}
-
-/// [`say`], for what goes to stderr.
-fn warn(text: impl std::fmt::Display) {
-    let _ = writeln!(std::io::stderr(), "vortex-ng: {text}");
-}
 
 /// Ask the node something at a round's end, through a restart of it: one that does not answer, or is still starting,
 /// is logged in to again (Bitcoin Core has a new cookie after a restart) and asked once more, until `ran_out`. Any
@@ -263,25 +268,45 @@ pub fn funding_copy(wallet: &Path, txid: &Txid) -> PathBuf {
     PathBuf::from(path)
 }
 
-/// The channel a round opens, from the node's open until the round's transaction is out. Until
-/// [`Opening::sending`] the command has neither broadcast the signed transaction nor kept a copy of it, so however
-/// it ends, dropping this lets the channel go: cancelled before the peer signed, abandoned after. From then on it
-/// is never let go, since the transaction may be out: a channel abandoned while its funding can still confirm loses
-/// its coins.
-struct Opening {
-    open: Option<Box<dyn PendingChannel>>,
-    sending: bool,
-    /// The wallet file, which the signed transaction is kept beside ([`funding_copy`]).
-    wallet: PathBuf,
+/// Keep the signed transaction `tx`, which funds a channel, in its file beside the wallet file `wallet`
+/// ([`funding_copy`]). Nobody broadcasts it before that. An error says where it could not be kept.
+pub fn keep_funding(wallet: &Path, tx: &Transaction) -> Result<PathBuf, String> {
+    let copy = funding_copy(wallet, &tx.compute_txid());
+    match crate::files::replace(&copy, &format!("{}\n", serialize_hex(tx))) {
+        Ok(()) => Ok(copy),
+        Err(e) => Err(format!(
+            "the signed transaction could not be kept in {} ({e})",
+            copy.display()
+        )),
+    }
 }
 
-impl Opening {
-    /// No channel yet, for a round of the wallet file `wallet`.
-    fn none(wallet: &Path) -> Opening {
+/// The channel a round opens, from the node's open until the round's transaction is out. Until
+/// [`Opening::sending`] the signed transaction has gone nowhere but to the owner's Bitcoin node, which is asked whether
+/// it would take it. So however the round ends, dropping this lets the channel go: cancelled before the peer signed,
+/// abandoned after. From then on it is never let go, since the transaction may be out: a channel abandoned while its
+/// funding can still confirm loses its coins.
+struct Opening<'a> {
+    open: Option<Box<dyn PendingChannel>>,
+    /// The signed transaction has left the round, or is about to: the channel stays.
+    sending: bool,
+    /// It is in its file beside the wallet ([`funding_copy`]).
+    kept: bool,
+    /// The wallet file.
+    wallet: PathBuf,
+    /// The program that runs the round.
+    host: &'a dyn Host,
+}
+
+impl<'a> Opening<'a> {
+    /// No channel yet, for a round of the wallet file `wallet` that `host` runs.
+    fn none(wallet: &Path, host: &'a dyn Host) -> Opening<'a> {
         Opening {
             open: None,
             sending: false,
+            kept: false,
             wallet: wallet.to_owned(),
+            host,
         }
     }
 
@@ -299,49 +324,61 @@ impl Opening {
     /// Have the peer sign for the round's transaction: only once it has may the taker sign.
     fn verify(&mut self, tx: &Transaction, prevouts: &[TxOut]) -> Result<(), String> {
         let copy = funding_copy(&self.wallet, &tx.compute_txid());
+        let host = self.host;
         let open = self.channel()?;
         if let Some(at) = funding_at(tx, open.funding_script()) {
             // Killed from here on, the command cannot let the channel go, and the node may hold it before this
             // command hears of it: so whoever stops the command knows by now where to look, and what to do.
-            println!(
+            host.say(format_args!(
                 "Asking the channel's peer to sign for {at}. If this command is stopped and the LND node lists a \
                  pending channel there, abandon that channel only if there has been no {}, and no such file \
                  ending in .new: the signed transaction is kept there before it is broadcast.",
                 copy.display()
-            );
+            ));
         }
         open.verify(tx, prevouts).map_err(|e| e.to_string())?;
         if let Some(funding) = open.funding() {
-            println!("The channel is pending at {funding}: its peer has signed.");
+            host.say(format_args!(
+                "The channel is pending at {funding}: its peer has signed."
+            ));
         }
         Ok(())
     }
 
-    /// The round's transaction `tx` is about to be kept beside the wallet, then broadcast: from here the channel stays,
-    /// whatever happens. An error means that nothing may be broadcast. The channel stays then too: a disk that failed
-    /// to keep the copy cannot be trusted to say that there is none, and whoever finds one may send it.
+    /// The signed transaction `tx` leaves the round here, to be broadcast next: from now on the channel stays, whatever
+    /// happens. The program that runs the round hears of it first ([`Stage::Broadcasting`]), then it is kept beside the
+    /// wallet. An error from either means that nothing may be broadcast. The channel stays then too: a disk that failed
+    /// to write a file cannot be trusted to say that there is none, and whoever finds the transaction may send it.
     fn sending(&mut self, tx: &Transaction) -> Result<(), String> {
+        self.sending = true;
+        let funding = self.funding();
+        self.host
+            .reached(Stage::Broadcasting { tx, funding })
+            .map_err(|e| format!("{e}: the round did not broadcast its transaction"))?;
         if self.open.is_none() {
             return Ok(());
         }
-        self.sending = true;
-        let txid = tx.compute_txid();
-        let copy = funding_copy(&self.wallet, &txid);
-        crate::files::replace(&copy, &format!("{}\n", serialize_hex(tx))).map_err(|e| {
-            format!(
-                "the signed transaction could not be kept in {} ({e}), so this command did not broadcast it. Unless \
-                 you send it yourself, from that file or from one beside it that ends in .new, the pending channel \
-                 is safe to abandon by hand",
-                copy.display()
-            )
-        })?;
-        say(format_args!(
-            "Broadcasting {txid}: from here the channel is not to be abandoned. The signed transaction is in {}, to \
+        let copy = keep_funding(&self.wallet, tx)
+            .map_err(|e| format!("{e}: the round did not broadcast it"))?;
+        self.kept = true;
+        self.host.say(format_args!(
+            "Broadcasting {}: from here the channel is not to be abandoned. The signed transaction is in {}, to \
              send by hand (`bitcoin-cli sendrawtransaction`) if this command is stopped and the node does not have \
              it. Delete the file once the channel is open.",
+            tx.compute_txid(),
             copy.display()
         ));
         Ok(())
+    }
+
+    /// Send `tx` with `send`, if [`Opening::sending`] lets it go.
+    fn send<T>(
+        &mut self,
+        tx: &Transaction,
+        send: impl FnOnce() -> Result<T, Failure>,
+    ) -> Result<T, Failure> {
+        self.sending(tx).map_err(failed)?;
+        send()
     }
 
     /// The channel's funding output, once its peer has signed for it.
@@ -356,13 +393,14 @@ impl Opening {
     }
 }
 
-impl Drop for Opening {
+impl Drop for Opening<'_> {
     fn drop(&mut self) {
         let Some(open) = self.open.take() else {
             return;
         };
+        let host = self.host;
         match open.funding() {
-            Some(funding) if self.sending => warn(format_args!(
+            Some(funding) if self.kept => host.warn(format_args!(
                 "the channel at {funding} stays pending on the LND node: this command did not see its transaction go \
                  out, but it may be out, or sent later, and if it confirms the channel opens. Look for the signed \
                  transaction in {}, and send it by hand if the node has not taken it. Do not abandon the channel \
@@ -371,22 +409,30 @@ impl Drop for Opening {
                 funding_copy(&self.wallet, &funding.txid).display(),
                 open.capacity_sat()
             )),
+            Some(funding) if self.sending => host.warn(format_args!(
+                "the channel at {funding} stays pending on the LND node: this command did not broadcast its \
+                 transaction, but could not write it down as it should either. Abandon the channel by hand only if \
+                 there is no {}, and no such file ending in .new: whoever finds the transaction there can send it, \
+                 and the channel's {} sat would be lost.",
+                funding_copy(&self.wallet, &funding.txid).display(),
+                open.capacity_sat()
+            )),
             Some(funding) => match open.abandon() {
-                Ok(()) => say(format_args!(
+                Ok(()) => host.say(format_args!(
                     "The pending channel {funding} was abandoned: its transaction never went out."
                 )),
-                Err(e) => warn(format_args!(
+                Err(e) => host.warn(format_args!(
                     "the pending channel {funding} could not be abandoned ({e}). Its transaction never went out, so \
                      it is safe to abandon by hand."
                 )),
             },
             None => match open.cancel() {
                 Ok(None) => {}
-                Ok(Some(funding)) => say(format_args!(
+                Ok(Some(funding)) => host.say(format_args!(
                     "The node went on with the open although its verify failed; the pending channel {funding} was \
                      abandoned: its transaction was never signed."
                 )),
-                Err(e) => warn(format_args!(
+                Err(e) => host.warn(format_args!(
                     "the channel's open could not be cancelled: {e}"
                 )),
             },
@@ -423,18 +469,18 @@ pub const MAX_CHANNEL_WAIT: u32 = 120;
 
 /// What a coinjoin does between its round's steps: it records the commitment as used right before the first maker
 /// hears it, and has the peer of the channel it opens, if any, sign before the taker does.
-struct Steps<'a> {
+struct Steps<'a, 'h> {
     log: &'a mut PodleLog,
     commitment: [u8; 32],
     /// Nothing is recorded, and no maker filled, from this moment on.
     by: Instant,
-    channel: Option<&'a mut Opening>,
+    channel: Option<&'a mut Opening<'h>>,
     limit: Option<CostLimit>,
     /// Tells the program that runs the round how far it has come.
     reached: &'a (dyn Fn(Stage<'_>) -> Result<(), String> + Sync),
 }
 
-impl RoundSteps for Steps<'_> {
+impl RoundSteps for Steps<'_, '_> {
     /// Another command on this wallet may have used the commitment since it was picked (while the offers came in,
     /// say): then it is not sent. Nor is it for a channel whose open ended meanwhile.
     fn before_fill(&mut self) -> Result<(), String> {
@@ -532,13 +578,13 @@ pub fn coinjoin(
             }
         },
     };
-    // Coins another command on this wallet holds (a maker's round, a joinstr pool) are not ours to spend. Nor are those
-    // that a transaction in no block yet spends (`choose_unspent`): they would only end the round further down.
-    let mut held = claims.held_by_others().map_err(failed)?;
+    // A coin that a transaction in no block yet spends goes in there too, once it is chosen (`choose_unspent`): it would
+    // only end the round further down.
+    let mut held = not_to_spend(&claims, plan).map_err(failed)?;
     // A sweep's coins: all of the mixdepth it may spend. The amount the offers are chosen for is what is left
     // after the most the makers may charge and the mining fee estimate; the round itself pays that or less.
     let to_sweep = if sweep {
-        let coins = choose_unspent(&chain, mixdepth, &mut held, |held| {
+        let coins = choose_unspent(host, &chain, mixdepth, &mut held, |held| {
             let coins = spendable_coins(pick, &pit_wallet, mixdepth, height, held)?;
             let all = outpoints_of(&coins);
             Ok((coins, all))
@@ -601,7 +647,7 @@ pub fn coinjoin(
     let (inputs, podle, committed) = match &lnd {
         Some(lnd) => {
             let merge = plan.source == Source::Lnd { merge: true };
-            let selection = choose_unspent(&chain, mixdepth, &mut held, |held| {
+            let selection = choose_unspent(host, &chain, mixdepth, &mut held, |held| {
                 let spend = lnd::Spend { merge, held };
                 let selection = lnd::select(lnd, &cfg, &pit_wallet, mixdepth, height, &log, spend)?;
                 let committed = vec![selection.committed.0];
@@ -612,7 +658,7 @@ pub fn coinjoin(
         None => {
             let chosen = match to_sweep {
                 Some(coins) => coins,
-                None => choose_unspent(&chain, mixdepth, &mut held, |held| {
+                None => choose_unspent(host, &chain, mixdepth, &mut held, |held| {
                     let candidates = spendable_coins(pick, &pit_wallet, mixdepth, height, held)?;
                     let coins = choose_coins(&cfg, candidates).map_err(taker_failed)?;
                     let chosen = outpoints_of(&coins);
@@ -711,13 +757,13 @@ pub fn coinjoin(
     };
     let total: u64 = inputs.iter().map(|(_, out)| out.value.to_sat()).sum();
     if sweep {
-        println!(
+        host.say(format_args!(
             "Sweep of mixdepth {mixdepth} ({} coin(s), {total} sat) in the {pit_name} pit with {makers} makers, to \
              {to}, with no change: the amount is what is left once the chosen makers and the mining fee are paid.",
             inputs.len()
-        );
+        ));
     } else {
-        println!(
+        host.say(format_args!(
             "CoinJoin of {amount} sat in the {pit_name} pit with {makers} makers, from {} ({} coin(s), \
          {total} sat), to {to}.",
             if lnd.is_some() {
@@ -728,16 +774,16 @@ pub fn coinjoin(
                 format!("mixdepth {mixdepth}")
             },
             inputs.len(),
-        );
+        ));
     }
     if let Some((_, coin)) = &committed {
         let sats = coin.value.to_sat();
-        println!(
+        host.say(format_args!(
             "Change goes back to the LND node. The node cannot prove a commitment, so one comes from a \
              {sats} sat coin of mixdepth {mixdepth}: the makers see that coin, and can link it to this round."
-        );
+        ));
     }
-    println!(
+    host.say(format_args!(
         "Each maker's fee is at most {max_maker_fee} sat; mining fee rate {} sat/vB; makers without a \
          fidelity bond {}.",
         fee_rate_sat_per_kwu.div_ceil(250),
@@ -746,26 +792,26 @@ pub fn coinjoin(
         } else {
             "may charge a fee"
         }
-    );
+    ));
     if min_makers < makers {
-        println!(
+        host.say(format_args!(
             "If makers fail, the round goes on with as few as {min_makers}: a smaller anonymity set."
-        );
+        ));
         if sweep {
             // The amount is fixed when the makers are filled, and there is no change to give a fee back to.
-            println!(
+            host.say(format_args!(
                 "A sweep has no change, so the fee of each maker left out goes to the miners: at most {} sat.",
                 max_maker_fee.saturating_mul((makers - min_makers) as u64)
-            );
+            ));
         }
     }
     if let Some((_, request)) = &to_open
         && request.announce
     {
-        println!(
+        host.say(format_args!(
             "The channel is announced: its funding output will be published as a channel with both nodes' \
              keys. The round's other outputs stay hidden; this one does not."
-        );
+        ));
     }
     host.confirm()?;
 
@@ -783,7 +829,7 @@ pub fn coinjoin(
     // Then the Lightning channel's open: the node agrees it with its peer and names the output to pay. It
     // comes right before the round's window, since the peer now waits FUNDING_WINDOW at most; and before the
     // coins' hold and the commitment's record, so that an open the peer refuses costs neither.
-    let mut pending = Opening::none(wallet_path);
+    let mut pending = Opening::none(wallet_path, host);
     let mut taker = match (made, &to_open) {
         (Some(taker), _) => taker,
         (None, Some((node, request))) => {
@@ -871,11 +917,11 @@ pub fn coinjoin(
         None => Avoid::default(),
     };
     if !avoid.nicks.is_empty() || !avoid.bonds.is_empty() {
-        println!(
+        host.say(format_args!(
             "Leaving out {} maker nick(s) and {} bond(s) used before (<wallet>.avoid).",
             avoid.nicks.len(),
             avoid.bonds.len()
-        );
+        ));
     }
     // Another command holding the wallet's files may have kept this one waiting for them, or the node been slow (and
     // a hold already over is not kept on disk).
@@ -941,8 +987,7 @@ pub fn coinjoin(
     // Every maker has signed by now, and a channel's peer: a node that is restarting is waited for, while the coins
     // are held.
     let ran_out = || {
-        unix_now() >= held_until
-            || plan.broadcast_by.is_some_and(|by| unix_now() >= by)
+        time_is_up(unix_now(), held_until, plan.broadcast_by)
             || lease
                 .as_ref()
                 .is_some_and(|lease| Instant::now() >= lease.expires())
@@ -991,23 +1036,15 @@ pub fn coinjoin(
     // back from here: the node could pick one and conflict with it. The hold in `<wallet>.claims` runs out
     // by itself, and the node's lease is kept (a day, or past the mempool's expiry). If the node does not
     // take the longer lease, the one it has runs on, and it may offer the coins again sooner. A channel the
-    // round funds stays on its node for the same reason. All of this holds from the moment there may be a copy of
-    // the transaction, broadcast or not, since whoever finds it may send it. Not kept, it is not broadcast: the
-    // channel could open only with this transaction, and whoever finds no copy takes the channel for one to abandon.
-    let sending = pending.sending(&tx).and_then(|()| {
-        let funding = pending.funding();
-        host.reached(Stage::Broadcasting { tx: &tx, funding })
-            .map_err(|e| format!("{e}: this command did not broadcast the transaction"))
+    // round funds stays on its node for the same reason. All of this holds from the moment somebody else may have the
+    // transaction, broadcast or not, since whoever finds it may send it. Not kept, it is not broadcast: the channel
+    // could open only with this transaction, and whoever finds no copy takes the channel for one to abandon.
+    let broadcast = pending.send(&tx, || {
+        let sent = ask_through_restart(&mut chain, network, log_in_again, ran_out, |chain| {
+            chain.broadcast(&tx)
+        });
+        broadcast_end(sent, &tx)
     });
-    let broadcast = match sending {
-        Ok(()) => {
-            let sent = ask_through_restart(&mut chain, network, log_in_again, ran_out, |chain| {
-                chain.broadcast(&tx)
-            });
-            broadcast_end(sent, &tx)
-        }
-        Err(e) => Err(failed(e)),
-    };
     if let Some(lease) = lease {
         let held = if broadcast.is_ok() {
             lease.hold_past_mempool_expiry()
@@ -1015,7 +1052,7 @@ pub fn coinjoin(
             lease.hold_for_a_day()
         };
         if let Err(e) = held {
-            warn(format_args!(
+            host.warn(format_args!(
                 "the node did not extend its lease on the round's coins ({e}): it may offer them for another spend \
                  within twenty minutes, before the round confirms."
             ));
@@ -1038,21 +1075,20 @@ pub fn coinjoin(
         .filter(|out| out.script_pubkey == change)
         .map(|out| out.value.to_sat())
         .sum();
-    // The round is done, so a reader gone from the output changes nothing about how it ended.
-    say(format_args!("Broadcast {txid}"));
+    host.say(format_args!("Broadcast {txid}"));
     if let Some((funding, capacity)) = pending.funded() {
-        say(format_args!(
+        host.say(format_args!(
             "Channel funded: {funding}, {capacity} sat. The node opens it once the transaction confirms."
         ));
     }
     if taker.makers_in_round() < makers {
-        say(format_args!(
+        host.say(format_args!(
             "{} of the {makers} makers asked for took part.",
             taker.makers_in_round()
         ));
     }
     // What the round cost, and how much of it the miners got: their part includes what the makers put towards it.
-    say(format_args!(
+    host.say(format_args!(
         "{amount} sat to {to}; {} sat in maker and mining fees; {kept} sat change. The transaction pays {} sat \
          to the miners.",
         total.saturating_sub(amount).saturating_sub(kept),
@@ -1117,10 +1153,10 @@ mod tests {
         assert!(open(Network::Signet).is_ok());
     }
 
-    /// A program whose round must not come as far as asking it for anything.
-    struct Untouched;
+    /// A program that is asked for nothing, and hears how far the round has come.
+    struct Program<F: Fn(Stage<'_>) -> Result<(), String>>(F);
 
-    impl Host for Untouched {
+    impl<F: Fn(Stage<'_>) -> Result<(), String> + Sync> Host for Program<F> {
         fn lnd(&self) -> Result<vortex_ng_ln::lnd::Lnd, Failure> {
             unreachable!()
         }
@@ -1133,12 +1169,15 @@ mod tests {
         fn log_in_again(&self) -> Option<CoreRpc> {
             unreachable!()
         }
+        fn reached(&self, stage: Stage<'_>) -> Result<(), String> {
+            (self.0)(stage)
+        }
     }
 
-    #[test]
-    fn a_round_takes_nothing_from_a_node_on_another_network() {
+    /// A sweep of a wallet in a new directory, which is to be removed.
+    fn sweep(name: &str) -> (PathBuf, Plan) {
         let dir = std::env::temp_dir().join(format!(
-            "vortex-ng-other-network-{:016x}",
+            "vortex-ng-{name}-{:016x}",
             vortex_ng_core::tx::random_u64()
         ));
         std::fs::create_dir(&dir).unwrap();
@@ -1160,16 +1199,52 @@ mod tests {
             source: Source::Wallet,
             pays: Pays::Wallet,
             spends: None,
+            leave: Vec::new(),
             broadcast_by: None,
         };
+        (dir, plan)
+    }
+
+    #[test]
+    fn a_round_leaves_alone_what_others_hold_and_what_its_program_says() {
+        let coin = |byte: u8| OutPoint {
+            txid: Txid::from_byte_array([byte; 32]),
+            vout: 0,
+        };
+        let (dir, mut plan) = sweep("leaves");
+        plan.leave = vec![coin(2)];
+        let [other, own] = [(); 2].map(|()| Claims::open(&plan.wallet).unwrap());
+        let until = unix_now() + 600;
+        assert!(other.hold_until(&[coin(1)], until).unwrap());
+        assert!(own.hold_until(&[coin(3)], until).unwrap());
+        // Nobody holds the second one. The third is the round's own.
+        let left = not_to_spend(&own, &plan).unwrap();
+        assert_eq!(left, HashSet::from([coin(1), coin(2)]));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_round_takes_nothing_from_a_node_on_another_network() {
+        let (dir, plan) = sweep("other-network");
         let file = WalletFile::generate(Network::Signet, 12, 0).unwrap();
         let node = RestartingNode::start(0, false);
         let chain = node.mix_node(Duration::from_secs(20)).chain;
-        let refused = coinjoin(&plan, &file, chain, &Untouched);
+        let refused = coinjoin(&plan, &file, chain, &Program(|_| unreachable!()));
         let Err(Failure::Failed(why)) = refused else {
             panic!("a round went on with a node on another network")
         };
         assert_eq!(why, "the Bitcoin node is on regtest, not signet");
+        // Nor is the node asked for a round that could not end in its time.
+        let late = Plan {
+            broadcast_by: Some(1),
+            ..plan
+        };
+        let chain = node.mix_node(Duration::from_secs(20)).chain;
+        let refused = coinjoin(&late, &file, chain, &Program(|_| unreachable!()));
+        assert!(
+            matches!(&refused, Err(Failure::Failed(why)) if why.contains("too little time is left")),
+            "{refused:?}"
+        );
         // Not even the files a round keeps beside its wallet were made.
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         std::fs::remove_dir(&dir).unwrap();
@@ -1269,6 +1344,13 @@ mod tests {
         }
     }
 
+    /// A round of the wallet file `wallet` with `pending` for its channel.
+    fn opening<'a>(pending: FakePending, wallet: &Path, host: &'a dyn Host) -> Opening<'a> {
+        let mut opening = Opening::none(wallet, host);
+        opening.open = Some(Box::new(pending));
+        opening
+    }
+
     fn paying(outputs: &[(u64, &Script)]) -> Transaction {
         Transaction {
             version: vortex_ng_core::bitcoin::transaction::Version::TWO,
@@ -1308,17 +1390,15 @@ mod tests {
         let run = |most: u64, stop_at: Option<&str>| {
             let ended = Arc::new(std::sync::Mutex::new(Vec::new()));
             let heard = std::sync::Mutex::new(Vec::new());
-            let mut pending = Opening {
-                open: Some(Box::new(FakePending {
-                    script: channel.clone(),
-                    funding: None,
-                    given_up: false,
-                    peer_signs: true,
-                    ended: Arc::clone(&ended),
-                })),
-                sending: false,
-                wallet: wallet.clone(),
+            let fake = FakePending {
+                script: channel.clone(),
+                funding: None,
+                given_up: false,
+                peer_signs: true,
+                ended: Arc::clone(&ended),
             };
+            let program = Program(|_| unreachable!());
+            let mut pending = opening(fake, &wallet, &program);
             let reached = |stage: Stage<'_>| {
                 let (name, at) = match stage {
                     Stage::AskingPeer { funding } => ("asking", funding),
@@ -1414,6 +1494,12 @@ mod tests {
         // However long what comes before it took, the round's own time starts only with all of it left.
         let window = |by| round_window(15, true, Some(by), 1_000, Instant::now());
         assert!(window(1_315).is_ok() && window(1_314).is_err());
+
+        // It broadcasts nothing from its end on, whichever of the two comes first.
+        assert!(!time_is_up(1_314, 1_400, Some(1_315)));
+        assert!(time_is_up(1_315, 1_400, Some(1_315)));
+        assert!(!time_is_up(1_399, 1_400, None));
+        assert!(time_is_up(1_400, 1_400, Some(1_500)));
     }
 
     #[test]
@@ -1432,20 +1518,39 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         let wallet = dir.join("wallet.json");
         let copy = funding_copy(&wallet, &tx.compute_txid());
+        let funding = OutPoint {
+            txid: tx.compute_txid(),
+            vout: 0,
+        };
+        // The program that runs the round hears of the signed transaction before a copy of it is anywhere, and may
+        // refuse to go on.
+        let refuses = std::sync::atomic::AtomicBool::new(false);
+        let program = Program(|stage| {
+            let Stage::Broadcasting {
+                tx: signed,
+                funding: at,
+            } = stage
+            else {
+                unreachable!()
+            };
+            assert_eq!((signed, at), (&tx, Some(funding)));
+            assert!(!copy.exists(), "kept before the program heard of it");
+            if refuses.load(Ordering::SeqCst) {
+                return Err("could not be written down".into());
+            }
+            Ok(())
+        });
         // How the round's channel ends, given what the round did with it before the command returned.
         let after = |peer_signs: bool, round: &dyn Fn(&mut Opening)| {
             let ended = Arc::new(std::sync::Mutex::new(Vec::new()));
-            let mut pending = Opening {
-                open: Some(Box::new(FakePending {
-                    script: ScriptBuf::new(),
-                    funding: None,
-                    given_up: false,
-                    peer_signs,
-                    ended: Arc::clone(&ended),
-                })),
-                sending: false,
-                wallet: wallet.clone(),
+            let fake = FakePending {
+                script: ScriptBuf::new(),
+                funding: None,
+                given_up: false,
+                peer_signs,
+                ended: Arc::clone(&ended),
             };
+            let mut pending = opening(fake, &wallet, &program);
             round(&mut pending);
             drop(pending);
             ended.lock().unwrap().clone()
@@ -1468,31 +1573,48 @@ mod tests {
         assert!(
             after(true, &|pending| {
                 pending.verify(&tx, &[]).unwrap();
-                pending.sending(&tx).unwrap();
+                assert!(pending.send(&tx, || Ok(())).is_ok());
                 let kept = std::fs::read_to_string(&copy).unwrap();
                 assert_eq!(kept.trim_end(), serialize_hex(&tx));
             })
             .is_empty()
         );
+        std::fs::remove_file(&copy).unwrap();
         // The transaction is out: the channel stays, and is named.
         assert!(
             after(true, &|pending| {
                 pending.verify(&tx, &[]).unwrap();
-                pending.sending(&tx).unwrap();
-                let funding = OutPoint {
-                    txid: tx.compute_txid(),
-                    vout: 0,
-                };
+                assert!(pending.send(&tx, || Ok(())).is_ok());
                 assert_eq!(pending.funded(), Some((funding, 1_000_000)));
             })
             .is_empty()
         );
         std::fs::remove_file(&copy).unwrap();
-        // No copy can be kept, so nothing may be broadcast. The channel stays, however far the disk got: here not even
+        let refused = |pending: &mut Opening| {
+            let sent = || -> Result<(), Failure> { panic!("it was sent all the same") };
+            match pending.send(&tx, sent) {
+                Err(Failure::Failed(why)) => why,
+                _ => panic!("no reason is given"),
+            }
+        };
+        // The program could not write it down: no copy is made and nothing is broadcast. What the program has on its
+        // disk is not known here, so the channel stays.
+        refuses.store(true, Ordering::SeqCst);
+        assert!(
+            after(true, &|pending| {
+                pending.verify(&tx, &[]).unwrap();
+                let why = refused(pending);
+                assert!(why.contains("written down: the round did not broadcast"));
+            })
+            .is_empty()
+        );
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        refuses.store(false, Ordering::SeqCst);
+        // No copy can be kept, so nothing is broadcast. The channel stays, however far the disk got: here not even
         // the directory is there, and there the new file cannot be made.
         let not_kept = |pending: &mut Opening| {
             pending.verify(&tx, &[]).unwrap();
-            let why = pending.sending(&tx).unwrap_err();
+            let why = refused(pending);
             assert!(why.contains("did not broadcast"), "{why}");
         };
         let no_directory = |pending: &mut Opening| {
@@ -1502,11 +1624,21 @@ mod tests {
         assert!(after(true, &no_directory).is_empty());
         std::fs::create_dir(format!("{}.new", copy.display())).unwrap();
         assert!(after(true, &not_kept).is_empty());
-        // A round without a channel has none to verify for, nothing to keep, and nothing to say.
-        let mut none = Opening::none(&wallet);
+        // A round without a channel has none to verify for and nothing to keep. Its program hears of the transaction.
+        std::fs::remove_dir(format!("{}.new", copy.display())).unwrap();
+        let heard = AtomicUsize::new(0);
+        let program = Program(|stage| {
+            assert!(matches!(stage, Stage::Broadcasting { funding: None, .. }));
+            heard.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+        let mut none = Opening::none(&wallet, &program);
         assert!(none.verify(&tx, &[]).is_err());
-        none.sending(&tx).unwrap();
+        assert!(none.send(&tx, || Ok(())).is_ok());
+        assert_eq!(heard.load(Ordering::SeqCst), 1);
         assert_eq!(none.funded(), None);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        drop(none);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1701,17 +1833,15 @@ mod tests {
         let wallet = dir.join("wallet.json");
         let mut log = PodleLog::open(&wallet).unwrap();
         let mut before_fill = |given_up: bool| {
-            let mut pending = Opening {
-                open: Some(Box::new(FakePending {
-                    script: ScriptBuf::new(),
-                    funding: None,
-                    given_up,
-                    peer_signs: true,
-                    ended: Arc::default(),
-                })),
-                sending: false,
-                wallet: wallet.clone(),
+            let fake = FakePending {
+                script: ScriptBuf::new(),
+                funding: None,
+                given_up,
+                peer_signs: true,
+                ended: Arc::default(),
             };
+            let program = Program(|_| unreachable!());
+            let mut pending = opening(fake, &wallet, &program);
             Steps {
                 log: &mut log,
                 commitment: [7; 32],
