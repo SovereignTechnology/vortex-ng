@@ -59,7 +59,8 @@ jobs:
           tar -xzf "$RUNNER_TEMP/gitleaks.tgz" -C "$RUNNER_TEMP" gitleaks
       # Both scans are needed. The files show what is there now. The commits show a secret that was
       # added and then removed again: it is public all the same. First-parent diffs, because git log
-      # shows nothing of a merge commit by itself.
+      # shows nothing of a merge commit by itself; --text, because it shows nothing of a file that
+      # .gitattributes marks as binary.
       - name: every file
         run: '"$RUNNER_TEMP/gitleaks" dir --redact --no-banner .'
       - name: every commit
@@ -71,7 +72,7 @@ jobs:
         # gitleaks says "no leaks found" when git cannot read the range. The first line fails instead.
         run: |
           git rev-list --count "$RANGE"
-          "$RUNNER_TEMP/gitleaks" git --redact --no-banner --log-opts="--diff-merges=first-parent $RANGE" .
+          "$RUNNER_TEMP/gitleaks" git --redact --no-banner --log-opts="--text --diff-merges=first-parent $RANGE" .
 
   deny:
     name: cargo deny

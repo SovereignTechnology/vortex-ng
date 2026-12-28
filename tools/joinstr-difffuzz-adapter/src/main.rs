@@ -281,6 +281,7 @@ fn registration(args: &Value) -> Reply {
         &mine.script_pubkey(),
         t.peers,
         &key.inner,
+        Some(&funding),
     )
     .map_err(|e| rej("registration", e))?;
     Ok(json!({"psbt": psbt.to_string(), "output_sats": sats}))

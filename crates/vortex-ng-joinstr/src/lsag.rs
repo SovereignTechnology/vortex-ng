@@ -314,8 +314,16 @@ pub fn canonical_key_image(y0: &str) -> Option<[u8; 33]> {
     PublicKey::from_slice(&bytes).ok().map(|p| p.serialize())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many signatures this thread has checked: each takes work for every key in the ring.
+    pub(crate) static CHECKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Whether `signature` is a valid ring signature of `message` under the ring `keys` (any order).
 pub fn verify(message: &[u8], signature: &Signature, keys: &[PublicKey]) -> bool {
+    #[cfg(test)]
+    CHECKED.with(|checked| checked.set(checked.get() + 1));
     let ctx = Ctx {
         secp: Secp256k1::new(),
     };
