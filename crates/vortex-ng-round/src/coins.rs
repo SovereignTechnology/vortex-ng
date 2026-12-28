@@ -9,8 +9,8 @@ use vortex_ng_core::bitcoin::{OutPoint, TxOut};
 use vortex_ng_core::lnclose::CloseEvidence;
 use vortex_ng_core::offer::Pit;
 use vortex_ng_taker::{
-    Coin, PODLE_MIN_CONFIRMATIONS, PODLE_MIN_PERCENT, TakerConfig, TakerError, choose_coins,
-    least_sweep_amount, podle_for,
+    Coin, PODLE_MIN_CONFIRMATIONS, PODLE_MIN_PERCENT, TakerConfig, TakerError, least_sweep_amount,
+    podle_for,
 };
 use vortex_ng_wallet::PitWallet;
 
@@ -88,22 +88,37 @@ fn confirmed_coins_with_origin(
         .collect())
 }
 
-/// The coins of `mixdepth` that look unspent to the wallet and are not: a transaction spends them that is in no block
-/// yet, or in none of those the wallet has read.
-pub(crate) fn spent_meanwhile(
+/// The outpoints of `coins`.
+pub(crate) fn outpoints_of(coins: &[Coin]) -> Vec<OutPoint> {
+    coins.iter().map(|coin| coin.utxo.outpoint).collect()
+}
+
+/// What `choose` makes of the coins of `mixdepth` that are not in `held`, and which of the wallet's coins that takes.
+/// One of them can look unspent to the wallet and not be: a transaction spends it that is in no block yet, or in none
+/// of those the wallet has read. It goes into `held` then, and `choose` runs again. The node is asked about chosen
+/// coins only, so it hears of none that the round has no use for.
+pub(crate) fn choose_unspent<T>(
     chain: &impl ChainLookup,
-    pit_wallet: &PitWallet,
     mixdepth: u32,
-    height: u32,
-) -> Result<Vec<OutPoint>, Failure> {
-    let mut spent = Vec::new();
-    for coin in confirmed_coins(pit_wallet, mixdepth, height)? {
-        let outpoint = coin.utxo.outpoint;
-        if chain.utxo(&outpoint).map_err(failed)?.is_none() {
-            spent.push(outpoint);
+    held: &mut HashSet<OutPoint>,
+    mut choose: impl FnMut(&HashSet<OutPoint>) -> Result<(T, Vec<OutPoint>), Failure>,
+) -> Result<T, Failure> {
+    loop {
+        let (chosen, coins) = choose(held)?;
+        let before = held.len();
+        for coin in coins {
+            if chain.utxo(&coin).map_err(failed)?.is_none() {
+                held.insert(coin);
+            }
         }
+        let spent = held.len() - before;
+        if spent == 0 {
+            return Ok(chosen);
+        }
+        println!(
+            "Left out: {spent} coin(s) of mixdepth {mixdepth} that a transaction in no block yet has spent."
+        );
     }
-    Ok(spent)
 }
 
 /// The confirmed coins of `mixdepth` a round may spend: none of `held`, and only what `pick` takes.
@@ -143,27 +158,19 @@ pub(crate) fn spendable_coins(
     Ok(candidates.into_iter().map(|(coin, _)| coin).collect())
 }
 
-/// The coins of `mixdepth` for a round, and a commitment to one of them.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn wallet_coins(
-    pick: Pick,
+/// A round's inputs from its `chosen` coins of `mixdepth`, and a commitment to one of them.
+pub(crate) fn commit_to_one(
     cfg: &TakerConfig,
     pit_wallet: &PitWallet,
     mixdepth: u32,
-    height: u32,
     log: &PodleLog,
-    held: &HashSet<OutPoint>,
+    mut chosen: Vec<Coin>,
     sweep: bool,
 ) -> Result<(Vec<(OutPoint, TxOut)>, vortex_ng_core::podle::Podle), Failure> {
-    let candidates = spendable_coins(pick, pit_wallet, mixdepth, height, held)?;
-    let chosen = if sweep {
-        // Every coin: a sweep leaves nothing behind. The commitment comes from the largest that fits.
-        let mut all = candidates;
-        all.sort_by_key(|coin| Reverse(coin.utxo.txout.value));
-        all
-    } else {
-        choose_coins(cfg, candidates).map_err(taker_failed)?
-    };
+    if sweep {
+        // The commitment comes from the largest that fits.
+        chosen.sort_by_key(|coin| Reverse(coin.utxo.txout.value));
+    }
     // Makers check the committed coin against the amount they are sent. A sweep's is known only once its makers
     // are (`Taker::start` checks the coin then), so here a coin is ruled out only when it cannot fit even the
     // least the sweep can come to.
@@ -206,6 +213,8 @@ pub(crate) fn wallet_coins(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+
     use vortex_ng_chain::Utxo;
     use vortex_ng_core::bitcoin::blockdata::constants::genesis_block;
     use vortex_ng_core::bitcoin::hashes::Hash;
@@ -219,11 +228,12 @@ mod tests {
     /// The BIP39 test mnemonic (a public test vector, not anyone's wallet).
     const WORDS: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
 
-    /// A node that has this coin unspent, and no other.
-    struct Node(OutPoint);
+    /// A node that has this coin unspent, and no other; and the coins it was asked about.
+    struct Node(OutPoint, RefCell<Vec<OutPoint>>);
 
     impl ChainLookup for Node {
         fn utxo(&self, outpoint: &OutPoint) -> Result<Option<Utxo>, String> {
+            self.1.borrow_mut().push(*outpoint);
             Ok((*outpoint == self.0).then(|| Utxo {
                 value: Amount::from_sat(1_000_000),
                 script_pubkey: ScriptBuf::new(),
@@ -278,17 +288,44 @@ mod tests {
 
     #[test]
     fn a_coin_that_a_transaction_in_no_block_yet_spends_is_left_alone() {
-        let (wallet, coins) = paid(&[(0, 0), (0, 1), (1, 0)]);
-        // The wallet has them all unspent, and the node one of them.
-        let node = Node(coins[1]);
-        let spent = spent_meanwhile(&node, &wallet, 0, 1).unwrap();
-        assert_eq!(spent, [coins[0]]);
-        let any = Pick {
-            least: 1,
-            closes_only: false,
+        let (wallet, coins) = paid(&[(0, 0), (0, 1), (0, 2), (0, 3), (1, 0)]);
+        // The wallet has them all unspent, the node only the second, and another command holds the fourth.
+        let node = Node(coins[1], RefCell::default());
+        let mut held = HashSet::from([coins[3]]);
+        let left = |held: &HashSet<OutPoint>| {
+            let any = Pick {
+                least: 1,
+                closes_only: false,
+            };
+            let left = spendable_coins(any, &wallet, 0, 1, held).unwrap();
+            let mut left: Vec<OutPoint> = left.into_iter().map(|coin| coin.utxo.outpoint).collect();
+            left.sort();
+            left
         };
-        let left = spendable_coins(any, &wallet, 0, 1, &HashSet::from_iter(spent)).unwrap();
-        let left: Vec<OutPoint> = left.into_iter().map(|coin| coin.utxo.outpoint).collect();
-        assert_eq!(left, [coins[1]]);
+        // A round that takes one coin takes the next one, and the node hears of no other.
+        let first = |held: &HashSet<OutPoint>| {
+            let first = left(held)[0];
+            Ok((first, vec![first]))
+        };
+        let chosen = choose_unspent(&node, 0, &mut held, first).unwrap();
+        assert_eq!(chosen, coins[1]);
+        assert_eq!(node.1.take(), coins[..2]);
+        assert_eq!(held, HashSet::from([coins[0], coins[3]]));
+        // One that takes all it may is left with that one as well.
+        let all = |held: &HashSet<OutPoint>| Ok((left(held), left(held)));
+        let chosen = choose_unspent(&node, 0, &mut held, all).unwrap();
+        assert_eq!(chosen, [coins[1]]);
+        assert_eq!(node.1.take(), [coins[1], coins[2], coins[1]]);
+        // Without a coin left, the choice's own error is what is said.
+        let node = Node(coins[4], RefCell::default());
+        let none = |held: &HashSet<OutPoint>| match left(held) {
+            left if left.is_empty() => Err(failed("no coin left")),
+            left => Ok(((), left)),
+        };
+        let Err(Failure::Failed(why)) = choose_unspent(&node, 0, &mut held, none) else {
+            panic!("they are all spent")
+        };
+        assert_eq!(why, "no coin left");
+        assert_eq!(node.1.take(), [coins[1]]);
     }
 }

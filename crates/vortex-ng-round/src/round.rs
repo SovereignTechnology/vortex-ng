@@ -19,14 +19,15 @@ use vortex_ng_node::{Avoid, NodeError, RoundSteps, UsedMaker, run_taker_with};
 use vortex_ng_nostr::client::unix_now;
 use vortex_ng_taker::{
     ASSUMED_MAKER_INPUTS, DEFAULT_BONDLESS_ALLOWANCE, TAKER_DUST_SAT, Taker, TakerConfig,
-    estimated_cost,
+    choose_coins, estimated_cost,
 };
 use vortex_ng_wallet::MIXDEPTHS;
 use vortex_ng_wallet::file::WalletFile;
 
 use crate::avoid::{AVOID_FOR_SECS, AvoidLog};
 use crate::coins::{
-    Pick, open_pit_wallet, spendable_coins, spent_meanwhile, taker_failed, wallet_coins,
+    Pick, choose_unspent, commit_to_one, open_pit_wallet, outpoints_of, spendable_coins,
+    taker_failed,
 };
 use crate::podle_log::PodleLog;
 use crate::{Failure, Host, Pays, Plan, Source, Stage, failed, lnd, network_name};
@@ -531,34 +532,32 @@ pub fn coinjoin(
             }
         },
     };
-    // Coins another command on this wallet holds (a maker's round, a joinstr pool) are not ours to spend.
+    // Coins another command on this wallet holds (a maker's round, a joinstr pool) are not ours to spend. Nor are those
+    // that a transaction in no block yet spends (`choose_unspent`): they would only end the round further down.
     let mut held = claims.held_by_others().map_err(failed)?;
-    // Nor are those that a transaction in no block yet spends: chosen, they would only end the round further down.
-    let mut spent = spent_meanwhile(&chain, &pit_wallet, mixdepth, height)?;
-    spent.retain(|coin| !held.contains(coin));
-    if !spent.is_empty() {
-        println!(
-            "Left out: {} coin(s) of mixdepth {mixdepth} that a transaction in no block yet has spent.",
-            spent.len()
-        );
-    }
-    held.extend(spent);
     // A sweep's coins: all of the mixdepth it may spend. The amount the offers are chosen for is what is left
     // after the most the makers may charge and the mining fee estimate; the round itself pays that or less.
-    let swept = if sweep {
-        let coins = spendable_coins(pick, &pit_wallet, mixdepth, height, &held)?;
-        let total = coins.iter().fold(0u64, |sum, coin| {
-            sum.saturating_add(coin.utxo.txout.value.to_sat())
-        });
+    let to_sweep = if sweep {
+        let coins = choose_unspent(&chain, mixdepth, &mut held, |held| {
+            let coins = spendable_coins(pick, &pit_wallet, mixdepth, height, held)?;
+            let all = outpoints_of(&coins);
+            Ok((coins, all))
+        })?;
         if coins.is_empty() {
             return Err(failed(format!(
                 "nothing confirmed to sweep in mixdepth {mixdepth}"
             )));
         }
-        Some((coins.len(), total))
+        Some(coins)
     } else {
         None
     };
+    let swept = to_sweep.as_ref().map(|coins| {
+        let total = coins.iter().fold(0u64, |sum, coin| {
+            sum.saturating_add(coin.utxo.txout.value.to_sat())
+        });
+        (coins.len(), total)
+    });
     // Each maker's fee is bounded: 0.1 % of the amount, and no less than 2,000 sat, unless told otherwise.
     let rough_amount = plan.amount.or(swept.map(|(_, total)| total)).unwrap_or(0);
     let mut max_maker_fee = plan
@@ -602,21 +601,26 @@ pub fn coinjoin(
     let (inputs, podle, committed) = match &lnd {
         Some(lnd) => {
             let merge = plan.source == Source::Lnd { merge: true };
-            let spend = lnd::Spend { merge, held: &held };
-            let selection = lnd::select(lnd, &cfg, &pit_wallet, mixdepth, height, &log, spend)?;
+            let selection = choose_unspent(&chain, mixdepth, &mut held, |held| {
+                let spend = lnd::Spend { merge, held };
+                let selection = lnd::select(lnd, &cfg, &pit_wallet, mixdepth, height, &log, spend)?;
+                let committed = vec![selection.committed.0];
+                Ok((selection, committed))
+            })?;
             (selection.inputs, selection.podle, Some(selection.committed))
         }
         None => {
-            let (inputs, podle) = wallet_coins(
-                pick,
-                &cfg,
-                &pit_wallet,
-                mixdepth,
-                height,
-                &log,
-                &held,
-                sweep,
-            )?;
+            let chosen = match to_sweep {
+                Some(coins) => coins,
+                None => choose_unspent(&chain, mixdepth, &mut held, |held| {
+                    let candidates = spendable_coins(pick, &pit_wallet, mixdepth, height, held)?;
+                    let coins = choose_coins(&cfg, candidates).map_err(taker_failed)?;
+                    let chosen = outpoints_of(&coins);
+                    Ok((coins, chosen))
+                })?,
+            };
+            // Only now: a spent coin whose commitments are used up must not end a round that has others.
+            let (inputs, podle) = commit_to_one(&cfg, &pit_wallet, mixdepth, &log, chosen, sweep)?;
             (inputs, podle, None)
         }
     };

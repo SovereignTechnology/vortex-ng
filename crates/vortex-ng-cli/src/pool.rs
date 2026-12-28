@@ -520,15 +520,14 @@ fn after_a_failed_round(
     if !registered {
         return claims.release(&[coin]).map(|()| None);
     }
-    let now = unix_now();
-    let until = held_for(pool).max(now.saturating_add(SIGNED_HOLD));
-    if !claims.hold_until(&[coin], until)? {
+    let least = |now: u64| held_for(pool).max(now.saturating_add(SIGNED_HOLD));
+    let Some(until) = claims.hold_to(&[coin], least)? else {
         return Err("another command on this wallet has taken the coin already".into());
-    }
+    };
     Ok(Some(format!(
         "vortex-ng: our signed input may be with the other peers, and one of them may finish the round, or has done \
          so: no command on this wallet takes the coin for the next {} minutes.",
-        (until - now).div_ceil(60)
+        until.saturating_sub(unix_now()).div_ceil(60)
     )))
 }
 
@@ -1535,6 +1534,19 @@ mod tests {
         let text = said(&closed);
         assert!(text.contains("the next 10 minutes"), "{text}");
         assert!(until() >= unix_now() + SIGNED_HOLD - 60);
+        // The same when another command has the claims file for a while just then.
+        ours.release(&[coin]).unwrap();
+        let file = std::fs::File::open(dir.join("wallet.json.claims")).unwrap();
+        file.lock().unwrap();
+        let freed = std::thread::scope(|scope| {
+            let held = scope.spawn(|| after_a_failed_round(&ours, coin, &closed, true));
+            std::thread::sleep(Duration::from_secs(3));
+            let freed = unix_now();
+            file.unlock().unwrap();
+            assert!(held.join().unwrap().unwrap().is_some());
+            freed
+        });
+        assert!(until() >= freed + SIGNED_HOLD);
         // Our own hold had run out, and another command has the coin: nothing is said to be held.
         ours.release(&[coin]).unwrap();
         assert!(other.hold_until(&[coin], unix_now() + 60).unwrap());

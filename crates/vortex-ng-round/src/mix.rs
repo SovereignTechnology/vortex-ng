@@ -22,7 +22,7 @@ use crate::{Failure, failed};
 const MIX_POLL: Duration = Duration::from_secs(10);
 
 /// The longest a mix waits for a round's coin to reach the confirmations the next round needs (a day of blocks,
-/// for a transaction with a low fee), or for a node that does not answer.
+/// for a transaction with a low fee), for another command's hold on it to end, or for a node that does not answer.
 const MIX_WAIT_LIMIT: Duration = Duration::from_secs(24 * 3600);
 
 /// Times in a row that a node which was there all along may fail a mix's wallet sync before the mix stops.
@@ -181,15 +181,18 @@ impl<C: Fn() -> Result<CoreRpc, Failure>> MixNode<C> {
     /// signed for it holds it for [`vortex_ng_maker::SIGNED_HOLD`], also when its taker sends nothing, and one that has
     /// spent it may hold it for longer: the mix stops then.
     fn wait_free(&mut self, claims: &Claims, coin: OutPoint) -> Result<(), Failure> {
-        let started = Instant::now();
+        let mut started = Instant::now();
         let mut told: Option<Instant> = None;
         loop {
             // In this order: whoever let go of it may have spent it before.
             let held = claims.held_by_others().map_err(failed)?.contains(&coin);
+            let asked = Instant::now();
             self.wait_deep(&[coin], Missing::WasSpent)?;
             if !held {
                 return Ok(());
             }
+            // The node can have been away for hours, and the hold have ended meanwhile: that time does not count.
+            started += asked.elapsed();
             if started.elapsed() >= self.limit {
                 return Err(failed(format!(
                     "{coin}: another command on this wallet still holds it after {} hours: the mix stops here",
@@ -621,6 +624,59 @@ mod tests {
             panic!("it is still held")
         };
         assert!(why.contains("still holds it"), "{why}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_time_a_node_is_away_does_not_count_towards_the_wait_for_a_hold() {
+        let dir = std::env::temp_dir().join(format!(
+            "vortex-ng-mix-away-{}-{:016x}",
+            std::process::id(),
+            vortex_ng_core::tx::random_u64()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let wallet = dir.join("wallet.json");
+        let (maker, ours) = (
+            Claims::open(&wallet).unwrap(),
+            Claims::open(&wallet).unwrap(),
+        );
+        let coin = OutPoint {
+            txid: Txid::from_byte_array([7; 32]),
+            vout: 0,
+        };
+        assert!(maker.hold_until(&[coin], unix_now() + 3_600).unwrap());
+        let node = RestartingNode::start(0, false);
+        let there = node.mix_node(Duration::from_secs(60));
+        // It has restarted then, and says from now on that the coin is deep.
+        assert!(there.chain.utxo(&coin).is_ok());
+        // The mix finds it away for longer than the limit, and there at the second try.
+        let tries = Cell::new(0);
+        let mut waiting = MixNode {
+            network: Network::Regtest,
+            chain: gone_after_login(),
+            connect: || {
+                tries.set(tries.get() + 1);
+                match tries.get() {
+                    1 => Err(failed("not there yet")),
+                    _ => (there.connect)(),
+                }
+            },
+            poll: Duration::from_secs(1),
+            limit: Duration::from_millis(1_500),
+        };
+        let shown = node.shown.load(Ordering::SeqCst);
+        std::thread::scope(|scope| {
+            // The maker lets go of the coin after the mix has looked for its hold.
+            scope.spawn(|| {
+                let end = Instant::now() + Duration::from_secs(30);
+                while node.shown.load(Ordering::SeqCst) == shown && Instant::now() < end {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                maker.release(&[coin]).unwrap();
+            });
+            assert!(waiting.wait_free(&ours, coin).is_ok());
+        });
+        assert_eq!(tries.get(), 2);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

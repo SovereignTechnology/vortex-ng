@@ -212,7 +212,7 @@ impl Claims {
     /// [`Claims::hold_until`] the time that `end` makes of the time the file is ours: another process can have it
     /// for a while first. Returns when the hold ends, which is later where this process had one of `coins` for longer
     /// already, or `None` when nothing is held.
-    fn hold_to(
+    pub fn hold_to(
         &self,
         coins: &[OutPoint],
         end: impl FnOnce(u64) -> u64,
