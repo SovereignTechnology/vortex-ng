@@ -155,7 +155,8 @@ impl std::fmt::Debug for CoreRpc {
 
 impl CoreRpc {
     /// Connect to `url` (for example `http://127.0.0.1:18443`). No request is made yet. `timeout` is how long making a
-    /// connection may take, and then each call on it, until its answer is there in full.
+    /// connection may take, however many addresses the node's host has, and then each call on it, until its answer is
+    /// there in full.
     pub fn new(url: &str, auth: &Auth, timeout: Duration) -> Result<CoreRpc, ChainError> {
         let login = match auth {
             Auth::UserPass(user, pass) => format!("{user}:{pass}"),
