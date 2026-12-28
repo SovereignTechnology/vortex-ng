@@ -224,7 +224,9 @@ pub trait Channel: Send + Sync {
         public: bool,
     ) -> impl Future<Output = Result<(), ChannelError>> + Send;
 
-    /// Sign and send a private message `!command body` to `to`, reached by `route`.
+    /// Sign and send a private message `!command body` to `to`, reached by `route`. `Ok` says that it is on its
+    /// way, not that it arrived. How long a peer, or what it is reached through, takes over a maker's answers must
+    /// not hold up the driver's loop: anybody can ask for one.
     fn send_private(
         &self,
         route: &Self::Route,

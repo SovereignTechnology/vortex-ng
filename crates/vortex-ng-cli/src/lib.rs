@@ -217,9 +217,9 @@ never committed to before). The makers see that coin and can link it to the roun
 Tor: `orderbook`, `maker`, `coinjoin` and the pool commands go through a Tor daemon's SOCKS port,
 127.0.0.1:9050 unless `--proxy <address>` names another, and stop if none answers. Every nick, a maker's
 throwaway `!hp2` nick included, reaches its channels under SOCKS credentials of its own, so Tor gives it
-circuits of its own. `--direct` connects without Tor: every relay, directory node and IRC server named then
-sees this machine's address, and the command says so. On regtest, without `--proxy`, commands connect directly;
-`pools` names no network, so on a local setup without Tor give it `--direct`.
+circuits of its own. `--direct` connects without Tor: every relay, directory node and IRC server named, and every
+relay another peer names, then sees this machine's address, and the command says so. On regtest, without
+`--proxy`, commands connect directly; `pools` names no network, so on a local setup without Tor give it `--direct`.
 
 Networks: regtest, signet, testnet4, testnet. Mainnet wallets are disabled in this pre-release.
 

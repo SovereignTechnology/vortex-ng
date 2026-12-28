@@ -122,6 +122,13 @@ vortex-ng bridge tokens --key-file <file> --tokens-file <file> --out <file> [--c
   content, 4 subscriptions, 32 tags, and no AUTH, payment, restricted writes or proof of work. Use at least three
   relays run by different operators.
   The pool commands (joinstr, another protocol) use their relays as given. A relay named twice is used once.
+  A maker or taker also names the relays it reads, and answers to it go there: at most four of them, those you
+  named too first, and of the others no more than two for what anybody can ask a maker for. None is on this machine
+  or its own network (`ws://localhost`, a private address; with `--direct` also an address of this machine's own, or
+  a name that leads to one) unless you named it; on regtest such relays are allowed.
+  This machine's clock has to be right to within ten minutes, and no more than a minute fast: relays may refuse
+  what is dated further ahead. Messages dated more than ten minutes from it are dropped, here and by the others; an
+  offer only when it is dated further ahead.
 - `--directories <host:port[,...]>`: JoinMarket's onion directory nodes. A directory node that is not a v3 onion
   may be written `host:port#id`, with the identity its nick authentication names (JMP-0005); an onion's follows
   from its name. A command then names that identity in its nick proof when the directory node asks for one (the
@@ -383,15 +390,16 @@ connection open after it, and to pass every call on that connection to the same 
   is handed out twice, so a `maker` and `pool` commands can run on one wallet at the same time (issue #51).
   Stop them all before you update vortex-ng: a command of an older version can miss what a newer one writes.
 - **Tor by default.** `orderbook`, `maker`, `coinjoin` and the pool commands go through a Tor daemon's SOCKS
-  port: `127.0.0.1:9050`, or the one `--proxy <address>` names. If none answers there, the command stops
-  rather than connect without Tor. Every nick reaches its channels under SOCKS credentials of its own, so Tor
-  gives it circuits of its own: a maker and the throwaway nick it sends `!hp2` from share nothing. Host names
-  are resolved by the proxy, never on this machine. A proxy that takes no credentials could not keep nicks apart
-  and is refused. `--direct` connects without Tor: **every relay, directory node and IRC server named then sees
-  this machine's address**, and the command says so when it starts. On regtest, where the relays and nodes are
-  local, commands connect directly unless given `--proxy`. `pools` names no network, so on a local setup without
-  Tor it needs `--direct`. A proxy given with `--proxy` must answer too, before anything is held or committed. In-process Tor (arti, feature `tor` of
-  `vortex-ng-nostr`) is not wired into the commands yet.
+  port: `127.0.0.1:9050`, or the one `--proxy <address>` names. If none answers there, the command stops rather
+  than connect without Tor. Every nick reaches its channels under SOCKS credentials of its own, so Tor gives it
+  circuits of its own: a maker and the throwaway nick it sends `!hp2` from share nothing. The private lines a
+  nick sends over Nostr use others than those it listens on. Host names are resolved by the proxy, never on
+  this machine. A proxy that takes no credentials could not keep nicks apart and is refused. `--direct`
+  connects without Tor: **every relay, directory node and IRC server named, and every relay another peer names,
+  then sees this machine's address**, and the command says so when it starts. On regtest, where the relays and
+  nodes are local, commands connect directly unless given `--proxy`. `pools` names no network, so on a local
+  setup without Tor it needs `--direct`. A proxy given with `--proxy` must answer too, before anything is held
+  or committed. In-process Tor (arti, feature `tor` of `vortex-ng-nostr`) is not wired into the commands yet.
 
 ## The daemon
 

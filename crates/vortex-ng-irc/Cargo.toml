@@ -19,7 +19,7 @@ tokio-rustls = { workspace = true }
 
 [features]
 # Test helpers for other crates' tests (`vortex_ng_irc::testing`): an IRC server in memory.
-test-util = []
+test-util = ["vortex-ng-channel/test-util"]
 
 [dev-dependencies]
 vortex-ng-channel = { workspace = true, features = ["test-util"] }

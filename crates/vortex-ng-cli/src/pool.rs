@@ -6,7 +6,6 @@
 //! `<wallet>.claims` for the pool's lifetime, so a maker or a `coinjoin` on the same wallet never puts it into
 //! a round of theirs, and the output address is taken there, so no other round pays it.
 
-use std::net::SocketAddr;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -21,6 +20,7 @@ use vortex_ng_joinstr::rules;
 use vortex_ng_joinstr::session::Peer;
 use vortex_ng_node::joinstr::{Hosting, join_pool, list_pools, pool_client, run_pool};
 use vortex_ng_nostr::client::unix_now;
+use vortex_ng_nostr::socks::Outbound;
 use vortex_ng_round::claims::Claims;
 use vortex_ng_round::round::runtime;
 use vortex_ng_wallet::{MIXDEPTHS, PitWallet};
@@ -44,23 +44,23 @@ fn usage(why: &str) -> Failure {
     Failure::Usage(why.into())
 }
 
-/// The SOCKS5 proxy pools are reached through: Tor unless `--direct` (or regtest) says otherwise
-/// ([`Way`]); `network` is `None` for `pools`, which is on no one network.
-fn proxy(args: &Args, network: Option<Network>) -> Result<Option<SocketAddr>, Failure> {
-    Way::of(args, network)?.proxy()
+/// How pools are reached: through Tor unless `--direct` (or regtest) says otherwise ([`Way`]); `network` is
+/// `None` for `pools`, which is on no one network.
+fn outbound(args: &Args, network: Option<Network>) -> Result<Outbound, Failure> {
+    Way::of(args, network)?.outbound()
 }
 
 /// The open pools on `relays`, one per pool key.
 fn gather_pools(
     relays: &[String],
-    proxy: Option<SocketAddr>,
+    outbound: &Outbound,
     wait: Duration,
 ) -> Result<Vec<Pool>, Failure> {
     let since = unix_now().saturating_sub(LOOKBACK);
     runtime()?.block_on(async {
         let mut pools: Vec<Pool> = Vec::new();
         for relay in relays {
-            for pool in list_pools(relay, proxy, since, wait, false)
+            for pool in list_pools(relay, outbound, since, wait, false)
                 .await
                 .map_err(|e| failed(format!("{relay}: {e}")))?
             {
@@ -100,8 +100,8 @@ pub(crate) fn pools(rest: &[String]) -> Result<(), Failure> {
         ));
     }
     let wait = args.number("wait", 10, 1..=600).map_err(Failure::Usage)?;
-    let proxy = proxy(&args, None)?;
-    let pools = gather_pools(&relays, proxy, Duration::from_secs(wait.into()))?;
+    let outbound = outbound(&args, None)?;
+    let pools = gather_pools(&relays, &outbound, Duration::from_secs(wait.into()))?;
     let now = now();
     for pool in &pools {
         println!("{}", describe(pool, now));
@@ -121,7 +121,7 @@ struct Setup {
     chain: vortex_ng_chain::CoreRpc,
     claims: Claims,
     mixdepth: u32,
-    proxy: Option<SocketAddr>,
+    outbound: Outbound,
 }
 
 fn setup(args: &Args) -> Result<Setup, Failure> {
@@ -141,7 +141,7 @@ fn setup(args: &Args) -> Result<Setup, Failure> {
     let file = wallet::open(args)?;
     let network = file.network();
     // The way out is settled (and Tor found) before the node is asked anything.
-    let proxy = proxy(args, Some(network))?;
+    let outbound = outbound(args, Some(network))?;
     let chain = node(args, network)?;
     let mut pit_wallet = PitWallet::new(&file.seed().map_err(failed)?, pit).map_err(failed)?;
     // Past every address a command on this wallet handed out, so that the sync watches them too.
@@ -155,7 +155,7 @@ fn setup(args: &Args) -> Result<Setup, Failure> {
         chain,
         claims,
         mixdepth,
-        proxy,
+        outbound,
     })
 }
 
@@ -275,7 +275,7 @@ fn round(
     let left = u64::try_from(pool.timeout - now()).unwrap_or(0) + AFTER_CLOSE;
     let until = Instant::now() + Duration::from_secs(left);
     let tx = runtime()?.block_on(async {
-        let mut client = pool_client(&pool_key, &pool.relay, setup.proxy)
+        let mut client = pool_client(&pool_key, &pool.relay, &setup.outbound)
             .await
             .map_err(failed)?;
         if hosting {
@@ -350,7 +350,7 @@ pub(crate) fn join(rest: &[String]) -> Result<(), Failure> {
     }
     let wait = args.number("wait", 10, 1..=600).map_err(Failure::Usage)?;
     let setup = setup(&args)?;
-    let pools = gather_pools(&relays, setup.proxy, Duration::from_secs(wait.into()))?;
+    let pools = gather_pools(&relays, &setup.outbound, Duration::from_secs(wait.into()))?;
     let matching: Vec<&Pool> = pools
         .iter()
         .filter(|p| p.id == wanted || p.public_key == wanted)
@@ -376,7 +376,7 @@ pub(crate) fn join(rest: &[String]) -> Result<(), Failure> {
         "Joining",
     )?;
     let pool_key = runtime()?
-        .block_on(join_pool(&pool, setup.proxy, JOIN_WAIT, None))
+        .block_on(join_pool(&pool, &setup.outbound, JOIN_WAIT, None))
         .map_err(|e| {
             let _ = setup.claims.release(&[coin.0]);
             failed(e)
