@@ -112,7 +112,7 @@ What each channel shows, and to whom:
 
 ## Addendum: in-process Tor for onions (issue #49, 2026-11-24)
 
-Investigated on arti 0.47, our pin, by building the workspace in a throwaway VM with arti-client's
+Investigated on arti 0.47, our pin then, by building the workspace in a throwaway VM with arti-client's
 `onion-service-client`, `onion-service-service` and `vanguards` features added to the opt-in `tor` feature, and
 running `cargo deny` on the result.
 
