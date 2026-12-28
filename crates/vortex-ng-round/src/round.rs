@@ -25,6 +25,7 @@ use vortex_ng_wallet::MIXDEPTHS;
 use vortex_ng_wallet::file::WalletFile;
 
 use crate::avoid::{AVOID_FOR_SECS, AvoidLog};
+use crate::claims::Claims;
 use crate::coins::{
     Pick, choose_unspent, commit_to_one, open_pit_wallet, outpoints_of, spendable_coins,
     taker_failed,

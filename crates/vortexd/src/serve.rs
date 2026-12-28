@@ -202,7 +202,7 @@ fn answer(mut stream: UnixStream, desk: &Desk, undecided: Counted) -> std::io::R
     let within = if known {
         Ok(())
     } else {
-        let plan = plan(&intent, &desk.manner, &desk.wallet);
+        let plan = plan(&intent, &desk.manner, &desk.wallet, &desk.journal);
         desk.limits
             .check(&intent)
             .and_then(|()| plan.check().map_err(crate::text))
