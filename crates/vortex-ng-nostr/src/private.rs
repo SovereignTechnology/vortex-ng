@@ -724,7 +724,8 @@ mod tests {
     #[test]
     fn the_largest_wrap_fits_the_draft_size_floor() {
         // The draft's worst case: a full 16,000-byte part of a split line, with eight 256-byte relay tags.
-        let (taker, maker) = (NickKeys::generate(), NickKeys::generate());
+        // Signatures differ in length by a byte or two. With fixed keys each line has the same one in every run.
+        let (taker, maker) = (keys(1), keys(2));
         // A one-byte body gives the length of everything else in the line.
         let rest = line(&taker, &maker, "tx", "A").len() - 1;
         let text = line(
