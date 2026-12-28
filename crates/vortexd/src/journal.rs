@@ -1321,6 +1321,20 @@ pub(crate) mod tests {
         for damage in once_sent {
             does_not_start(&wallet, &id, &sent, damage);
         }
+        // The README has a person write this if the channel of a transaction that was given up is lost: the request is
+        // over then.
+        let mut lost = sent.clone();
+        lost["given_up"] = true.into();
+        lost["state"] = "conflicted".into();
+        lost["reason"] = "the channel is lost".into();
+        let path = dir_of(&wallet).join(format!("{id}.json"));
+        std::fs::write(&path, lost.to_string()).unwrap();
+        let journal = Journal::open(&wallet).unwrap();
+        let (line, more) = told(&journal, &id);
+        assert_eq!(line["state"], "conflicted");
+        assert_eq!(line["reason"], "the channel is lost");
+        assert!(!more && journal.at_stake().is_empty() && journal.to_follow().is_empty());
+        drop(journal);
         // A file under another request's name.
         let dir = dir_of(&wallet);
         std::fs::write(dir.join(format!("{id}.json")), sent.to_string()).unwrap();

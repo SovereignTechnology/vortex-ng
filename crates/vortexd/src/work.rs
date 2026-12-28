@@ -56,13 +56,29 @@ pub(crate) struct Manner {
     pub(crate) avoid_used: bool,
 }
 
+/// The coins that the transactions of all requests but `id` spend, or pay a mix, if they may be out. A coin that a request
+/// only waits for is not among them: two that wait for the same one would keep it from each other.
+fn in_use(journal: &Journal, id: &IntentId) -> Vec<OutPoint> {
+    let others = journal.at_stake().into_iter();
+    others
+        .filter(|other| other.tx().is_some() && other.intent.id() != id)
+        .flat_map(|other| other.coins())
+        .collect()
+}
+
 /// The claims file of `wallet`, for the request `id`: its rounds and whoever looks after it are one holder there.
 pub(crate) fn claims_of(wallet: &Path, id: &IntentId) -> Result<Claims, String> {
     Claims::open(wallet)?.held_as(&id.holder())
 }
 
-/// The round that the request of `entry` needs next. `None` for a mix while it is not known where its coin lies.
-pub(crate) fn plan(entry: &Entry, manner: &Manner, wallet: &Path) -> Option<Plan> {
+/// The round that the request of `entry` needs next, while the others are where `journal` has them. `None` for a mix while
+/// it is not known where its coin lies.
+pub(crate) fn plan(
+    entry: &Entry,
+    manner: &Manner,
+    wallet: &Path,
+    journal: &Journal,
+) -> Option<Plan> {
     let (pit, mixdepth, source, max_cost) = match &entry.intent {
         Intent::Open(open) => (
             funding_pit(open.kind),
@@ -96,6 +112,9 @@ pub(crate) fn plan(entry: &Entry, manner: &Manner, wallet: &Path) -> Option<Plan
         source,
         pays: Pays::Wallet,
         spends: None,
+        // They are held for as long as this daemon runs, but only if `<wallet>.claims` can be written. No round but this
+        // one can add to them before it is over.
+        leave: in_use(journal, entry.intent.id()),
         broadcast_by: Some(entry.intent.broadcast_by()),
         holder: Some(entry.intent.id().holder()),
     };
@@ -478,7 +497,7 @@ fn one_step(
         }
     }
     let chain = chain?;
-    let plan = plan(entry, manner, wallet).ok_or("it is not known where its coins are")?;
+    let plan = plan(entry, manner, wallet, journal).ok_or("it is not known where its coins are")?;
     let tip = chain.tip_height().map_err(|e| e.to_string())?;
     if let Some(instead) = overtaken(journal, entry, manner.wait, unix_now()) {
         return instead;
@@ -879,12 +898,15 @@ impl<'a> Follower<'a> {
             sent.map(|_| ())
                 .map_err(|e| format!("the node does not take the transaction now: {e}"))
         };
+        let taken = |by: Txid, confirmations: u32| {
+            format!(
+                "{by} spends one of the inputs of {}, {confirmations} confirmation(s) deep",
+                paid.txid
+            )
+        };
         match scan.look(nodes) {
             Ok(Fate::Conflict { by, confirmations }) if confirmations >= deep => {
-                let why = format!(
-                    "{by} spends one of the inputs of {}, {confirmations} confirmation(s) deep",
-                    paid.txid
-                );
+                let mut why = taken(by, confirmations);
                 // First the disk, then the channel. If the daemon stopped in between and the conflict left the chain,
                 // the next start would send the transaction for a channel that is gone. A mix has none.
                 if matches!(entry.intent, Intent::Open(_)) && !entry.given_up {
@@ -898,7 +920,10 @@ impl<'a> Follower<'a> {
                 if opens {
                     has_channel(entry, paid, nodes)?;
                     match scan.look(nodes) {
-                        Ok(Fate::Conflict { confirmations, .. }) if confirmations >= deep => {}
+                        // It may be another one by now.
+                        Ok(Fate::Conflict { by, confirmations }) if confirmations >= deep => {
+                            why = taken(by, confirmations);
+                        }
                         Ok(_) => {
                             return Err(format!(
                                 "{why}, until the chain changed: the channel stays for now"
@@ -1025,8 +1050,9 @@ mod tests {
         waits: Cell<Option<bool>>,
         /// Which LND node that is.
         lnd: Cell<&'static str>,
-        /// So many blocks leave the chain while it is asked that.
+        /// So many blocks leave the chain while it is asked that, and then these come.
         leave: Cell<usize>,
+        come: RefCell<Vec<Vec<Transaction>>>,
         did: RefCell<Vec<&'static str>>,
     }
 
@@ -1040,6 +1066,7 @@ mod tests {
                 waits: Cell::new(Some(true)),
                 lnd: Cell::new("A"),
                 leave: Cell::new(0),
+                come: RefCell::new(Vec::new()),
                 did: RefCell::new(Vec::new()),
             }
         }
@@ -1084,6 +1111,9 @@ mod tests {
         }
         fn lnd(&self) -> Result<String, String> {
             self.chain.reorg(self.leave.take());
+            for block in self.come.take() {
+                self.chain.mine(block);
+            }
             Ok(self.lnd.get().into())
         }
         fn abandon_waiting(&self, _: OutPoint) -> Result<bool, String> {
@@ -2362,15 +2392,19 @@ mod tests {
         nodes.leave.set(3);
         assert_eq!(look(), (State::Broadcast, vec![]));
         assert_eq!(held(&wallet), spent());
-        for block in [vec![conflict.clone()], vec![], vec![]] {
+        for block in [vec![conflict], vec![], vec![]] {
             nodes.chain.mine(block);
         }
+        // Another one is in its place when the LND node has answered: that is the one to name.
+        let other = crate::scan::tests::tx(&[1, 8], 1);
+        nodes.leave.set(3);
+        *nodes.come.borrow_mut() = vec![vec![other.clone()], vec![], vec![], vec![]];
         assert_eq!(look(), (State::Conflicted, vec!["abandoned"]));
         let line = told(&journal, &intent().id).0;
         assert_eq!(line["intent_id"], ID);
         let reason = line["reason"].as_str().unwrap();
-        assert!(reason.contains("3 confirmation(s) deep"), "{reason}");
-        assert!(reason.contains(&conflict.compute_txid().to_string()));
+        assert!(reason.contains("4 confirmation(s) deep"), "{reason}");
+        assert!(reason.contains(&other.compute_txid().to_string()));
         // What the conflict left of its coins can go into the next round at once, even if the keeper was slower.
         assert!(held(&wallet).is_empty());
         keeper.hold(&open);
@@ -2380,11 +2414,28 @@ mod tests {
 
     #[test]
     fn a_rounds_time_ends_before_the_deadline_and_its_cost_is_the_requests() {
+        let wallet = wallet("plan");
+        let journal = stopped_after(&wallet, &all(&ours()));
         let intent = intent();
-        let entry = Entry::new(open(), ASKED);
-        let plan = plan(&entry, &manner(true), Path::new("w.json")).unwrap();
+        let plan = |intent, avoid| {
+            plan(
+                &Entry::new(intent, ASKED),
+                &manner(avoid),
+                &wallet,
+                &journal,
+            )
+        };
+        // Its own coins are not for it to leave alone.
+        assert!(plan(open(), true).unwrap().leave.is_empty());
+        let entry = other('2');
+        let holder = entry.id().holder();
+        assert!(plan(entry.clone(), false).is_some_and(|plan| !plan.avoid_used));
+        let plan = plan(entry, true).unwrap();
         assert!(plan.check().is_ok());
-        assert_eq!(plan.wallet, Path::new("w.json"));
+        assert_eq!(plan.wallet, wallet);
+        // The transaction of another request may be out: this round takes none of its coins, whoever holds them.
+        assert!(held(&wallet).is_empty());
+        assert_eq!(HashSet::from_iter(plan.leave), spent());
         assert_eq!((plan.pit, plan.amount), (Pit::Tr0, Some(2_000_000)));
         assert_eq!((plan.mixdepth, plan.min_confirmations), (4, 1));
         assert_eq!(plan.max_cost, Some(6_000));
@@ -2397,23 +2448,23 @@ mod tests {
             (false, true)
         );
         assert!(plan.avoid_used);
-        assert!(
-            !self::plan(&entry, &manner(false), Path::new("w.json")).is_none_or(|p| p.avoid_used)
-        );
-        assert_eq!(plan.holder, Some(intent.id.holder()));
+        assert_eq!(plan.holder, Some(holder));
         let Pays::Channel(open) = plan.pays else {
             panic!("the round opens no channel")
         };
         assert_eq!((open.peer, open.capacity_sat), (intent.peer, 2_000_000));
         assert_eq!(open.peer_address.as_deref(), Some("node.example:9735"));
         assert_eq!((open.announce, open.kind), (false, intent.kind));
+        done(&wallet);
     }
 
     #[test]
     fn a_mixs_first_round_sweeps_and_every_other_spends_the_coin_before_it_alone() {
-        let path = Path::new("w.json");
+        let wallet = wallet("rounds");
+        let journal = Journal::open(&wallet).unwrap();
+        let plan = |entry: &Entry| plan(entry, &manner(false), &wallet, &journal);
         let mut entry = Entry::new(rounds(mix_example()), ASKED);
-        let first = plan(&entry, &manner(false), path).unwrap();
+        let first = plan(&entry).unwrap();
         assert!(first.check().is_ok());
         // All of the mixdepth, for a third of what the three may cost, and never a maker twice, whatever the owner
         // chose for channels.
@@ -2433,17 +2484,25 @@ mod tests {
             next_unix: 0,
         };
         entry.place = Some(place);
-        let second = plan(&entry, &manner(false), path).unwrap();
+        let second = plan(&entry).unwrap();
         assert!(second.check().is_ok());
         assert_eq!((second.source, second.mixdepth), (Source::Coin(coin), 1));
         // Of a mix that starts from a coin, nothing is known before that is found.
         let mut entry = Entry::new(rounds(remix_example()), ASKED);
-        assert!(plan(&entry, &manner(false), path).is_none());
+        assert!(plan(&entry).is_none());
         entry.place = Some(Place { rounds: 0, ..place });
-        let only = plan(&entry, &manner(false), path).unwrap();
+        let only = plan(&entry).unwrap();
         assert_eq!(
             (only.source, only.max_cost),
             (Source::Coin(coin), Some(3_000))
         );
+        // Another request waits for a coin. That is no reason to leave it alone: two that wait for the same one would keep
+        // it from each other. Whoever holds it first has it.
+        let waits = rounds(remix_example());
+        journal.admit(waits, &limits(0, 9), ASKED).unwrap();
+        assert_eq!(journal.at_stake()[0].coins().len(), 1);
+        let another = Entry::new(other('2'), ASKED);
+        assert!(plan(&another).unwrap().leave.is_empty());
+        done(&wallet);
     }
 }

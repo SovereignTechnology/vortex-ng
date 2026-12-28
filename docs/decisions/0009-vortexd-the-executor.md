@@ -81,9 +81,11 @@ one in another way. A transaction that went out after bipnip was told "not yet" 
   it comes to that, and the chain can change before it is back. Nothing keeps the transaction from confirming then, and
   whoever asked has it too. So the channel stays, if it is still there, the request stays at `broadcast`, its coins are
   held, and the log says why, until a conflict is deep enough again. If the transaction itself is in a block by then,
-  the log asks for a person: only LND can say whether the channel is still there. The chain is looked at once more when
-  LND has answered, right before the channel goes. No look can rule out a change in the moment after it: that is part of
-  the risk that `conflict_confirmations` is chosen for.
+  the log asks for a person: only LND can say whether the channel is still there. If it is not, that person ends the
+  request, and the README says how: no state of the contract tells of a channel that is lost, and the daemon does not
+  tell `conflicted` for it by itself. The chain is looked at once more when LND has answered, right before the channel
+  goes. No look can rule out a change in the moment after it: that is part of the risk that `conflict_confirmations` is
+  chosen for.
   A mix has no channel that could be gone, so its conflict ends it in one step.
 - **A mix is rounds in a row, and each spends what the one before it paid this wallet, and nothing else.** The first
   sweeps the mixdepth it is given, or spends the one coin a `RemixIntent` names; from there on the journal says where
@@ -114,6 +116,8 @@ one in another way. A transaction that went out after bipnip was told "not yet" 
     the disk allows, and not held anew after it.
   - They are held anew before every round, the first after a restart included. If they cannot be, none starts: the
     request for a channel has `failed`, and a mix waits.
+  - A round is told as well which coins the transactions of the other requests spend, or pay a mix, and leaves them alone
+    even if a hold has run out by the time it chooses its own.
   - A start holds them before its socket is there. So whoever waits for that before the next command on the wallet loses
     no coin of a mix to it, even if the claims file was lost.
   - What a mix is to sweep from a mixdepth is not held before its first round, nor what is to pay for a channel before

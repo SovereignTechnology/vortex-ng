@@ -245,7 +245,7 @@ fn take_on(desk: &Desk, intent: Intent) -> Result<(), NotAdmitted> {
     if desk.journal.get(intent.id()).is_none() {
         let entry = Entry::new(intent.clone(), now);
         // A mix that starts from a coin has no plan until that is found: its rounds are planned like any other mix's.
-        let sound = plan(&entry, &desk.manner, &desk.wallet)
+        let sound = plan(&entry, &desk.manner, &desk.wallet, &desk.journal)
             .map_or(Ok(()), |plan| plan.check().map_err(crate::text));
         let in_time = match &intent {
             Intent::Mix(mix) if mix.is_too_long(now) => {

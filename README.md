@@ -505,7 +505,11 @@ vortexd --socket <path> --wallet <file> where node lnd
 - If the log says that a transaction was given up but is in a block now, the chain has changed that deep. The daemon
   leaves the channel alone and tells nobody that it is over. Stop the daemon first: while it runs, it can still let go
   of the channel. If LND has the channel then (the same two commands), set `given_up` to `false` in the request's file
-  and start the daemon: it goes on from there.
+  and start the daemon: it goes on from there. If LND does not have it, the daemon had let go of it before the chain
+  changed, and what the transaction pays into it cannot be had back without the channel's peer. The daemon cannot end
+  that request itself. Once you are sure that the transaction stays in the chain, leave `given_up` as it is, set `state`
+  to `"conflicted"` and `reason` to what happened, and start the daemon. Whoever asked is told so, and may ask for
+  another channel.
 - **While a request is open, start it only with the LND node that the request began with.** The request's file says
   which that is, by a hash. With another node the daemon still follows the transaction, but it cannot let go of the
   channel. So it tells neither `failed` nor `conflicted` for that request, and its log says why.

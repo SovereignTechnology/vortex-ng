@@ -1129,6 +1129,7 @@ fn coinjoin_round(
         source,
         pays,
         spends: from,
+        leave: Vec::new(),
         broadcast_by: None,
         holder: None,
     };

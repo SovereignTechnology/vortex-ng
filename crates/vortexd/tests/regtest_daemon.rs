@@ -139,8 +139,8 @@ struct Orders {
     before_test: Option<Act>,
     /// The node says that it is still reading blocks.
     behind: bool,
-    /// The methods that were called since the last [`Proxy::looked`].
-    calls: Vec<String>,
+    /// What was called since the last [`Proxy::looked`]: the method, and what it was asked about.
+    calls: Vec<(String, String)>,
 }
 
 /// Stands between the daemon and its Bitcoin node.
@@ -174,7 +174,10 @@ impl Proxy {
             let call: Value = serde_json::from_slice(&body).unwrap();
             let hold = {
                 let mut orders = orders.lock().unwrap();
-                orders.calls.push(call["method"].to_string());
+                let text = |value: &Value| value.as_str().unwrap_or_default().to_string();
+                orders
+                    .calls
+                    .push((text(&call["method"]), text(&call["params"][0])));
                 orders.hold
             };
             if hold.is_some_and(|method| call["method"] == method) {
@@ -220,16 +223,19 @@ impl Proxy {
         self.orders.lock().unwrap().behind = is;
     }
 
-    /// Do `act`, after which the daemon has blocks to read, and wait until it has done what follows from them: its next
-    /// look at the chain has begun. After the last block that it reads, a look asks for the tip once more.
-    fn looked<T>(&self, act: impl FnOnce() -> T) -> T {
+    /// Do `act`, after which the daemon has the block at the tip of `rpc`'s chain to read, and wait until it has done
+    /// what follows from that: its next look at the chain has begun. After the last block that it reads, a look asks
+    /// for the tip once more.
+    fn looked<T>(&self, rpc: &CoreRpc, act: impl FnOnce() -> T) -> T {
         self.orders.lock().unwrap().calls.clear();
         let done = act();
+        let tip = rpc.block_hash(rpc.tip_height().unwrap()).unwrap();
+        let read = ("getblock".to_string(), tip.to_string());
         for _ in 0..1200 {
             let calls = self.orders.lock().unwrap().calls.clone();
-            let read = calls.iter().rposition(|method| method == "\"getblock\"");
+            let read = calls.iter().rposition(|call| *call == read);
             let since = calls.iter().skip(read.unwrap_or(calls.len()));
-            let tips = since.filter(|method| *method == "\"getblockchaininfo\"");
+            let tips = since.filter(|(method, _)| method == "getblockchaininfo");
             if tips.count() >= 2 {
                 return done;
             }
@@ -845,7 +851,7 @@ fn scenario(env: &[String], relay_url: &str) {
     let mut answers = daemon.ask_again(&asked);
     assert_eq!(funding_tx(&answers.until("broadcast")), tx);
     sent(&tx);
-    proxy.looked(|| mine(1));
+    proxy.looked(&rpc, || mine(1));
     // As with a conflict, one block is not enough.
     let entry: Value = serde_json::from_slice(&std::fs::read(journal(&asked)).unwrap()).unwrap();
     assert_eq!(entry["state"], "broadcast");
@@ -869,7 +875,7 @@ fn scenario(env: &[String], relay_url: &str) {
     });
     rpc.broadcast(&other).unwrap();
     mine(1);
-    let running = proxy.looked(|| daemon.start());
+    let running = proxy.looked(&rpc, || daemon.start());
     let mut answers = daemon.ask_again(&asked);
     let line = answers.until("broadcast");
     let point = line["funding_outpoint"].as_str().unwrap().to_string();
