@@ -114,6 +114,8 @@ one in another way. A transaction that went out after bipnip was told "not yet" 
     the disk allows, and not held anew after it.
   - They are held anew before every round, the first after a restart included. If they cannot be, none starts: the
     request for a channel has `failed`, and a mix waits.
+  - A start holds them before its socket is there. So whoever waits for that before the next command on the wallet loses
+    no coin of a mix to it, even if the claims file was lost.
   - What a mix is to sweep from a mixdepth is not held before its first round, nor what is to pay for a channel before
     the round that opens it. That round takes what is left there by then.
   - A round also leaves out every coin of its mixdepth that the Bitcoin node knows as spent, by whatever program.

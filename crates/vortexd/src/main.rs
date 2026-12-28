@@ -158,8 +158,7 @@ fn run(given: &[String]) -> Result<(), Failure> {
     Claims::open(&wallet)
         .and_then(|claims| claims.check_writable())
         .map_err(Failure::Failed)?;
-    work::release_finished(&journal, &wallet).map_err(Failure::Failed)?;
-    work::count_addresses(&journal, &wallet, session.file()).map_err(Failure::Failed)?;
+    work::settle_in(&journal, &wallet, session.file()).map_err(Failure::Failed)?;
     let listener = serve::bind(&socket).map_err(Failure::Failed)?;
 
     let spawn = |name: &str, work: Box<dyn FnOnce() + Send>| {

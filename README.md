@@ -465,8 +465,9 @@ vortexd --socket <path> --wallet <file> where node lnd
   out in any 24 hours. A mix of that mixdepth sweeps what was paid there too. A wallet restored from its words alone
   looks 25 addresses past the last one that was paid, so ask for no more than you use, and keep `<wallet>.claims` with
   the words: it says how far to look. If it was lost, or an older one was put back, start `vortexd` before you run any
-  other command on the wallet. The daemon's start counts the addresses in it that were given out; until then a
-  `coinjoin` could pay to one of them, which links the two.
+  other command on the wallet, and wait until it says `listening on`. By then it has counted the addresses in it that
+  were given out, and holds the coins that its open requests need. Before that, a `coinjoin` could pay to one of those
+  addresses, which links the two, or take a coin that a mix waits to go on with.
 - **It can be stopped or killed at any moment.** What it has been asked to do is in `<wallet>.intents/`, one file each,
   and the next start goes by them: it lets go of every channel whose transaction never went out, and sends every
   transaction that may be out, until it has the number of confirmations that the request gives as

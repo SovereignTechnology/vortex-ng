@@ -146,11 +146,7 @@ pub(crate) fn fresh_address(
 /// See to it that no command on the wallet, nor a round here, makes an address again that the journal has for a request:
 /// what is paid there would be linked. The wallet's claims file counts them for everybody, but it may have been lost, or
 /// an older one put back.
-pub(crate) fn count_addresses(
-    journal: &Journal,
-    wallet: &Path,
-    file: &WalletFile,
-) -> Result<(), String> {
+fn count_addresses(journal: &Journal, wallet: &Path, file: &WalletFile) -> Result<(), String> {
     for last in journal.last_addresses() {
         let seed = file.seed().map_err(|e| e.to_string())?;
         let own = PitWallet::new(&seed, last.pit)
@@ -533,9 +529,19 @@ fn let_go_of(wallet: &Path, id: &IntentId) -> Result<(), String> {
 }
 
 /// Let go of the coins of requests that are over: the daemon may have been stopped right after the last word of one.
-pub(crate) fn release_finished(journal: &Journal, wallet: &Path) -> Result<(), String> {
+fn release_finished(journal: &Journal, wallet: &Path) -> Result<(), String> {
     let finished = journal.finished();
     finished.iter().try_for_each(|id| let_go_of(wallet, id))
+}
+
+/// Bring the wallet's claims file up to date with the journal, which matters most when that file was lost. Whoever waits
+/// until the daemon says that it listens, before the next command on the wallet, finds the addresses counted and the
+/// coins held. Coins that cannot be held keep it from nothing: the log says so, and [`Keeper`] tries again.
+pub(crate) fn settle_in(journal: &Journal, wallet: &Path, file: &WalletFile) -> Result<(), String> {
+    release_finished(journal, wallet)?;
+    count_addresses(journal, wallet, file)?;
+    Keeper::new(journal, wallet).look();
+    Ok(())
 }
 
 /// The round of `id` ended because of `why`, or none will start. If it left nothing behind, that is all there is to it.
@@ -1973,11 +1979,20 @@ mod tests {
         // What the file knows of others stays.
         count_addresses(&journal, &wallet, &file).unwrap();
         assert_eq!(next(), 3);
+        // The daemon counts them at its start, and holds what its open requests need.
+        let mix = rounds(remix_example());
+        journal.admit(mix.clone(), &limits(1, 3), ASKED).unwrap();
+        let coins = journal.get(mix.id()).unwrap().coins();
+        std::fs::remove_file(claims_file(&wallet)).unwrap();
+        settle_in(&journal, &wallet, &file).unwrap();
+        assert_eq!(held_for(&wallet, mix.id()), HashSet::from_iter(coins));
+        assert_eq!(held(&wallet).len(), 1);
+        assert_eq!(next(), 2);
         // A place that is not the address's says nothing.
         journal.issue(&other, own(9, 8), ASKED).unwrap();
         let why = count_addresses(&journal, &wallet, &file).unwrap_err();
         assert!(why.contains("which it is not"), "{why}");
-        assert_eq!(next(), 4);
+        assert_eq!(next(), 3);
         done(&wallet);
     }
 
