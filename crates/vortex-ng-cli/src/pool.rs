@@ -1328,8 +1328,8 @@ mod tests {
         // The round itself may go on until then.
         assert!(asked_until(&pool) > closes + AFTER_CLOSE);
         // What can follow: a pause of two seconds, a login, and a question on the old one. Each of the two has a minute
-        // for every address of the node's host, of which there may be two, and one for the answer.
-        assert!(asked_until(&pool) + 2 + 2 * 180 < held_for(&pool));
+        // to connect and one for the answer. The host's name may have to be looked up, too.
+        assert!(asked_until(&pool) + 2 + 2 * 120 + 60 < held_for(&pool));
     }
 
     #[test]

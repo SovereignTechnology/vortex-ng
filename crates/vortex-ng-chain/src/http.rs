@@ -48,7 +48,7 @@ pub(crate) struct Http {
     addresses: Vec<SocketAddr>,
     /// What every request begins with, up to the length of its body. The login is in it.
     head: String,
-    /// How long making a connection may take, and then each call on it.
+    /// How long making a connection may take, all addresses together, and then each call on it.
     timeout: Duration,
     terms: Arc<Mutex<Terms>>,
     /// The connection the last call left open.
@@ -138,6 +138,31 @@ fn lost(e: std::io::Error) -> ChainError {
     }
 }
 
+/// What `connect` gets from the first of `addresses` that gives it something. They have `limit` between them, and each
+/// may take an even share of what is left of it: one that says nothing takes the time of none behind it. Once none is
+/// left, no other is tried. `now` tells the time.
+fn first_to_answer<T>(
+    addresses: &[SocketAddr],
+    limit: Duration,
+    now: impl Fn() -> Instant,
+    mut connect: impl FnMut(&SocketAddr, Duration) -> std::io::Result<T>,
+) -> Result<T, ChainError> {
+    let until = now() + limit;
+    let mut why = broken("the node's URL names no address");
+    for (address, still) in addresses.iter().zip((1..=addresses.len()).rev()) {
+        let left = until.saturating_duration_since(now());
+        let share = left / u32::try_from(still).unwrap_or(u32::MAX);
+        if share.is_zero() {
+            return Err(broken("no answer in time"));
+        }
+        match connect(address, share) {
+            Ok(answer) => return Ok(answer),
+            Err(e) => why = lost(e),
+        }
+    }
+    Err(why)
+}
+
 impl Http {
     /// The node at `url`, asked with `login` (`user:password`). No connection is made yet.
     pub(crate) fn new(
@@ -168,28 +193,23 @@ impl Http {
 
     /// A connection to the first of the node's addresses that takes one.
     fn reach(&self) -> Result<Connection, ChainError> {
-        let mut why = broken("the node's URL names no address");
-        for address in &self.addresses {
-            let stream = match TcpStream::connect_timeout(address, self.timeout) {
-                Ok(stream) => stream,
-                Err(e) => {
-                    why = lost(e);
-                    continue;
-                }
-            };
-            let now = Instant::now();
-            return Ok(Connection {
-                stream: BufReader::new(Socket {
-                    stream,
-                    limit: self.timeout,
-                    until: now,
-                }),
-                used: now,
-                stays: true,
-                network: None,
-            });
-        }
-        Err(why)
+        let stream = first_to_answer(
+            &self.addresses,
+            self.timeout,
+            Instant::now,
+            TcpStream::connect_timeout,
+        )?;
+        let now = Instant::now();
+        Ok(Connection {
+            stream: BufReader::new(Socket {
+                stream,
+                limit: self.timeout,
+                until: now,
+            }),
+            used: now,
+            stays: true,
+            network: None,
+        })
     }
 
     /// A new connection. With a network `required`, the node on it has said that it is on that.
@@ -428,6 +448,7 @@ fn read_answer(from: &mut impl BufRead) -> Result<Answer, ChainError> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -811,6 +832,48 @@ mod tests {
         locked(&http.open).as_mut().unwrap().used -= IDLE;
         assert!(ask().is_ok());
         assert_eq!(node.calls(), [gettxout(0), gettxout(0), gettxout(1)]);
+    }
+
+    #[test]
+    fn the_addresses_of_a_node_share_the_time_for_a_connection() {
+        let addresses: Vec<SocketAddr> =
+            (1..=4).map(|port| ([127, 0, 0, 1], port).into()).collect();
+        let limit = Duration::from_secs(60);
+        // What comes of it, what each may take and how long it all takes, when the first `silent` of them say nothing
+        // (and are given up `late`), and the others up to the last refuse.
+        let ask = |silent: u16, late: Duration, last: u16| {
+            let began = Instant::now();
+            let clock = Cell::new(began);
+            let mut shares = Vec::new();
+            let connect = |address: &SocketAddr, share: Duration| {
+                shares.push(share);
+                match address.port() {
+                    port if port <= silent => {
+                        clock.set(clock.get() + share + late);
+                        Err(ErrorKind::TimedOut.into())
+                    }
+                    port if port == last => Ok(port),
+                    _ => Err(ErrorKind::ConnectionRefused.into()),
+                }
+            };
+            let got = first_to_answer(&addresses, limit, || clock.get(), connect);
+            (got, shares, clock.get() - began)
+        };
+        let silence = || Err(ChainError::Transport("no answer in time".into()));
+        let secs = |all: &[u64]| all.iter().copied().map(Duration::from_secs).collect();
+        let on_time = Duration::ZERO;
+        // All of them are silent: they take no longer than one would.
+        assert_eq!(ask(4, on_time, 0), (silence(), secs(&[15; 4]), limit));
+        // One that answers behind two silent ones is still asked, and has time for it.
+        let (got, shares, took) = ask(2, on_time, 3);
+        assert_eq!((got, shares), (Ok(3), secs(&[15; 3])));
+        assert_eq!(took, limit / 2);
+        // Those that refuse at once leave their time to the last.
+        let (got, shares, _) = ask(0, on_time, 4);
+        assert_eq!((got, shares), (Ok(4), secs(&[15, 20, 30, 60])));
+        // Once the time is up, no other is asked, not even one that would answer.
+        let (got, shares, _) = ask(2, limit / 2, 3);
+        assert_eq!((got, shares), (silence(), secs(&[15, 5])));
     }
 
     #[test]
