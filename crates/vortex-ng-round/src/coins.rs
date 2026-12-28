@@ -12,7 +12,7 @@ use vortex_ng_taker::{
     Coin, PODLE_MIN_CONFIRMATIONS, PODLE_MIN_PERCENT, TakerConfig, TakerError, least_sweep_amount,
     podle_for,
 };
-use vortex_ng_wallet::PitWallet;
+use vortex_ng_wallet::{MIXDEPTHS, PitWallet};
 
 use crate::claims::Claims;
 use crate::podle_log::PodleLog;
@@ -26,6 +26,8 @@ pub struct Pick {
     pub least: u32,
     /// Only the coins a channel close paid the wallet.
     pub closes_only: bool,
+    /// Only this coin.
+    pub only: Option<OutPoint>,
 }
 
 /// The pit's wallet from `file` (read from `path`), past every address a command on it handed out
@@ -88,6 +90,37 @@ fn confirmed_coins_with_origin(
         .collect())
 }
 
+/// The coins a sweep of `mixdepth` could take at `height`, however deep: confirmed, none of `held`, and no young mining
+/// reward.
+pub fn to_sweep(
+    pit_wallet: &PitWallet,
+    held: &HashSet<OutPoint>,
+    mixdepth: u32,
+    height: u32,
+) -> Result<Vec<OutPoint>, Failure> {
+    let any = Pick {
+        least: 1,
+        closes_only: false,
+        only: None,
+    };
+    Ok(spendable_coins(any, pit_wallet, mixdepth, height, held)?
+        .into_iter()
+        .map(|coin| coin.utxo.outpoint)
+        .collect())
+}
+
+/// The mixdepth the wallet's unspent coin `coin` lies in, as far as the wallet has read the chain. `None` when it is
+/// not one of its coins.
+pub fn mixdepth_of(pit_wallet: &PitWallet, coin: &OutPoint) -> Result<Option<u32>, Failure> {
+    for mixdepth in 0..MIXDEPTHS {
+        let coins = pit_wallet.utxos(mixdepth).map_err(failed)?;
+        if coins.iter().any(|utxo| utxo.outpoint == *coin) {
+            return Ok(Some(mixdepth));
+        }
+    }
+    Ok(None)
+}
+
 /// The outpoints of `coins`.
 pub(crate) fn outpoints_of(coins: &[Coin]) -> Vec<OutPoint> {
     coins.iter().map(|coin| coin.utxo.outpoint).collect()
@@ -145,6 +178,16 @@ pub(crate) fn spendable_coins(
     }
     let mut candidates = mature;
     candidates.retain(|(coin, _)| coin.confirmations >= pick.least);
+    if let Some(only) = pick.only {
+        candidates.retain(|(coin, _)| coin.utxo.outpoint == only);
+        if candidates.is_empty() {
+            return Err(failed(format!(
+                "{only} is not among the coins of mixdepth {mixdepth} to spend now (spent, held by another command \
+                 on this wallet, or less than {} confirmation(s) deep?)",
+                pick.least
+            )));
+        }
+    }
     if pick.closes_only {
         // Only coins a channel close paid the wallet: they are not merged with coins of another history.
         candidates.retain(|(_, origin)| origin.is_some());
@@ -314,6 +357,19 @@ mod tests {
     }
 
     #[test]
+    fn a_coin_is_found_in_the_mixdepth_it_lies_in() {
+        let (wallet, coins) = paid(&[(0, 0), (3, 1), (4, 0)]);
+        for (coin, mixdepth) in coins.iter().zip([0, 3, 4]) {
+            assert_eq!(mixdepth_of(&wallet, coin).unwrap(), Some(mixdepth));
+        }
+        let another = OutPoint {
+            vout: 3,
+            ..coins[0]
+        };
+        assert_eq!(mixdepth_of(&wallet, &another).unwrap(), None);
+    }
+
+    #[test]
     fn a_coin_that_a_transaction_in_no_block_yet_spends_is_left_alone() {
         let (wallet, coins) = paid(&[(0, 0), (0, 1), (0, 2), (0, 3), (1, 0)]);
         // The wallet has them all unspent, the node only the second, and another command holds the fourth.
@@ -324,6 +380,7 @@ mod tests {
             let any = Pick {
                 least: 1,
                 closes_only: false,
+                only: None,
             };
             let left = spendable_coins(any, &wallet, 0, 1, held).unwrap();
             let mut left: Vec<OutPoint> = left.into_iter().map(|coin| coin.utxo.outpoint).collect();
@@ -359,5 +416,18 @@ mod tests {
         };
         assert_eq!(why, "no coin left");
         assert_eq!(node.1.take(), [coins[1]]);
+        // A round for one coin takes no other that lies beside it, and has none if that one is not free.
+        let for_one = |held: &HashSet<OutPoint>| {
+            let pick = Pick {
+                least: 1,
+                closes_only: false,
+                only: Some(coins[0]),
+            };
+            spendable_coins(pick, &wallet, 0, 1, held)
+        };
+        let taken = for_one(&HashSet::new()).unwrap();
+        assert_eq!(taken.len(), 1);
+        assert_eq!(taken[0].utxo.outpoint, coins[0]);
+        assert!(for_one(&HashSet::from([coins[0]])).is_err());
     }
 }

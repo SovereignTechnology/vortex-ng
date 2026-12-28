@@ -27,6 +27,7 @@ use std::str::FromStr;
 
 use vortex_ng_core::bitcoin::hex::DisplayHex;
 use vortex_ng_core::bitcoin::{Address, OutPoint};
+use vortex_ng_core::offer::Pit;
 use vortex_ng_core::tx::random_bytes;
 use vortex_ng_maker::WalletClaims;
 use vortex_ng_nostr::client::unix_now;
@@ -156,6 +157,19 @@ impl Claims {
         Ok(claims)
     }
 
+    /// The same file under the name `holder` (hexadecimal digits), in place of one of this process's own: what is held
+    /// under it is its own again for whoever opens the file under it later, in another round or after a restart.
+    pub fn held_as(self, holder: &str) -> Result<Claims, String> {
+        // Any other name would make the line it is written to no claim, and the file unreadable for every command.
+        if holder.is_empty() || !holder.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("coins are held under a name of hexadecimal digits".into());
+        }
+        Ok(Claims {
+            holder: holder.to_string(),
+            ..self
+        })
+    }
+
     /// Run `change` on the claims as they stand, under the file's lock. It returns its result and whether the
     /// file is to be rewritten (expired claims go then too). With `create`, a missing file is made; without,
     /// it is taken as empty and never written.
@@ -242,16 +256,29 @@ impl Claims {
         })
     }
 
-    /// Hold `coins` for `seconds`, for whoever asks again and again: a hold that has half of that left stays as it is, so
-    /// the file is written only now and then. A coin that another process holds is held beside it, so that nobody can
-    /// take it when that hold ends.
+    /// Hold `coins` for `seconds`, for whoever asks again and again: a hold stays as it is until a twenty-fourth of that is
+    /// over, so the file is written only now and then. A coin that another process holds is held beside it, so that nobody
+    /// can take it when that hold ends.
     pub fn keep_holding(&self, coins: &[OutPoint], seconds: u64) -> Result<(), String> {
+        self.keep(coins, seconds, true)
+    }
+
+    /// The same for those of `coins` that no other process holds. The others are left to whoever came first.
+    pub fn keep_free(&self, coins: &[OutPoint], seconds: u64) -> Result<(), String> {
+        self.keep(coins, seconds, false)
+    }
+
+    fn keep(&self, coins: &[OutPoint], seconds: u64, beside: bool) -> Result<(), String> {
         let holder = self.holder.clone();
         self.with_lock(true, |state, now| {
-            let enough = now.saturating_add(seconds / 2);
+            let elsewhere = match beside {
+                true => HashSet::new(),
+                false => state.held_elsewhere(&holder, now),
+            };
+            let enough = now.saturating_add(seconds - seconds / 24);
             let until = now.saturating_add(seconds);
             let mut changed = false;
-            for coin in coins {
+            for coin in coins.iter().filter(|coin| !elsewhere.contains(coin)) {
                 let ours = state
                     .coins
                     .iter_mut()
@@ -284,6 +311,16 @@ impl Claims {
         })
     }
 
+    /// Let go of every coin held under this name.
+    pub fn release_all(&self) -> Result<(), String> {
+        let holder = self.holder.clone();
+        self.with_lock(true, |state, _| {
+            let before = state.coins.len();
+            state.coins.retain(|(_, who, _)| who != &holder);
+            ((), state.coins.len() != before)
+        })
+    }
+
     /// The coins other processes hold now.
     pub fn held_by_others(&self) -> Result<HashSet<OutPoint>, String> {
         let holder = self.holder.clone();
@@ -310,6 +347,25 @@ impl Claims {
         })?
     }
 
+    /// Count every address of `mixdepth`'s receiving or change chain up to the one at `index` as handed out. For a
+    /// program that has a record of its own of some: this file may have been lost, or an older one put back.
+    pub fn count_through(
+        &self,
+        pit: Pit,
+        mixdepth: u32,
+        internal: bool,
+        index: u32,
+    ) -> Result<(), String> {
+        let key: Chain = (pit.prefix().to_string(), mixdepth, internal);
+        self.with_lock(true, |state, _| {
+            let behind = state.issued.get(&key).is_none_or(|known| *known < index);
+            if behind {
+                state.issued.insert(key, index);
+            }
+            ((), behind)
+        })
+    }
+
     /// The next address of `mixdepth`'s receiving or change chain that no command has handed out, written
     /// down on disk before it is returned.
     pub fn fresh_address(
@@ -318,6 +374,17 @@ impl Claims {
         mixdepth: u32,
         internal: bool,
     ) -> Result<Address, String> {
+        self.fresh_address_indexed(wallet, mixdepth, internal)
+            .map(|(_, address)| address)
+    }
+
+    /// [`Claims::fresh_address`] with its index, for [`Claims::count_through`].
+    pub fn fresh_address_indexed(
+        &self,
+        wallet: &mut PitWallet,
+        mixdepth: u32,
+        internal: bool,
+    ) -> Result<(u32, Address), String> {
         let key: Chain = (wallet.pit().prefix().to_string(), mixdepth, internal);
         self.with_lock(true, |state, _| {
             // Another process may have handed out more since this wallet was opened.
@@ -330,7 +397,7 @@ impl Claims {
                 Ok((index, address)) => {
                     let entry = state.issued.entry(key).or_insert(index);
                     *entry = (*entry).max(index);
-                    (Ok(address), true)
+                    (Ok((index, address)), true)
                 }
                 Err(e) => (Err(e.to_string()), false),
             }
@@ -364,7 +431,6 @@ mod tests {
     use vortex_ng_core::bitcoin::Network;
     use vortex_ng_core::bitcoin::Txid;
     use vortex_ng_core::bitcoin::hashes::Hash;
-    use vortex_ng_core::offer::Pit;
     use vortex_ng_wallet::Seed;
 
     use super::*;
@@ -488,15 +554,18 @@ mod tests {
         );
         let now = unix_now();
         assert!(maker.hold_until(&[coin(1)], now + 600).unwrap());
-        // One of them is the maker's, and stays so. It is not free for a moment once the maker lets it go.
-        daemon.keep_holding(&[coin(1), coin(2)], 1_000).unwrap();
+        // One of them is the maker's. Whoever wants only what is free leaves that alone.
+        daemon.keep_free(&[coin(1), coin(2)], 10_000).unwrap();
+        assert_eq!(maker.held_by_others().unwrap(), HashSet::from([coin(2)]));
+        // Held beside the maker's, it stays the maker's too, and is not free for a moment once the maker lets it go.
+        daemon.keep_holding(&[coin(1), coin(2)], 10_000).unwrap();
         let both = HashSet::from([coin(1), coin(2)]);
         assert_eq!(maker.held_by_others().unwrap(), both);
         assert_eq!(daemon.held_by_others().unwrap(), HashSet::from([coin(1)]));
         maker.release(&[coin(1)]).unwrap();
         assert_eq!(maker.held_by_others().unwrap(), both);
         assert!(daemon.held_by_others().unwrap().is_empty());
-        // With half of it left nothing is written; with less it starts again, and a longer one is never cut short.
+        // While most of it is left nothing is written; then it starts again, and a longer one is never cut short.
         let file = dir.join("wallet.json.claims");
         let ends = |coin: OutPoint| -> u64 {
             let text = std::fs::read_to_string(&file).unwrap();
@@ -510,14 +579,48 @@ mod tests {
             daemon.release(&[coin]).unwrap();
             assert!(daemon.hold_until(&[coin], until).unwrap());
         };
-        hold_anew(coin(1), now + 700);
-        hold_anew(coin(2), now + 5_000);
-        daemon.keep_holding(&[coin(1), coin(2)], 1_000).unwrap();
-        assert_eq!((ends(coin(1)), ends(coin(2))), (now + 700, now + 5_000));
-        hold_anew(coin(1), now + 300);
-        daemon.keep_holding(&[coin(1), coin(2)], 1_000).unwrap();
-        assert!(ends(coin(1)) >= now + 1_000);
-        assert_eq!(ends(coin(2)), now + 5_000);
+        hold_anew(coin(1), now + 9_900);
+        hold_anew(coin(2), now + 50_000);
+        daemon.keep_holding(&[coin(1), coin(2)], 10_000).unwrap();
+        assert_eq!((ends(coin(1)), ends(coin(2))), (now + 9_900, now + 50_000));
+        hold_anew(coin(1), now + 9_500);
+        daemon.keep_holding(&[coin(1), coin(2)], 10_000).unwrap();
+        assert!(ends(coin(1)) >= now + 10_000);
+        assert_eq!(ends(coin(2)), now + 50_000);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_coin_held_under_a_name_is_free_to_whoever_comes_back_under_it() {
+        let (dir, wallet) = wallet_in_new_dir("names");
+        let named = |name| Claims::open(&wallet).unwrap().held_as(name).unwrap();
+        let until = unix_now() + 600;
+        assert!(
+            named("ab01")
+                .hold_until(&[coin(1), coin(2)], until)
+                .unwrap()
+        );
+        // Another round, or the program after a restart, under the same name; and one under another.
+        assert!(named("ab01").held_by_others().unwrap().is_empty());
+        assert!(named("ab01").hold_until(&[coin(1)], until + 60).unwrap());
+        let other = named("cd02");
+        assert_eq!(
+            other.held_by_others().unwrap(),
+            HashSet::from([coin(1), coin(2)])
+        );
+        assert!(!other.hold_until(&[coin(1)], until).unwrap());
+        assert!(other.hold_until(&[coin(3)], until).unwrap());
+        // All that is held under the one name goes at once, and nothing else.
+        named("ab01").release_all().unwrap();
+        assert!(other.held_by_others().unwrap().is_empty());
+        assert_eq!(
+            named("ab01").held_by_others().unwrap(),
+            HashSet::from([coin(3)])
+        );
+        // A name that would spoil the file for everyone is refused.
+        for name in ["", "a b", "xyz", "ab\ncoin"] {
+            assert!(Claims::open(&wallet).unwrap().held_as(name).is_err());
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -562,6 +665,31 @@ mod tests {
             .lines()
             .count();
         assert_eq!(lines, 3, "receive 1, change 1, receive 2");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_lost_file_can_be_brought_back_to_where_it_was() {
+        let (dir, wallet) = wallet_in_new_dir("lost");
+        let claims = Claims::open(&wallet).unwrap();
+        let mut one = fresh_wallet();
+        let pit = one.pit();
+        let (mut last, mut address) = claims.fresh_address_indexed(&mut one, 0, false).unwrap();
+        for _ in 0..2 {
+            (last, address) = claims.fresh_address_indexed(&mut one, 0, false).unwrap();
+        }
+        assert_eq!(address, one.peek_address(0, false, last).unwrap());
+        std::fs::remove_file(dir.join("wallet.json.claims")).unwrap();
+        // It is counted up, never down, and only where it is said to be.
+        for index in [last, 0] {
+            claims.count_through(pit, 0, false, index).unwrap();
+        }
+        let next = |mixdepth, internal| {
+            claims.fresh_address_indexed(&mut fresh_wallet(), mixdepth, internal)
+        };
+        assert_eq!(next(0, false).unwrap().0, last + 1);
+        assert_eq!(next(0, true).unwrap().0, 0);
+        assert_eq!(next(1, false).unwrap().0, 0);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
