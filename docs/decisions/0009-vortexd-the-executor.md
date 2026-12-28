@@ -64,6 +64,9 @@ one in another way. A transaction that went out after bipnip was told "not yet" 
 - **It abandons only a channel that LND lists as waiting for its funding transaction**, so a mistake here cannot touch
   a channel that is open. That takes one more LND permission than the command needs, `PendingChannels`, and the daemon
   does not start without it. A round lets go of the channel it has just opened itself, as the command does.
+- **It takes only the LND node that was asked for a channel at its word that the channel is gone.** Another one, with
+  which the daemon was started by mistake, knows of no such channel either. So a request's file has a hash of the node's
+  identity from before the peer is asked. With any other node the channel counts as still there, and the log says why.
 - **`confirmed` and `conflicted` are read from blocks**, from a hundred below the tip at the round's start: the
   transaction itself, or another one that spends one of its inputs, once it is `conflict_confirmations` deep, or five
   blocks for a mix. A block that leaves the chain takes what it held with it. No transaction index is needed, but every

@@ -59,6 +59,8 @@ def main():
         procs.append(b.proc)
         macaroon = f"{root}/open.macaroon"
         a.bake(macaroon, permissions)
+        other = f"{root}/other.macaroon"
+        b.bake(other, permissions)
         no_pending = f"{root}/no-pending.macaroon"
         a.bake(no_pending, OPEN_PERMISSIONS)
         env = {
@@ -68,6 +70,10 @@ def main():
             "VORTEX_NG_LND_CERT": f"{a.dir}/tls.cert",
             "VORTEX_NG_LND_MACAROON": macaroon,
             "VORTEX_NG_LND_MACAROON_NO_PENDING": no_pending,
+            # B, as the node of somebody who mixed the two up.
+            "VORTEX_NG_LND_OTHER_REST": f"127.0.0.1:{b.rest}",
+            "VORTEX_NG_LND_OTHER_CERT": f"{b.dir}/tls.cert",
+            "VORTEX_NG_LND_OTHER_MACAROON": other,
             "VORTEX_NG_OPEN_PEER": f"{b.pub}@127.0.0.1:{b.p2p}",
             # lncli for each node, as a JSON list (a path may hold a space).
             "VORTEX_NG_LNCLI_A": json.dumps(a.command()),

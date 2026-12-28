@@ -9,8 +9,8 @@
 //!   neither a CA nor the host name is trusted. The macaroon is read from a file nobody else can read, and
 //!   goes in one header.
 //! - **What is kept from the answers** is outpoints, amounts, scripts, depths and close kinds. A channel's
-//!   funding outpoint, the peer's key and the node's identity are in those answers and are never parsed
-//!   into anything.
+//!   funding outpoint and the peer's key are in those answers and are never parsed into anything. Of the
+//!   node's identity only a hash is taken, to know the node again ([`Lnd::fingerprint`]).
 //! - **The macaroon is a spending credential** once it may call `ComputeInputScript`: with it, any coin of
 //!   the node's wallet can be signed away. Bake one limited to the calls used, by `uri:` permission (never
 //!   `signer:generate`, which also reaches the node's channel and identity keys through `SignOutputRaw`):
@@ -37,6 +37,7 @@ use serde_json::{Value, json};
 use vortex_ng_core::bitcoin::base64::Engine;
 use vortex_ng_core::bitcoin::base64::engine::general_purpose::STANDARD;
 use vortex_ng_core::bitcoin::consensus::encode::serialize;
+use vortex_ng_core::bitcoin::hashes::{Hash, sha256};
 use vortex_ng_core::bitcoin::hex::DisplayHex;
 use vortex_ng_core::bitcoin::secp256k1::{PublicKey, XOnlyPublicKey, schnorr};
 use vortex_ng_core::bitcoin::transaction::Version;
@@ -315,6 +316,11 @@ impl Lnd {
             .and_then(Value::as_str)
             .map(str::to_string)
             .ok_or_else(|| fail("the node does not say which network it is on"))
+    }
+
+    /// What tells this node from any other: a hash of its identity key, in hex.
+    pub fn fingerprint(&self) -> Result<String, LndError> {
+        fingerprint(&self.call("GET", "/v1/getinfo", None)?)
     }
 
     /// The confirmed coins of the wallet's default account (the one LND can sign for at any time), each
@@ -870,10 +876,19 @@ fn dechunk(mut rest: &[u8]) -> Result<Vec<u8>, String> {
     }
 }
 
+/// [`Lnd::fingerprint`] from `info`, the node's answer about itself. An answer without a key is an error: two nodes
+/// that do not name one must not count as the same.
+fn fingerprint(info: &Value) -> Result<String, LndError> {
+    info.get("identity_pubkey")
+        .and_then(Value::as_str)
+        .and_then(|key| PublicKey::from_str(key).ok())
+        .map(|key| sha256::Hash::hash(&key.serialize()).to_string())
+        .ok_or_else(|| fail("the node does not say which one it is"))
+}
+
 #[cfg(test)]
 mod tests {
     use vortex_ng_core::bitcoin::CompressedPublicKey;
-    use vortex_ng_core::bitcoin::hashes::Hash;
     use vortex_ng_core::bitcoin::key::TapTweak;
     use vortex_ng_core::bitcoin::secp256k1::{Keypair, Message, Secp256k1, SecretKey};
     use vortex_ng_core::bitcoin::sighash::{
@@ -896,6 +911,20 @@ mod tests {
 
     fn txid(text: &str) -> Txid {
         Txid::from_str(text).unwrap()
+    }
+
+    #[test]
+    fn a_node_is_known_again_by_its_key_and_by_nothing_else() {
+        let info = |key: &str, height: u32| {
+            fingerprint(&json!({"identity_pubkey": key, "block_height": height, "alias": "a"}))
+        };
+        let (one, other) = ("02".repeat(33), format!("03{}", "02".repeat(32)));
+        let known = info(&one, 1).unwrap();
+        assert_eq!(known.len(), 64);
+        assert!(!known.contains(&one) && known != info(&other, 1).unwrap());
+        assert_eq!(info(&one, 2).unwrap(), known);
+        assert!(info("", 1).is_err() && info("02", 1).is_err());
+        assert!(fingerprint(&json!({"alias": "a"})).is_err());
     }
 
     #[test]

@@ -82,6 +82,9 @@ impl State {
 pub(crate) struct Round {
     /// No block below this one can hold the round's transaction, or one that conflicts with it.
     pub(crate) from_height: u32,
+    /// The LND node that is to open the channel ([`Lnd::fingerprint`](vortex_ng_ln::lnd::Lnd::fingerprint)). Only that
+    /// one can say what became of the channel.
+    pub(crate) lnd: Option<String>,
     /// The channel's funding output and when its peer was about to be asked to sign for it. From then on the node may
     /// hold the channel pending.
     pub(crate) asked: Option<(OutPoint, u64)>,
@@ -96,6 +99,7 @@ impl Round {
     pub(crate) fn new(from_height: u32) -> Round {
         Round {
             from_height,
+            lnd: None,
             asked: None,
             tx: None,
             kept: None,
@@ -313,6 +317,7 @@ impl Entry {
             (None, _) => Value::Null,
             (Some(round), Intent::Open(_)) => json!({
                 "from_height": round.from_height,
+                "lnd": round.lnd,
                 "asked": round.asked.map(|(funding, at)| json!({
                     "funding": funding.to_string(),
                     "unix": at,
@@ -435,13 +440,23 @@ impl Round {
             }
             Some(_) => return Err("a malformed transaction".into()),
         };
-        let (mut asked, mut kept) = (None, None);
+        let (mut lnd, mut asked, mut kept) = (None, None, None);
         if mixes {
             kept = optional_coin(&mut fields, "kept")?;
-        } else if let Some(peer) = fields.given("asked")? {
-            let mut peer = Fields::of(peer)?;
-            asked = Some((peer.coin("funding")?, peer.number("unix")?));
-            peer.end()?;
+        } else {
+            if let Some(peer) = fields.given("asked")? {
+                let mut peer = Fields::of(peer)?;
+                asked = Some((peer.coin("funding")?, peer.number("unix")?));
+                peer.end()?;
+            }
+            lnd = match fields.given("lnd")? {
+                None if asked.is_some() => {
+                    return Err("a channel, and not which LND node has it".into());
+                }
+                None => None,
+                Some(Value::String(lnd)) => Some(lnd),
+                Some(_) => return Err("a malformed LND node".into()),
+            };
         }
         fields.end()?;
         // The output it is about is one of its transaction's, if there is one yet.
@@ -462,6 +477,7 @@ impl Round {
         }
         Ok(Round {
             from_height,
+            lnd,
             asked,
             tx,
             kept,
@@ -1222,6 +1238,7 @@ pub(crate) mod tests {
             .unwrap();
         let mut entry = Entry::new(open(), 1_000);
         entry.round = Some(Round {
+            lnd: Some("A".into()),
             asked: Some((output(&tx(&[1], 7)), 1_000)),
             ..Round::new(90)
         });
@@ -1235,10 +1252,12 @@ pub(crate) mod tests {
         // Each may tell of a channel, or of a transaction that is out: what is missing must not read as "that did not
         // happen", nor may a request be followed by nobody.
         type Damage = fn(&mut Value);
-        let always: [Damage; 8] = [
+        let always: [Damage; 10] = [
             |v| lose(v, "late"),
             |v| lose(v, "given_up"),
             |v| lose(&mut v["round"], "asked"),
+            |v| lose(&mut v["round"], "lnd"),
+            |v| v["round"]["lnd"] = Value::Null,
             |v| lose(&mut v["round"], "tx"),
             |v| lose(v, "round"),
             |v| v["version"] = 2.into(),
@@ -1361,6 +1380,7 @@ pub(crate) mod tests {
         let (id, second) = (open().id().clone(), other('2').id().clone());
         journal.admit(open(), &limits(9, 0), 1_000).unwrap();
         let asked = Round {
+            lnd: Some("A".into()),
             asked: Some((OutPoint::null(), 1_000)),
             ..Round::new(1)
         };
@@ -1427,6 +1447,7 @@ pub(crate) mod tests {
                     e.late = false;
                     e.state = state;
                     e.round = Some(Round {
+                        lnd: Some("A".into()),
                         asked: Some((output(&funding), 1_000)),
                         tx: has_one.then_some(funding),
                         ..Round::new(1)
@@ -1483,6 +1504,7 @@ pub(crate) mod tests {
         let funding = output(&tx(&[1], 7));
         let steps: Vec<Step> = vec![
             Box::new(|e| e.round = Some(Round::new(90))),
+            Box::new(|e| e.round.as_mut().unwrap().lnd = Some("A".into())),
             Box::new(move |e| e.round.as_mut().unwrap().asked = Some((funding, 1_000))),
             Box::new(|e| e.state = State::PendingChannel),
             Box::new(|e| {
@@ -1648,6 +1670,7 @@ pub(crate) mod tests {
             .update(other('3').id(), |e| {
                 e.state = State::Failed;
                 e.round = Some(Round {
+                    lnd: Some("A".into()),
                     asked: Some((OutPoint::null(), now)),
                     ..Round::new(1)
                 });
@@ -1733,6 +1756,7 @@ pub(crate) mod tests {
         journal
             .update(open().id(), |e| {
                 e.round = Some(Round {
+                    lnd: Some("A".into()),
                     asked: Some((output(&tx(&[1], 7)), now)),
                     tx: Some(tx(&[1], 7)),
                     ..Round::new(90)
@@ -1813,6 +1837,7 @@ pub(crate) mod tests {
         let line = |entry: &Entry| -> Value { serde_json::from_str(&entry.line()).unwrap() };
         assert_eq!(line(&entry), json!({"intent_id": ID, "state": "accepted"}));
         entry.round = Some(Round {
+            lnd: Some("A".into()),
             asked: Some((funding, 5)),
             ..Round::new(1)
         });

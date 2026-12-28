@@ -475,7 +475,9 @@ vortexd --socket <path> --wallet <file> where node lnd
   file what it lacks:
   - `"broadcast"` as its `state`.
   - The transaction as `tx` in its `round`: the content of the `<wallet>.funding-<txid>.hex`, or what
-    `bitcoin-cli getrawtransaction <txid>` answers. Once it is in a block, a node without `txindex` wants that block's
+    `bitcoin-cli getrawtransaction <txid>` answers. If neither has it, a `<wallet>.funding-<txid>.hex.new` may: it was
+    never sent then, and the file can be cut short, so take it only if `bitcoin-cli decoderawtransaction <hex>` reads it
+    and shows the same `<txid>`. Once it is in a block, a node without `txindex` wants that block's
     hash too: `bitcoin-cli gettxout <txid> <n>` says how many confirmations it has, `bitcoin-cli getblockhash <height>`
     gives the hash for the height of the tip, less those, plus one, and then it is
     `bitcoin-cli getrawtransaction <txid> false <hash>`.
@@ -486,6 +488,9 @@ vortexd --socket <path> --wallet <file> where node lnd
 - If the log says that a transaction was given up but is in a block now, the chain has changed that deep. The daemon
   leaves the channel alone and tells nobody that it is over. If LND still has the channel (the same two commands), stop
   the daemon and set `given_up` to `false` in the request's file: it goes on from there.
+- **While a request is open, start it only with the LND node that the request began with.** The request's file says
+  which that is, by a hash. With another node the daemon still follows the transaction, but it cannot let go of the
+  channel. So it tells neither `failed` nor `conflicted` for that request, and its log says why.
 - **Never abandon one of its channels by hand unless the request's file says `failed` or `conflicted`, with or without a
   `.hex`.** Until then the daemon lets go of the channel itself, or its transaction goes out as soon as it can. After
   `failed` one can be left: a peer that signs more than eight minutes after it was asked leaves it pending.
