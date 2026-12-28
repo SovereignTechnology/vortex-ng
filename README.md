@@ -440,7 +440,8 @@ vortexd --socket <path> --wallet <file> where node lnd
   `<wallet>.intents/`, `.claims`, `.podle`, `.funding-<txid>.hex` and, with `--avoid-used`, `.avoid` beside it.
 - Coins that another command on the same wallet holds are left alone; a round that cannot do without them fails before
   anything is sent.
-- A request is sent as one line of JSON, and answered with a line for each state it comes to. To see it again after a
+- A request is sent as one line of JSON, and answered with a line for the state it is in and one whenever that has
+  changed. A state that was soon over can be skipped: each line has all that is known by then. To see it again after a
   lost connection, send the same line again: nothing is started twice. Once its deadline has passed, do that before
   going another way: only an answer given after the deadline says for sure whether the transaction can still go out. A
   line with `error` and no `state` is no such answer. At most 16 requests can be open at once; their rounds run one
@@ -469,8 +470,9 @@ vortexd --socket <path> --wallet <file> where node lnd
     daemon may have let go of it since, because another transaction took the place of this one. What this one pays into
     a channel that is gone would be lost, and `true` keeps the daemon from ever sending it.
 - If the log says that a transaction was given up but is in a block now, the chain has changed that deep. The daemon
-  leaves the channel alone and tells nobody that it is over. If LND still has the channel (the same two commands), stop
-  the daemon and set `given_up` to `false` in the request's file: it goes on from there.
+  leaves the channel alone and tells nobody that it is over. Stop the daemon first: while it runs, it can still let go
+  of the channel. If LND has the channel then (the same two commands), set `given_up` to `false` in the request's file
+  and start the daemon: it goes on from there.
 - **While a request is open, start it only with the LND node that the request began with.** The request's file says
   which that is, by a hash. With another node the daemon still follows the transaction, but it cannot let go of the
   channel. So it tells neither `failed` nor `conflicted` for that request, and its log says why.

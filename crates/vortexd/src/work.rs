@@ -500,7 +500,8 @@ impl<'a> Follower<'a> {
                  what happened. The channel stays, and no round starts: see \"The daemon\" in the README"
             ));
         }
-        let gone = let_go(entry, funding, nodes)?;
+        has_channel(entry, funding, nodes)?;
+        let gone = let_go(funding, nodes)?;
         // A peer that had not signed yet can still have the channel turn up, for as long as the node waits for it.
         let may_come = entry.state == State::Accepted
             && now < asked_unix.saturating_add(FUNDING_WINDOW.as_secs());
@@ -586,7 +587,18 @@ impl<'a> Follower<'a> {
                         entry.reason = Some(why.clone());
                     })?;
                 }
-                self.give_up(entry, funding, &why, nodes)
+                // The LND node can take its time to answer, and the chain can change meanwhile: it is looked at once
+                // more, right before the channel goes.
+                has_channel(entry, funding, nodes)?;
+                match scan.look(nodes) {
+                    Ok(Fate::Conflict { confirmations, .. }) if confirmations >= deep => {
+                        self.give_up(entry, funding, &why, nodes)
+                    }
+                    Ok(_) => Err(format!(
+                        "{why}, until the chain changed: the channel stays for now"
+                    )),
+                    Err(e) => Err(node(&e)),
+                }
             }
             // The node may have let go of the channel by now, so the transaction is not sent. But whoever asked has it
             // too, and nothing keeps it from confirming any more: a channel that is still there stays, and nobody is
@@ -622,7 +634,7 @@ impl<'a> Follower<'a> {
     }
 
     /// `entry`'s transaction is given up because of `why`, which still holds, and the disk says so: let go of its
-    /// channel, `funding`, and tell.
+    /// channel, `funding`, on the node that has it ([`has_channel`]), and tell.
     fn give_up(
         &self,
         entry: &Entry,
@@ -632,7 +644,7 @@ impl<'a> Follower<'a> {
     ) -> Result<(), String> {
         let id = &entry.intent.id;
         // First the channel, then the word: whoever asked may open another one as soon as it is given.
-        let_go(entry, funding, nodes)?;
+        let_go(funding, nodes)?;
         let over = |entry: &mut Entry| {
             entry.state = State::Conflicted;
             entry.reason = Some(why.into());
@@ -648,17 +660,26 @@ impl<'a> Follower<'a> {
     }
 }
 
-/// Have `entry`'s channel, `funding`, abandoned if it still waits for its transaction: `false` if it does not. Another
-/// LND node than the one that has it would say that too.
-fn let_go(entry: &Entry, funding: OutPoint, nodes: &impl Nodes) -> Result<bool, String> {
-    let still = |e| format!("the pending channel {funding} is still to be abandoned: {e}");
+fn still_there(funding: OutPoint, why: &str) -> String {
+    format!("the pending channel {funding} is still to be abandoned: {why}")
+}
+
+/// Make sure that the LND node is the one that has `entry`'s channel, `funding`. Any other would say, too, that the
+/// channel does not wait there.
+fn has_channel(entry: &Entry, funding: OutPoint, nodes: &impl Nodes) -> Result<(), String> {
+    let lnd = nodes.lnd().map_err(|e| still_there(funding, &e))?;
     let has_it = entry.round.as_ref().and_then(|round| round.lnd.as_ref());
-    if has_it != Some(&nodes.lnd().map_err(still)?) {
-        return Err(still(
-            "this is not the LND node that has it. Start the daemon with that one".into(),
-        ));
+    if has_it != Some(&lnd) {
+        let why = "this is not the LND node that has it. Start the daemon with that one";
+        return Err(still_there(funding, why));
     }
-    nodes.abandon_waiting(funding).map_err(still)
+    Ok(())
+}
+
+/// Have the channel `funding` abandoned if it still waits for its transaction: `false` if it does not.
+fn let_go(funding: OutPoint, nodes: &impl Nodes) -> Result<bool, String> {
+    let gone = nodes.abandon_waiting(funding);
+    gone.map_err(|e| still_there(funding, &e))
 }
 
 /// The coins that `entry`'s transaction spends, if one may be out.
@@ -708,6 +729,8 @@ mod tests {
         waits: Cell<Option<bool>>,
         /// Which LND node that is.
         lnd: Cell<&'static str>,
+        /// So many blocks leave the chain while it is asked that.
+        leave: Cell<usize>,
         did: RefCell<Vec<&'static str>>,
     }
 
@@ -720,6 +743,7 @@ mod tests {
                 takes: Cell::new(true),
                 waits: Cell::new(Some(true)),
                 lnd: Cell::new("A"),
+                leave: Cell::new(0),
                 did: RefCell::new(Vec::new()),
             }
         }
@@ -763,6 +787,7 @@ mod tests {
             Ok(tx.compute_txid())
         }
         fn lnd(&self) -> Result<String, String> {
+            self.chain.reorg(self.leave.take());
             Ok(self.lnd.get().into())
         }
         fn abandon_waiting(&self, _: OutPoint) -> Result<bool, String> {
@@ -1542,11 +1567,19 @@ mod tests {
         nodes.chain.mine(vec![]);
         // The contract's example gives up at three.
         assert_eq!(look(), (State::Broadcast, vec![]));
+        assert!(!journal.get(&intent().id).unwrap().given_up);
         nodes.chain.mine(vec![]);
         nodes.waits.set(None);
         assert_eq!(look(), (State::Broadcast, vec![]));
         assert_eq!(held(&wallet), spent());
         nodes.waits.set(Some(true));
+        // It leaves the chain while the LND node says which one it is, and comes back.
+        nodes.leave.set(3);
+        assert_eq!(look(), (State::Broadcast, vec![]));
+        assert_eq!(held(&wallet), spent());
+        for block in [vec![conflict.clone()], vec![], vec![]] {
+            nodes.chain.mine(block);
+        }
         assert_eq!(look(), (State::Conflicted, vec!["abandoned"]));
         let line = told(&journal, &intent().id).0;
         let reason = line["reason"].as_str().unwrap();

@@ -10,8 +10,8 @@ contract are not.
 ## Context
 
 bipnip agrees who opens which Lightning channel to whom, and asks an executor for the funding transaction. Its
-`docs/executor-api.md` is the contract for that: one JSON request per connection on a unix socket, then a line for each
-state the request comes to. vortex-ng adopts it with this record. The two projects share no code, and either can be
+`docs/executor-api.md` is the contract for that: one JSON request per connection on a unix socket, then a line for the
+state the request is in whenever that has changed. vortex-ng adopts it with this record. The two projects share no code, and either can be
 released alone.
 
 `vortex-ng coinjoin --open-channel` (ADR 0004) already runs such a round, watched by a person. A daemon has nobody to
@@ -81,7 +81,9 @@ one in another way. A transaction that went out after bipnip was told "not yet" 
   it comes to that, and the chain can change before it is back. Nothing keeps the transaction from confirming then, and
   whoever asked has it too. So the channel stays, if it is still there, the request stays at `broadcast`, its coins are
   held, and the log says why, until a conflict is deep enough again. If the transaction itself is in a block by then,
-  the log asks for a person: only LND can say whether the channel is still there.
+  the log asks for a person: only LND can say whether the channel is still there. The chain is looked at once more when
+  LND has answered, right before the channel goes. No look can rule out a change in the moment after it: that is part of
+  the risk that `conflict_confirmations` is chosen for.
 - **The owner's limits come first**: the largest channel, the most a round may cost and the number of channels in any 24
   hours are options without a default. A request over one of them is refused. One that still waits when the daemon is
   started again with lower ones is looked at once more: if its channel or its fee is too large now, or the number a day
