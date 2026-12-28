@@ -28,6 +28,8 @@ const DAY: u64 = 24 * 3600;
 /// Addresses handed out in a day: fewer than the 25 unpaid ones that a wallet restored from its words alone looks past,
 /// so that a program which asks for one after another by mistake does not push a coin out of its sight in a day.
 const ADDRESSES_PER_DAY: usize = 20;
+/// The last place an address can have.
+const MAX_INDEX: u32 = i32::MAX as u32;
 
 /// How far a request has come, in the contract's words.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -479,11 +481,18 @@ fn optional_coin(fields: &mut Fields, name: &str) -> Result<Option<OutPoint>, St
     }
 }
 
-/// An address that was handed out.
+/// A receiving address of the wallet's mixdepth 0 in `pit`, and its place among those.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OwnAddress {
+    pub(crate) pit: Pit,
+    pub(crate) index: u32,
+    pub(crate) address: String,
+}
+
+/// An address that was made for a request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Issued {
-    pit: Pit,
-    address: String,
+    own: OwnAddress,
     at_unix: u64,
 }
 
@@ -506,17 +515,21 @@ impl Kept {
             }
             Request::Address(id, pit) => {
                 let address = fields.text("address")?;
+                let index = fields.small("index")?;
+                if index > MAX_INDEX {
+                    return Err("no address has that `index`".into());
+                }
                 let at_unix = fields.number("received_unix")?;
                 fields.end()?;
                 // Its checksum holds: coins will be sent there.
                 Address::<NetworkUnchecked>::from_str(&address)
                     .map_err(|_| "a malformed address")?;
-                let issued = Issued {
+                let own = OwnAddress {
                     pit,
+                    index,
                     address,
-                    at_unix,
                 };
-                Ok(Kept::Address(id, issued))
+                Ok(Kept::Address(id, Issued { own, at_unix }))
             }
         }
     }
@@ -525,6 +538,9 @@ impl Kept {
 struct Inner {
     entries: BTreeMap<IntentId, Entry>,
     addresses: BTreeMap<IntentId, Issued>,
+    /// The addresses that were made and could not be written down for sure. Nobody was told one. The disk may have it
+    /// for its request, so no other gets it. The wallet has moved past it, so it counts like those that were told.
+    untold: BTreeMap<IntentId, Issued>,
     /// The requests whose last change could not be written for sure. The disk has them as they are here or with that
     /// change, and the daemon's next start would go by the disk. Until that is settled ([`Journal::settle`]), nobody is
     /// told a state of theirs, and no round starts.
@@ -638,6 +654,7 @@ impl Journal {
             inner: Mutex::new(Inner {
                 entries,
                 addresses,
+                untold: BTreeMap::new(),
                 unsure: BTreeSet::new(),
                 unchecked,
                 unfinished: BTreeSet::new(),
@@ -785,12 +802,17 @@ impl Journal {
     ) -> Result<Option<String>, String> {
         let inner = self.inner();
         match inner.addresses.get(id) {
-            Some(known) if known.pit == pit => return Ok(Some(known.address.clone())),
+            Some(known) if known.own.pit == pit => return Ok(Some(known.own.address.clone())),
             Some(_) => return Err(OTHER_FIELDS.into()),
             None if inner.entries.contains_key(id) => return Err(OTHER_FIELDS.into()),
             None => {}
         }
-        let today = inner.addresses.values();
+        match inner.untold.get(id) {
+            Some(made) if made.own.pit == pit => return Ok(None),
+            Some(_) => return Err(OTHER_FIELDS.into()),
+            None => {}
+        }
+        let today = inner.addresses.values().chain(inner.untold.values());
         let today = today.filter(|issued| now.saturating_sub(issued.at_unix) < DAY);
         if today.count() >= ADDRESSES_PER_DAY {
             return Err(format!(
@@ -800,41 +822,47 @@ impl Journal {
         Ok(None)
     }
 
-    /// Whether somebody was told `address`.
-    pub(crate) fn gave_out(&self, address: &str) -> bool {
-        let inner = self.inner();
-        inner
-            .addresses
-            .values()
-            .any(|known| known.address == address)
+    /// The address that was made for `id` before, but not told.
+    pub(crate) fn untold(&self, id: &IntentId) -> Option<OwnAddress> {
+        self.inner().untold.get(id).map(|made| made.own.clone())
     }
 
-    /// Write down that `address` is the one for `id`, before anybody is told.
-    pub(crate) fn issue(
-        &self,
-        id: &IntentId,
-        pit: Pit,
-        address: &str,
-        now: u64,
-    ) -> Result<(), String> {
+    /// The last one, in each pit, of the addresses that were made for requests.
+    pub(crate) fn last_addresses(&self) -> Vec<OwnAddress> {
+        let inner = self.inner();
+        let mut last: Vec<OwnAddress> = Vec::new();
+        for Issued { own, .. } in inner.addresses.values().chain(inner.untold.values()) {
+            match last.iter_mut().find(|other| other.pit == own.pit) {
+                Some(other) if other.index < own.index => *other = own.clone(),
+                Some(_) => {}
+                None => last.push(own.clone()),
+            }
+        }
+        last
+    }
+
+    /// Write down that `own` is the address for `id`, before anybody is told.
+    pub(crate) fn issue(&self, id: &IntentId, own: OwnAddress, now: u64) -> Result<(), String> {
         let mut inner = self.inner();
         if inner.entries.contains_key(id) || inner.addresses.contains_key(id) {
             return Err(OTHER_FIELDS.into());
         }
-        self.write(
+        let written = self.write(
             id,
             &json!({
                 "version": 1,
-                "request": Request::Address(id.clone(), pit).to_json(),
+                "request": Request::Address(id.clone(), own.pit).to_json(),
                 "received_unix": now,
-                "address": address,
+                "address": own.address,
+                "index": own.index,
             }),
-        )?;
-        let issued = Issued {
-            pit,
-            address: address.to_string(),
-            at_unix: now,
-        };
+        );
+        let issued = Issued { own, at_unix: now };
+        if let Err(e) = written {
+            inner.untold.insert(id.clone(), issued);
+            return Err(e);
+        }
+        inner.untold.remove(id);
         inner.addresses.insert(id.clone(), issued);
         self.tell(&mut inner);
         Ok(())
@@ -1887,6 +1915,15 @@ pub(crate) mod tests {
         address.to_string()
     }
 
+    /// The same, as if it were the wallet's at `index`.
+    pub(crate) fn own(pit: Pit, index: u32) -> OwnAddress {
+        OwnAddress {
+            pit,
+            index,
+            address: address_of(pit),
+        }
+    }
+
     #[test]
     fn an_address_is_written_down_and_stays_the_one_for_its_id() {
         let wallet = wallet("address");
@@ -1896,9 +1933,9 @@ pub(crate) mod tests {
         let journal = Journal::open(&wallet).unwrap();
         assert_eq!(journal.address(&id(1), Pit::Tr0, now), Ok(None));
         let address = address_of(Pit::Tr0);
-        journal.issue(&id(1), Pit::Tr0, &address, now).unwrap();
+        journal.issue(&id(1), own(Pit::Tr0, 7), now).unwrap();
         // Neither another address nor a round goes under the same id.
-        assert!(journal.issue(&id(1), Pit::Tr0, &address, now).is_err());
+        assert!(journal.issue(&id(1), own(Pit::Tr0, 7), now).is_err());
         assert!(journal.address(&id(1), Pit::Sw0, now).is_err());
         let mut taken = mix_example();
         taken["intent_id"] = id(1).as_str().into();
@@ -1908,7 +1945,7 @@ pub(crate) mod tests {
         ));
         journal.admit(open(), &limits(1, 0), now).unwrap();
         assert!(journal.address(open().id(), Pit::Tr0, now).is_err());
-        assert!(journal.issue(open().id(), Pit::Tr0, &address, now).is_err());
+        assert!(journal.issue(open().id(), own(Pit::Tr0, 7), now).is_err());
         assert!(journal.knows(&id(1)) && !journal.knows(&id(2)));
         // The daemon starts again.
         drop(journal);
@@ -1917,10 +1954,25 @@ pub(crate) mod tests {
             journal.address(&id(1), Pit::Tr0, now),
             Ok(Some(address.clone()))
         );
-        for n in 2..=ADDRESSES_PER_DAY {
-            assert_eq!(journal.address(&id(n), Pit::Tr0, now), Ok(None));
-            journal.issue(&id(n), Pit::Tr0, &address, now).unwrap();
+        assert_eq!(journal.last_addresses(), [own(Pit::Tr0, 7)]);
+        // One that cannot be written down counts like the others, and stays for its id.
+        let stuck = Stuck::new(&wallet, &id(2));
+        for _ in 0..2 {
+            assert_eq!(journal.address(&id(2), Pit::Tr0, now), Ok(None));
+            assert!(journal.issue(&id(2), own(Pit::Tr0, 9), now).is_err());
         }
+        assert_eq!(journal.untold(&id(2)), Some(own(Pit::Tr0, 9)));
+        assert!(journal.address(&id(2), Pit::Sw0, now).is_err());
+        for n in 3..=ADDRESSES_PER_DAY {
+            assert_eq!(journal.address(&id(n), Pit::Tr0, now), Ok(None));
+            journal.issue(&id(n), own(Pit::Tr0, 8), now).unwrap();
+        }
+        assert_eq!(journal.last_addresses(), [own(Pit::Tr0, 9)]);
+        assert!(journal.address(&id(99), Pit::Tr0, now).is_err());
+        drop(stuck);
+        assert_eq!(journal.address(&id(2), Pit::Tr0, now), Ok(None));
+        journal.issue(&id(2), own(Pit::Tr0, 9), now).unwrap();
+        assert_eq!(journal.untold(&id(2)), None);
         assert!(journal.address(&id(99), Pit::Tr0, now).is_err());
         assert!(journal.address(&id(1), Pit::Tr0, now).is_ok());
         assert_eq!(journal.address(&id(99), Pit::Tr0, now + DAY), Ok(None));
@@ -1930,8 +1982,14 @@ pub(crate) mod tests {
         let whole = std::fs::read_to_string(&path).unwrap();
         let (rest, last) = address.split_at(address.len() - 1);
         let damaged = format!("{rest}{}", if last == "q" { "p" } else { "q" });
-        std::fs::write(&path, whole.replace(&address, &damaged)).unwrap();
-        assert!(Journal::open(&wallet).is_err());
+        for (whole_one, damaged) in [
+            (address.as_str(), damaged.as_str()),
+            (":7,", ":2147483648,"),
+        ] {
+            assert_eq!(whole.matches(whole_one).count(), 1, "{whole}");
+            std::fs::write(&path, whole.replace(whole_one, damaged)).unwrap();
+            assert!(Journal::open(&wallet).is_err());
+        }
         done(&wallet);
     }
 }

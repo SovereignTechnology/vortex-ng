@@ -22,9 +22,10 @@ use vortex_ng_round::coins::open_pit_wallet;
 use vortex_ng_round::mix::DEPTH;
 use vortex_ng_round::round::{coinjoin, funding_copy, keep_funding};
 use vortex_ng_round::{Failure, Host, Pays, Plan, Source, Stage, funding_pit};
-use vortex_ng_wallet::MIXDEPTHS;
+use vortex_ng_wallet::file::WalletFile;
+use vortex_ng_wallet::{MIXDEPTHS, PitWallet};
 
-use crate::journal::{Entry, Journal, Round, State};
+use crate::journal::{Entry, Journal, OwnAddress, Round, State};
 use crate::mix::{self, Next, Waits};
 use crate::request::{Intent, IntentId, Limits};
 use crate::scan::{Blocks, Fate, Scan};
@@ -117,20 +118,53 @@ pub(crate) fn plan(entry: &Entry, manner: &Manner, wallet: &Path) -> Option<Plan
 }
 
 /// An address of the wallet in `pit` that was never handed out, by any command, and that nothing on the chain has paid.
-pub(crate) fn fresh_address(session: &Session, pit: Pit) -> Result<String, String> {
+pub(crate) fn fresh_address(
+    session: &Session,
+    journal: &Journal,
+    pit: Pit,
+) -> Result<OwnAddress, String> {
     let wallet = session.wallet_path().map_err(text)?;
     let chain = session.node().map_err(text)?;
     // A block that it has yet to read may pay one that would look fresh now.
     if !chain.caught_up().map_err(|e| node(&e))? {
         return Err(mix::BEHIND.into());
     }
+    count_addresses(journal, wallet, session.file())?;
     let (mut pit_wallet, claims) = open_pit_wallet(wallet, session.file(), pit).map_err(text)?;
     // Only the chain tells which addresses were paid that no command here knows of (of a restored wallet, say).
     pit_wallet
         .sync(&chain, session.file().birthday())
         .map_err(|e| e.to_string())?;
-    let address = claims.fresh_address(&mut pit_wallet, 0, false)?;
-    Ok(address.to_string())
+    let (index, address) = claims.fresh_address_indexed(&mut pit_wallet, 0, false)?;
+    Ok(OwnAddress {
+        pit,
+        index,
+        address: address.to_string(),
+    })
+}
+
+/// See to it that no command on the wallet, nor a round here, makes an address again that the journal has for a request:
+/// what is paid there would be linked. The wallet's claims file counts them for everybody, but it may have been lost, or
+/// an older one put back.
+pub(crate) fn count_addresses(
+    journal: &Journal,
+    wallet: &Path,
+    file: &WalletFile,
+) -> Result<(), String> {
+    for last in journal.last_addresses() {
+        let seed = file.seed().map_err(|e| e.to_string())?;
+        let own = PitWallet::new(&seed, last.pit)
+            .and_then(|wallet| wallet.peek_address(0, false, last.index))
+            .map_err(|e| e.to_string())?;
+        if own.to_string() != last.address {
+            return Err(format!(
+                "the requests' files name {} as this wallet's address {}, which it is not",
+                last.address, last.index
+            ));
+        }
+        Claims::open(wallet)?.count_through(last.pit, 0, false, last.index)?;
+    }
+    Ok(())
 }
 
 /// A round's program: it writes down how far the round has come before the round goes on.
@@ -256,7 +290,8 @@ pub(crate) fn run_rounds(
         // Every time before any of them starts: see `hold_all`.
         let held = match waiting.is_empty() {
             true => Ok(()),
-            false => hold_all(journal, wallet),
+            false => hold_all(journal, wallet)
+                .and_then(|()| count_addresses(journal, wallet, session.file())),
         };
         let ran = waiting.iter().any(|entry| {
             let id = entry.intent.id();
@@ -1805,6 +1840,42 @@ mod tests {
         let given: Vec<String> = given.iter().flatten().map(ToString::to_string).collect();
         let args = Args::parse(&given, &session::options(), &session::FLAGS).unwrap();
         Session::open(args).unwrap()
+    }
+
+    #[test]
+    fn no_address_of_a_request_is_made_again_once_the_claims_file_is_lost() {
+        let wallet = wallet("counted");
+        let journal = Journal::open(&wallet).unwrap();
+        let file = WalletFile::generate(Network::Regtest, 12, 0).unwrap();
+        let fresh = || PitWallet::new(&file.seed().unwrap(), Pit::Tr0).unwrap();
+        let next = || {
+            let claims = Claims::open(&wallet).unwrap();
+            let next = claims.fresh_address_indexed(&mut fresh(), 0, false);
+            next.unwrap().0
+        };
+        assert_eq!((next(), next()), (0, 1));
+        let (id, other): (IntentId, IntentId) = (
+            "00000000-0000-4000-8000-000000000001".parse().unwrap(),
+            "00000000-0000-4000-8000-000000000002".parse().unwrap(),
+        );
+        let own = |index, of| OwnAddress {
+            pit: Pit::Tr0,
+            index,
+            address: fresh().peek_address(0, false, of).unwrap().to_string(),
+        };
+        journal.issue(&id, own(1, 1), ASKED).unwrap();
+        std::fs::remove_file(claims_file(&wallet)).unwrap();
+        count_addresses(&journal, &wallet, &file).unwrap();
+        assert_eq!(next(), 2);
+        // What the file knows of others stays.
+        count_addresses(&journal, &wallet, &file).unwrap();
+        assert_eq!(next(), 3);
+        // A place that is not the address's says nothing.
+        journal.issue(&other, own(9, 8), ASKED).unwrap();
+        let why = count_addresses(&journal, &wallet, &file).unwrap_err();
+        assert!(why.contains("which it is not"), "{why}");
+        assert_eq!(next(), 4);
+        done(&wallet);
     }
 
     #[test]

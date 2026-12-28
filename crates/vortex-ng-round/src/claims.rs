@@ -27,6 +27,7 @@ use std::str::FromStr;
 
 use vortex_ng_core::bitcoin::hex::DisplayHex;
 use vortex_ng_core::bitcoin::{Address, OutPoint};
+use vortex_ng_core::offer::Pit;
 use vortex_ng_core::tx::random_bytes;
 use vortex_ng_maker::WalletClaims;
 use vortex_ng_nostr::client::unix_now;
@@ -346,6 +347,25 @@ impl Claims {
         })?
     }
 
+    /// Count every address of `mixdepth`'s receiving or change chain up to the one at `index` as handed out. For a
+    /// program that has a record of its own of some: this file may have been lost, or an older one put back.
+    pub fn count_through(
+        &self,
+        pit: Pit,
+        mixdepth: u32,
+        internal: bool,
+        index: u32,
+    ) -> Result<(), String> {
+        let key: Chain = (pit.prefix().to_string(), mixdepth, internal);
+        self.with_lock(true, |state, _| {
+            let behind = state.issued.get(&key).is_none_or(|known| *known < index);
+            if behind {
+                state.issued.insert(key, index);
+            }
+            ((), behind)
+        })
+    }
+
     /// The next address of `mixdepth`'s receiving or change chain that no command has handed out, written
     /// down on disk before it is returned.
     pub fn fresh_address(
@@ -354,6 +374,17 @@ impl Claims {
         mixdepth: u32,
         internal: bool,
     ) -> Result<Address, String> {
+        self.fresh_address_indexed(wallet, mixdepth, internal)
+            .map(|(_, address)| address)
+    }
+
+    /// [`Claims::fresh_address`] with its index, for [`Claims::count_through`].
+    pub fn fresh_address_indexed(
+        &self,
+        wallet: &mut PitWallet,
+        mixdepth: u32,
+        internal: bool,
+    ) -> Result<(u32, Address), String> {
         let key: Chain = (wallet.pit().prefix().to_string(), mixdepth, internal);
         self.with_lock(true, |state, _| {
             // Another process may have handed out more since this wallet was opened.
@@ -366,7 +397,7 @@ impl Claims {
                 Ok((index, address)) => {
                     let entry = state.issued.entry(key).or_insert(index);
                     *entry = (*entry).max(index);
-                    (Ok(address), true)
+                    (Ok((index, address)), true)
                 }
                 Err(e) => (Err(e.to_string()), false),
             }
@@ -400,7 +431,6 @@ mod tests {
     use vortex_ng_core::bitcoin::Network;
     use vortex_ng_core::bitcoin::Txid;
     use vortex_ng_core::bitcoin::hashes::Hash;
-    use vortex_ng_core::offer::Pit;
     use vortex_ng_wallet::Seed;
 
     use super::*;
@@ -635,6 +665,31 @@ mod tests {
             .lines()
             .count();
         assert_eq!(lines, 3, "receive 1, change 1, receive 2");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_lost_file_can_be_brought_back_to_where_it_was() {
+        let (dir, wallet) = wallet_in_new_dir("lost");
+        let claims = Claims::open(&wallet).unwrap();
+        let mut one = fresh_wallet();
+        let pit = one.pit();
+        let (mut last, mut address) = claims.fresh_address_indexed(&mut one, 0, false).unwrap();
+        for _ in 0..2 {
+            (last, address) = claims.fresh_address_indexed(&mut one, 0, false).unwrap();
+        }
+        assert_eq!(address, one.peek_address(0, false, last).unwrap());
+        std::fs::remove_file(dir.join("wallet.json.claims")).unwrap();
+        // It is counted up, never down, and only where it is said to be.
+        for index in [last, 0] {
+            claims.count_through(pit, 0, false, index).unwrap();
+        }
+        let next = |mixdepth, internal| {
+            claims.fresh_address_indexed(&mut fresh_wallet(), mixdepth, internal)
+        };
+        assert_eq!(next(0, false).unwrap().0, last + 1);
+        assert_eq!(next(0, true).unwrap().0, 0);
+        assert_eq!(next(1, false).unwrap().0, 0);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

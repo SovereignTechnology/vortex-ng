@@ -14,7 +14,7 @@ use serde_json::json;
 use vortex_ng_core::offer::Pit;
 use vortex_ng_nostr::client::unix_now;
 
-use crate::journal::{Entry, Journal, MAX_OPEN, NotAdmitted, owner_only};
+use crate::journal::{Entry, Journal, MAX_OPEN, NotAdmitted, OwnAddress, owner_only};
 use crate::request::{Intent, IntentId, Limits, Refused, Request};
 use crate::warn;
 use crate::work::{Manner, plan};
@@ -73,7 +73,7 @@ pub(crate) struct Desk {
     pub(crate) undecided: Arc<AtomicUsize>,
 }
 
-pub(crate) type FreshAddress = Box<dyn Fn(Pit) -> Result<String, String> + Send>;
+pub(crate) type FreshAddress = Box<dyn Fn(Pit) -> Result<OwnAddress, String> + Send>;
 
 /// Serve connections for as long as the daemon runs.
 pub(crate) fn serve(listener: &UnixListener, desk: &Arc<Desk>) {
@@ -275,15 +275,12 @@ fn address(desk: &Desk, id: &IntentId, pit: Pit) -> Result<String, String> {
     if let Some(known) = desk.journal.address(id, pit, unix_now())? {
         return Ok(known);
     }
-    // The wallet's claims file says which ones were given out. If that was lost, or an older one was put back, the wallet
-    // makes some of them again, one after another. The journal still knows who was told them.
-    let address = loop {
-        let address = fresh(pit)?;
-        if !desk.journal.gave_out(&address) {
-            break address;
-        }
+    let own = match desk.journal.untold(id) {
+        Some(made) => made,
+        None => fresh(pit)?,
     };
-    desk.journal.issue(id, pit, &address, unix_now())?;
+    let address = own.address.clone();
+    desk.journal.issue(id, own, unix_now())?;
     Ok(address)
 }
 
@@ -309,7 +306,7 @@ mod tests {
 
     use super::*;
     use crate::journal::State;
-    use crate::journal::tests::{Stuck, address_of, done, other, wallet};
+    use crate::journal::tests::{Stuck, address_of, done, other, own, wallet};
     use crate::request::tests::{ID, MIX_ID, example, intent, limits, mix_example};
 
     fn desk(wallet: &Path) -> Arc<Desk> {
@@ -333,7 +330,7 @@ mod tests {
                 avoid_used: false,
             },
             wallet: wallet.to_owned(),
-            fresh_address: Mutex::new(Box::new(|pit| Ok(address_of(pit)))),
+            fresh_address: Mutex::new(Box::new(|pit| Ok(own(pit, 0)))),
             undecided: Arc::default(),
         })
     }
@@ -624,7 +621,7 @@ mod tests {
         let slow = move |pit| {
             count.fetch_add(1, Ordering::SeqCst);
             std::thread::sleep(Duration::from_millis(200));
-            Ok(address_of(pit))
+            Ok(own(pit, 0))
         };
         Arc::get_mut(&mut desk).unwrap().fresh_address = Mutex::new(Box::new(slow));
         let request = json!({"type": "address", "version": 1, "intent_id": MIX_ID, "pit": "tr0"});
@@ -632,30 +629,33 @@ mod tests {
         let answer = ask(&desk, &request)().unwrap();
         assert!(answer["error"].is_string() && answer.get("address").is_none());
         drop(stuck);
-        // Asked for twice at once, it is made once.
+        // Asked for again, and twice at once, it is still the one that was made for it.
         let [mut one, mut two] = [ask(&desk, &request), ask(&desk, &request)];
         let told = Some(json!({"intent_id": MIX_ID, "address": address_of(Pit::Tr0)}));
         assert_eq!((one(), two()), (told.clone(), told));
-        assert_eq!(made.load(Ordering::SeqCst), 2);
+        assert_eq!(made.load(Ordering::SeqCst), 1);
         done(&wallet);
     }
 
     #[test]
-    fn no_two_requests_are_told_the_same_address() {
-        let wallet = wallet("twice");
+    fn an_address_that_could_not_be_written_down_is_nobody_elses() {
+        let wallet = wallet("untold");
         let mut desk = desk(&wallet);
-        // The wallet makes one of them again.
-        let made = Mutex::new([Pit::Tr0, Pit::Tr0, Pit::Sw0].into_iter());
-        let again = move |_| Ok(address_of(made.lock().unwrap().next().unwrap()));
-        Arc::get_mut(&mut desk).unwrap().fresh_address = Mutex::new(Box::new(again));
-        for (id, told) in [
-            (MIX_ID.to_string(), Pit::Tr0),
-            (MIX_ID.replace("0b9d", "1b9d"), Pit::Sw0),
-        ] {
+        let made = Mutex::new([Pit::Tr0, Pit::Sw0].into_iter());
+        let next = move |_| Ok(own(made.lock().unwrap().next().unwrap(), 0));
+        Arc::get_mut(&mut desk).unwrap().fresh_address = Mutex::new(Box::new(next));
+        let ask_for = |id: &str| {
             let request = json!({"type": "address", "version": 1, "intent_id": id, "pit": "tr0"});
-            let answer = ask(&desk, &request)().unwrap();
-            assert_eq!(answer["address"], address_of(told));
+            ask(&desk, &request)().unwrap()
+        };
+        let other = MIX_ID.replace("0b9d", "1b9d");
+        let stuck = Stuck::new(&wallet, &MIX_ID.parse().unwrap());
+        for _ in 0..3 {
+            assert!(ask_for(MIX_ID)["error"].is_string());
         }
+        assert_eq!(ask_for(&other)["address"], address_of(Pit::Sw0));
+        drop(stuck);
+        assert_eq!(ask_for(MIX_ID)["address"], address_of(Pit::Tr0));
         done(&wallet);
     }
 

@@ -112,11 +112,15 @@ one in another way. A transaction that went out after bipnip was told "not yet" 
   - What a mix is to sweep from a mixdepth is not held before its first round, nor what is to pay for a channel before
     the round that opens it. That round takes what is left there by then.
   - A round also leaves out every coin of its mixdepth that the Bitcoin node knows as spent, by whatever program.
-- **An address is written down before it is told**, and the same `intent_id` gets the same one again. No other one does,
-  even if the wallet's claims file, which counts them, was lost: the journal is asked as well. A new one is not
-  given out while the Bitcoin node is still reading blocks, which may pay it. There are at most 20 new ones in any 24
-  hours: a wallet restored from its words alone looks 25 unpaid ones ahead, so one day of a program that asks for one
-  after another by mistake hides no coin from it.
+- **An address is written down before it is told**, and the same `intent_id` gets the same one again. No other request
+  does, and no round pays there, even if the wallet's claims file was lost, which counts the addresses for every
+  command: the journal has the place of each one in the wallet, and the daemon counts that file up to the last of them at
+  its start, before it makes another one and before a round starts. A new one is not given out while the Bitcoin node is
+  still reading blocks, which may pay it.
+- **There are at most 20 new addresses in any 24 hours**: a wallet restored from its words alone looks 25 unpaid ones
+  ahead, so one day of a program that asks for one after another by mistake hides no coin from it. One that was made but
+  could not be written down is told to nobody. It stays the one for its `intent_id` for as long as the daemon runs, and
+  counts like the others.
 - **The owner's limits come first**: the largest channel, the most a round may cost and the number of channels in any 24
   hours are options without a default. One more option allows so many rounds of mixes in any 24 hours, none if it is not
   given. A request over one of them is refused. One that still waits when the daemon is started again with lower ones is

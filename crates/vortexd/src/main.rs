@@ -159,6 +159,7 @@ fn run(given: &[String]) -> Result<(), Failure> {
         .and_then(|claims| claims.check_writable())
         .map_err(Failure::Failed)?;
     work::release_finished(&journal, &wallet).map_err(Failure::Failed)?;
+    work::count_addresses(&journal, &wallet, session.file()).map_err(Failure::Failed)?;
     let listener = serve::bind(&socket).map_err(Failure::Failed)?;
 
     let spawn = |name: &str, work: Box<dyn FnOnce() + Send>| {
@@ -196,6 +197,7 @@ fn run(given: &[String]) -> Result<(), Failure> {
         )?;
     }
     warn(format_args!("listening on {}", socket.display()));
+    let addresses = Arc::clone(&journal);
     serve::serve(
         &listener,
         &Arc::new(Desk {
@@ -204,7 +206,9 @@ fn run(given: &[String]) -> Result<(), Failure> {
             limits,
             manner,
             wallet,
-            fresh_address: Mutex::new(Box::new(move |pit| work::fresh_address(&session, pit))),
+            fresh_address: Mutex::new(Box::new(move |pit| {
+                work::fresh_address(&session, &addresses, pit)
+            })),
             undecided: Arc::default(),
         }),
     );

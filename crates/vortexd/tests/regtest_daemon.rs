@@ -862,7 +862,8 @@ fn scenario(env: &[String], relay_url: &str) {
     proxy.behind(false);
     let close_to = address(&close_id);
     assert_eq!(address(&close_id), close_to);
-    assert_ne!(address(&new_id()), close_to);
+    let unpaid = address(&new_id());
+    assert_ne!(unpaid, close_to);
     let (txid, vout) = first_channel.split_once(':').unwrap();
     let mut close = vec!["closechannel", "--funding_txid", txid];
     close.extend(["--output_index", vout, "--sat_per_vbyte", "3"]);
@@ -938,8 +939,12 @@ fn scenario(env: &[String], relay_url: &str) {
         None,
         "it was not sent"
     );
+    // The file that counts the wallet's addresses for every command is lost, with every hold on a coin.
+    std::fs::remove_file(format!("{}.claims", taker.display())).unwrap();
     let running = daemon.start();
     assert_eq!(address(&close_id), close_to, "after a restart");
+    let next = address(&new_id());
+    assert!(next != unpaid && next != close_to, "{next}");
     let mut answers = daemon.ask_again(&asked);
     assert_eq!(answers.until("broadcast"), line);
     /// `tx` has three equal outputs, and of `coins` it spends those that come with `true`.
