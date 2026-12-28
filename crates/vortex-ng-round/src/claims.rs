@@ -212,7 +212,7 @@ impl Claims {
     /// [`Claims::hold_until`] the time that `end` makes of the time the file is ours: another process can have it
     /// for a while first. Returns when the hold ends, which is later where this process had one of `coins` for longer
     /// already, or `None` when nothing is held.
-    fn hold_to(
+    pub fn hold_to(
         &self,
         coins: &[OutPoint],
         end: impl FnOnce(u64) -> u64,
@@ -240,6 +240,12 @@ impl Claims {
             }
             (Some(kept), true)
         })
+    }
+
+    /// Make sure that claims can be written. A maker asks before it offers anything: it would find out in the middle
+    /// of its first round otherwise, and refuse that taker and every one after it.
+    pub fn check_writable(&self) -> Result<(), String> {
+        self.with_lock(true, |_, _| ((), true))
     }
 
     /// Let go of this process's hold on `coins`.
@@ -531,6 +537,7 @@ mod tests {
         let before = std::fs::read_to_string(&file).unwrap();
         // The new file cannot be made.
         std::fs::create_dir(dir.join("wallet.json.claims.new")).unwrap();
+        assert!(maker.check_writable().is_err());
         assert!(maker.hold_until(&[coin(2)], until).is_err());
         assert!(maker.fresh_address(&mut fresh_wallet(), 0, false).is_err());
         assert!(pool.release(&[coin(1)]).is_err());
@@ -538,6 +545,8 @@ mod tests {
         assert_eq!(maker.held_by_others().unwrap(), HashSet::from([coin(1)]));
         // Once it can, the claims go on from there.
         std::fs::remove_dir(dir.join("wallet.json.claims.new")).unwrap();
+        maker.check_writable().unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
         assert!(maker.hold_until(&[coin(2)], until).unwrap());
         assert_eq!(pool.held_by_others().unwrap(), HashSet::from([coin(2)]));
         std::fs::remove_dir_all(&dir).unwrap();

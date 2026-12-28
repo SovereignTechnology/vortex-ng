@@ -53,7 +53,8 @@ pub(crate) struct Selection {
 pub(crate) struct Spend<'a> {
     /// Whether the node's channel-close coins may be merged into one round.
     pub(crate) merge: bool,
-    /// Coins another command on this wallet holds, which are not ours to spend.
+    /// Coins that are not ours to spend: another command on this wallet holds them, or a transaction in no block yet
+    /// has spent them.
     pub(crate) held: &'a HashSet<OutPoint>,
 }
 
