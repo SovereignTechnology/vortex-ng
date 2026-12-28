@@ -86,8 +86,14 @@ struct Running<'a> {
 }
 
 impl Host for Running<'_> {
+    /// The journal has which node it is before that is asked for anything.
     fn lnd(&self) -> Result<Lnd, Failure> {
-        self.session.lnd()
+        let lnd = self.session.lnd()?;
+        lnd.fingerprint()
+            .map_err(|e| e.to_string())
+            .and_then(|node| opens_on(self.journal, self.id, node))
+            .map_err(Failure::Failed)?;
+        Ok(lnd)
     }
 
     /// The owner said yes when they set the limits.
@@ -116,6 +122,15 @@ impl Host for Running<'_> {
     fn warn(&self, _: Arguments<'_>) {}
 }
 
+/// Write down that the LND node `lnd` is to open the channel of `id`. With an error the round does not go on.
+fn opens_on(journal: &Journal, id: &IntentId, lnd: String) -> Result<(), String> {
+    journal.step(id, |entry| {
+        let round = entry.round.as_mut();
+        round.ok_or("the round is not in the journal")?.lnd = Some(lnd);
+        Ok(())
+    })
+}
+
 /// Write down that the round of `id` has come to `stage`. With an error the round does not go on.
 fn note(
     journal: &Journal,
@@ -130,6 +145,9 @@ fn note(
             .as_mut()
             .ok_or("the round is not in the journal")?;
         match stage {
+            Stage::AskingPeer { .. } if round.lnd.is_none() => {
+                return Err("the round's LND node is not in the journal".into());
+            }
             Stage::AskingPeer { funding } => round.asked = Some((funding, clock())),
             Stage::PeerSigned { .. } => entry.state = State::PendingChannel,
             Stage::Broadcasting { tx, .. } => {
@@ -216,6 +234,7 @@ fn may_start(
 fn round_at(tip: u32) -> Round {
     Round {
         from_height: tip.saturating_sub(BLOCKS_BEFORE),
+        lnd: None,
         asked: None,
         tx: None,
     }
@@ -259,6 +278,8 @@ pub(crate) trait Nodes: Blocks {
     /// Whether the node knows `funding` as unspent, its mempool included.
     fn knows(&self, funding: &OutPoint) -> Result<bool, ChainError>;
     fn send(&self, tx: &Transaction) -> Result<Txid, ChainError>;
+    /// Which LND node this is: see [`Lnd::fingerprint`].
+    fn lnd(&self) -> Result<String, String>;
     /// See [`Lnd::abandon_waiting`].
     fn abandon_waiting(&self, funding: OutPoint) -> Result<bool, String>;
 }
@@ -289,6 +310,10 @@ impl Nodes for Live<'_> {
     }
     fn send(&self, tx: &Transaction) -> Result<Txid, ChainError> {
         self.chain.broadcast(tx)
+    }
+    fn lnd(&self) -> Result<String, String> {
+        let lnd = self.session.lnd().map_err(text)?;
+        lnd.fingerprint().map_err(|e| e.to_string())
     }
     fn abandon_waiting(&self, funding: OutPoint) -> Result<bool, String> {
         let lnd = self.session.lnd().map_err(text)?;
@@ -475,9 +500,7 @@ impl<'a> Follower<'a> {
                  what happened. The channel stays, and no round starts: see \"The daemon\" in the README"
             ));
         }
-        let gone = nodes
-            .abandon_waiting(funding)
-            .map_err(|e| format!("the pending channel {funding} is still to be abandoned: {e}"))?;
+        let gone = let_go(entry, funding, nodes)?;
         // A peer that had not signed yet can still have the channel turn up, for as long as the node waits for it.
         let may_come = entry.state == State::Accepted
             && now < asked_unix.saturating_add(FUNDING_WINDOW.as_secs());
@@ -609,9 +632,7 @@ impl<'a> Follower<'a> {
     ) -> Result<(), String> {
         let id = &entry.intent.id;
         // First the channel, then the word: whoever asked may open another one as soon as it is given.
-        nodes
-            .abandon_waiting(funding)
-            .map_err(|e| format!("the pending channel {funding} is still to be abandoned: {e}"))?;
+        let_go(entry, funding, nodes)?;
         let over = |entry: &mut Entry| {
             entry.state = State::Conflicted;
             entry.reason = Some(why.into());
@@ -625,6 +646,19 @@ impl<'a> Follower<'a> {
             }
         })
     }
+}
+
+/// Have `entry`'s channel, `funding`, abandoned if it still waits for its transaction: `false` if it does not. Another
+/// LND node than the one that has it would say that too.
+fn let_go(entry: &Entry, funding: OutPoint, nodes: &impl Nodes) -> Result<bool, String> {
+    let still = |e| format!("the pending channel {funding} is still to be abandoned: {e}");
+    let has_it = entry.round.as_ref().and_then(|round| round.lnd.as_ref());
+    if has_it != Some(&nodes.lnd().map_err(still)?) {
+        return Err(still(
+            "this is not the LND node that has it. Start the daemon with that one".into(),
+        ));
+    }
+    nodes.abandon_waiting(funding).map_err(still)
 }
 
 /// The coins that `entry`'s transaction spends, if one may be out.
@@ -672,6 +706,8 @@ mod tests {
         takes: Cell<bool>,
         /// Whether the channel waits on the LND node; `None` while that does not answer.
         waits: Cell<Option<bool>>,
+        /// Which LND node that is.
+        lnd: Cell<&'static str>,
         did: RefCell<Vec<&'static str>>,
     }
 
@@ -683,6 +719,7 @@ mod tests {
                 knows: Cell::new(Some(false)),
                 takes: Cell::new(true),
                 waits: Cell::new(Some(true)),
+                lnd: Cell::new("A"),
                 did: RefCell::new(Vec::new()),
             }
         }
@@ -725,6 +762,9 @@ mod tests {
             self.knows.set(Some(true));
             Ok(tx.compute_txid())
         }
+        fn lnd(&self) -> Result<String, String> {
+            Ok(self.lnd.get().into())
+        }
         fn abandon_waiting(&self, _: OutPoint) -> Result<bool, String> {
             let waits = self.waits.get().ok_or("connection refused")?;
             if waits {
@@ -758,9 +798,15 @@ mod tests {
             // Not before the round itself is in the journal.
             assert!(note(&journal, &id, *stage, || ASKED).is_err());
         }
+        assert!(opens_on(&journal, &id, "A".into()).is_err());
         journal
             .update(&id, |e| e.round = Some(round_at(0)))
             .unwrap();
+        // Nor is anybody asked for a channel before it says on which node.
+        for stage in stages {
+            assert!(note(&journal, &id, *stage, || ASKED).is_err());
+        }
+        opens_on(&journal, &id, "A".into()).unwrap();
         for stage in stages {
             note(&journal, &id, *stage, || ASKED).unwrap();
         }
@@ -887,6 +933,32 @@ mod tests {
         nodes.waits.set(Some(false));
         assert_eq!(look(&journal, &wallet, &nodes, ASKED), State::Failed);
         done(&wallet);
+    }
+
+    #[test]
+    fn only_the_node_that_has_the_channel_can_say_that_it_is_gone() {
+        let funding = funding();
+        let unsigned = [Stage::AskingPeer { funding }, Stage::PeerSigned { funding }];
+        for (stages, open, over) in [
+            (&unsigned[..], State::PendingChannel, State::Failed),
+            (&all(&ours()), State::Broadcast, State::Conflicted),
+        ] {
+            let wallet = wallet("other_node");
+            let journal = stopped_after(&wallet, stages);
+            let nodes = Fake::new();
+            nodes.chain.mine(vec![crate::scan::tests::tx(&[2, 9], 1)]);
+            nodes.chain.mine(vec![]);
+            nodes.chain.mine(vec![]);
+            // Started again with another LND node, which knows of no such channel.
+            nodes.lnd.set("B");
+            nodes.waits.set(Some(false));
+            assert_eq!(look(&journal, &wallet, &nodes, u64::MAX), open);
+            nodes.lnd.set("A");
+            nodes.waits.set(Some(true));
+            assert_eq!(look(&journal, &wallet, &nodes, u64::MAX), over);
+            assert_eq!(nodes.did(), ["abandoned"]);
+            done(&wallet);
+        }
     }
 
     #[test]
@@ -1238,6 +1310,7 @@ mod tests {
         let second = other('2').id;
         journal.admit(other('2'), 2, ASKED).unwrap();
         let asked = Round {
+            lnd: Some("A".into()),
             asked: Some((OutPoint::null(), ASKED)),
             ..round_at(0)
         };

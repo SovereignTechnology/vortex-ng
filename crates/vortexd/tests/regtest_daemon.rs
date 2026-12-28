@@ -7,7 +7,7 @@
 //! - A channel or a fee over the daemon's limits, and a fee under its round's mining fee: `failed`, and nothing pending
 //!   on A.
 //! - Killed once B has signed and before the journal has the signed transaction: it never went out, so the next start
-//!   lets the channel go, and says `failed`.
+//!   lets the channel go, and says `failed`. Not a start with another LND node, which has no such channel.
 //! - The journal cannot have it, because its file cannot be written: the round does not send it, no state is told and
 //!   the channel stays. Once the file can be written, the channel is let go, and the request has `failed`.
 //! - The journal has it, but the copy beside the wallet cannot be kept, so the round does not send it: `broadcast` is
@@ -427,6 +427,9 @@ async fn channels_are_opened_and_a_kill_leaves_none_behind() {
         "VORTEX_NG_LND_MACAROON",
         "VORTEX_NG_LND_MACAROON_NO_PENDING",
         "VORTEX_NG_OPEN_PEER",
+        "VORTEX_NG_LND_OTHER_REST",
+        "VORTEX_NG_LND_OTHER_CERT",
+        "VORTEX_NG_LND_OTHER_MACAROON",
     ];
     let Ok(env) = vars
         .iter()
@@ -444,8 +447,8 @@ async fn channels_are_opened_and_a_kill_leaves_none_behind() {
 }
 
 fn scenario(env: &[String], relay_url: &str) {
-    let [url, cookie, rest, cert, macaroon, too_few, peer] = env else {
-        panic!("seven variables");
+    let [url, cookie, rest, cert, macaroon, too_few, peer, other @ ..] = env else {
+        panic!("seven variables and three of the other node");
     };
     let rpc = CoreRpc::new(
         url,
@@ -664,6 +667,28 @@ fn scenario(env: &[String], relay_url: &str) {
     drop(running);
     assert_eq!(pending(), [point.as_str().unwrap()], "A holds it still");
     proxy.hold(None);
+    // Started with the wrong LND node, it does not take that one's word that there is no such channel.
+    let mut args = daemon.args.clone();
+    for (ours, theirs) in [rest, cert, macaroon].into_iter().zip(other) {
+        let given = args.iter().position(|arg| arg == ours).unwrap();
+        args[given].clone_from(theirs);
+    }
+    let mixed_up = Daemon {
+        args,
+        socket: daemon.socket.clone(),
+        log: dir.join("mixed_up.log"),
+    };
+    let running = mixed_up.start();
+    let mut answers = mixed_up.ask_again(&asked);
+    wait_for("the daemon to say so", Duration::from_secs(60), || {
+        let log = mixed_up.log();
+        log.contains("this is not the LND node that has it")
+            .then_some(())
+    });
+    answers.until("pending_channel");
+    drop(running);
+    assert_eq!(pending(), [point.as_str().unwrap()], "A holds it still");
+    println!("started with another LND node: the channel stays");
     let running = daemon.start();
     let mut answers = daemon.ask_again(&asked);
     answers.until("failed");

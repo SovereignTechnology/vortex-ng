@@ -75,6 +75,9 @@ impl State {
 pub(crate) struct Round {
     /// No block below this one can hold the round's transaction, or one that conflicts with it.
     pub(crate) from_height: u32,
+    /// The LND node that is to open the channel ([`Lnd::fingerprint`](vortex_ng_ln::lnd::Lnd::fingerprint)). Only that
+    /// one can say what became of the channel.
+    pub(crate) lnd: Option<String>,
     /// The channel's funding output and when its peer was about to be asked to sign for it. From then on the node may
     /// hold the channel pending.
     pub(crate) asked: Option<(OutPoint, u64)>,
@@ -158,6 +161,7 @@ impl Entry {
             "reason": self.reason,
             "round": self.round.as_ref().map(|round| json!({
                 "from_height": round.from_height,
+                "lnd": round.lnd,
                 "asked": round.asked.map(|(funding, at)| json!({
                     "funding": funding.to_string(),
                     "unix": at,
@@ -201,6 +205,14 @@ impl Entry {
                     Some(_) => return Err("a malformed transaction".into()),
                 };
                 let from_height = round.small("from_height")?;
+                let lnd = match given(&mut round, "lnd")? {
+                    None if asked.is_some() => {
+                        return Err("a channel, and not which LND node has it".into());
+                    }
+                    None => None,
+                    Some(Value::String(lnd)) => Some(lnd),
+                    Some(_) => return Err("a malformed LND node".into()),
+                };
                 round.end()?;
                 if let Some(tx) = &tx
                     && asked.map(|(funding, _): (OutPoint, u64)| funding.txid)
@@ -210,6 +222,7 @@ impl Entry {
                 }
                 Some(Round {
                     from_height,
+                    lnd,
                     asked,
                     tx,
                 })
@@ -723,10 +736,12 @@ pub(crate) mod tests {
             Box::new(|e| {
                 e.round = Some(Round {
                     from_height: 90,
+                    lnd: None,
                     asked: None,
                     tx: None,
                 });
             }),
+            Box::new(|e| e.round.as_mut().unwrap().lnd = Some("A".into())),
             Box::new(move |e| e.round.as_mut().unwrap().asked = Some((funding, 1_000))),
             Box::new(|e| e.state = State::PendingChannel),
             Box::new(|e| {
@@ -774,6 +789,7 @@ pub(crate) mod tests {
         let mut entry = Entry::new(intent(), 1_000);
         entry.round = Some(Round {
             from_height: 90,
+            lnd: Some("A".into()),
             asked: Some((funding, 1_000)),
             tx: None,
         });
@@ -796,10 +812,11 @@ pub(crate) mod tests {
             std::fs::write(&path, damaged.to_string()).unwrap();
             assert!(Journal::open(&wallet).is_err(), "{damaged}");
         };
-        let loses: [Damage; 5] = [
+        let loses: [Damage; 6] = [
             |v| drop(v.as_object_mut().unwrap().remove("late")),
             |v| drop(v.as_object_mut().unwrap().remove("given_up")),
             |v| drop(v["round"].as_object_mut().unwrap().remove("asked")),
+            |v| drop(v["round"].as_object_mut().unwrap().remove("lnd")),
             |v| drop(v["round"].as_object_mut().unwrap().remove("tx")),
             |v| drop(v.as_object_mut().unwrap().remove("round")),
         ];
@@ -807,6 +824,7 @@ pub(crate) mod tests {
             for change in loses {
                 lose(whole, change);
             }
+            lose(whole, |v| v["round"]["lnd"] = Value::Null);
             lose(whole, |v| v["version"] = 2.into());
             lose(whole, |v| v["state"] = "sent".into());
             lose(whole, |v| *v = json!({}));
@@ -917,6 +935,7 @@ pub(crate) mod tests {
         journal.admit(intent(), 9, 1_000).unwrap();
         let asked = Round {
             from_height: 1,
+            lnd: Some("A".into()),
             asked: Some((OutPoint::null(), 1_000)),
             tx: None,
         };
@@ -983,6 +1002,7 @@ pub(crate) mod tests {
                     e.state = state;
                     e.round = Some(Round {
                         from_height: 1,
+                        lnd: Some("A".into()),
                         asked: Some((OutPoint::new(funding.compute_txid(), 0), 1_000)),
                         tx: has_one.then_some(funding),
                     });
@@ -1001,6 +1021,7 @@ pub(crate) mod tests {
         let round = |e: &mut Entry| {
             e.round = Some(Round {
                 from_height: 1,
+                lnd: Some("A".into()),
                 asked: None,
                 tx: None,
             });
@@ -1071,6 +1092,7 @@ pub(crate) mod tests {
                 e.state = State::Failed;
                 e.round = Some(Round {
                     from_height: 1,
+                    lnd: Some("A".into()),
                     asked: Some((OutPoint::null(), now)),
                     tx: None,
                 });
@@ -1146,6 +1168,7 @@ pub(crate) mod tests {
         assert_eq!(line(&entry), json!({"intent_id": ID, "state": "accepted"}));
         entry.round = Some(Round {
             from_height: 1,
+            lnd: Some("A".into()),
             asked: Some((funding, 5)),
             tx: None,
         });
