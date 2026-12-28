@@ -361,13 +361,22 @@ connection open after it, and to pass every call on that connection to the same 
 - `orderbook` lists what the makers answer, with the channel each answered on, and verifies their fidelity
   bonds when given a node.
 - `pools` lists the open joinstr pools on the relays named (ADR 0006): reached over Tor, without an aut-ct
-  requirement. `pool join --pool <id>` joins one with a confirmed coin of the wallet's `--mixdepth` (0 by
+  requirement. `pool join --pool <id>` joins one with a confirmed `sw0` coin of the wallet's `--mixdepth` (0 by
   default) worth the pool's denomination plus 500 to 5000 sat; `pool create --denomination <sats> --peers <n>`
   announces a pool on the first relay named, hosts it and joins it the same way. The output, the denomination
   less a share of the mining fee, goes to the next mixdepth; nobody is paid, and there is no change, so the coin
-  must be the right size first (`coinjoin --amount <sats>` leaves one in the next mixdepth). Relays see who
-  writes to a pool's key and when; every peer holds the pool's key and can read every pool message; a pool
-  without aut-ct has no defence against one party taking many places.
+  must be the right size first (`coinjoin --amount <sats>` leaves one in the next mixdepth). The node must have
+  caught up with the network, because it decides which of the other peers' coins count. When inputs are still
+  missing 30 minutes after the last output, or when the pool closes, the peers who are left can finish without
+  the others, if all of them answer: your output is then at another new address. Relays see when somebody writes
+  to a pool's key; every peer holds the pool's key and can read every pool message; a pool without aut-ct has no
+  defence against one party taking many places. Whoever runs the pool's relay can join the pool too. So each
+  message goes out over a Tor circuit of its own, and the relay cannot tell by the connection that an output and
+  an input come from the same peer. With `--direct` it can: both come from your address. Over Tor, too, it
+  learns something by timing. It can tell one program's messages from another's, which is enough when nobody
+  else in the pool uses vortex-ng. And it can keep the others' inputs from you, until those who are left are you
+  and its own places (ADR 0006). A pool that closes more than a day from now is not listed yet: your coin
+  would be held until then. One that was announced more than a week before its last day is not listed at all.
 - `coinjoin --sweep` spends every spendable confirmed coin of the pit (`--pit`, `sw0` unless given) in the
   mixdepth, with no change output, as JoinMarket's sweep does; coins of the other pits stay where they are, and
   so does a coinbase output under 100 confirmations (consensus lets it be spent only then). The amount is what
@@ -390,16 +399,17 @@ connection open after it, and to pass every call on that connection to the same 
   is handed out twice, so a `maker` and `pool` commands can run on one wallet at the same time (issue #51).
   Stop them all before you update vortex-ng: a command of an older version can miss what a newer one writes.
 - **Tor by default.** `orderbook`, `maker`, `coinjoin` and the pool commands go through a Tor daemon's SOCKS
-  port: `127.0.0.1:9050`, or the one `--proxy <address>` names. If none answers there, the command stops rather
-  than connect without Tor. Every nick reaches its channels under SOCKS credentials of its own, so Tor gives it
-  circuits of its own: a maker and the throwaway nick it sends `!hp2` from share nothing. The private lines a
-  nick sends over Nostr use others than those it listens on. Host names are resolved by the proxy, never on
-  this machine. A proxy that takes no credentials could not keep nicks apart and is refused. `--direct`
-  connects without Tor: **every relay, directory node and IRC server named, and every relay another peer names,
-  then sees this machine's address**, and the command says so when it starts. On regtest, where the relays and
-  nodes are local, commands connect directly unless given `--proxy`. `pools` names no network, so on a local
-  setup without Tor it needs `--direct`. A proxy given with `--proxy` must answer too, before anything is held
-  or committed. In-process Tor (arti, feature `tor` of `vortex-ng-nostr`) is not wired into the commands yet.
+  port: `127.0.0.1:9050`, or the one `--proxy <address>` names. If none answers there, the command stops
+  rather than connect without Tor. Every nick reaches its channels under SOCKS credentials of its own, so Tor
+  gives it circuits of its own: a maker and the throwaway nick it sends `!hp2` from share nothing. The private
+  lines a nick sends over Nostr use others than those it listens on, and so does each message to a pool. Host
+  names are resolved by the proxy, never on this machine. A proxy that takes no credentials could not keep
+  nicks apart and is refused. `--direct` connects without Tor: **every relay, directory node and IRC server
+  named, and every relay another peer names, then sees this machine's address**, and the command says so when
+  it starts. On regtest, where the relays and nodes are local, commands connect directly unless given
+  `--proxy`. `pools` names no network, so on a local setup without Tor it needs `--direct`. A proxy given with
+  `--proxy` must answer too, before anything is held or committed. In-process Tor (arti, feature `tor` of
+  `vortex-ng-nostr`) is not wired into the commands yet.
 
 ## The daemon
 

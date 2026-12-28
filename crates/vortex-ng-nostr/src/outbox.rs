@@ -1,5 +1,5 @@
-//! Connections that a nick's gift wraps go out on, to the relays the recipients read, apart from the one the nick
-//! listens on.
+//! Connections that events go out on, apart from the one their sender listens on: a nick's gift wraps, to the relays
+//! the recipients read, and what a joinstr peer says in its pool.
 //!
 //! Most of those relays are a stranger's choice, so none of them may cost more than the events sent to it. A task of
 //! its own looks after each connection: one that is slow, refuses or cannot be reached holds up neither the others nor
@@ -373,6 +373,11 @@ impl Delivery {
             self.wanted = None;
         }
         taken
+    }
+
+    /// Leave the events on their way until the time is up. Nobody hears what became of them.
+    pub(crate) fn let_go(mut self) {
+        self.wanted = None;
     }
 }
 
@@ -808,15 +813,16 @@ mod tests {
         let third = given.pop().unwrap();
         let second = given.pop().unwrap();
         assert!(given.pop().unwrap().taken().await);
-        // The second is given up.
+        // The second is given up, and nobody asks what becomes of the fourth.
         drop(second);
+        fourth.let_go();
         drop(conn);
         let mut conn = relay.accept().await;
         for event in &events[2..] {
             assert_eq!(conn.given().await, Some(event.id));
             conn.answers(event.id, true, "").await;
         }
-        assert!(third.taken().await && fourth.taken().await);
+        assert!(third.taken().await);
     }
 
     #[tokio::test]

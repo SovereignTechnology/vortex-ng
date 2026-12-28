@@ -297,6 +297,14 @@ pub(crate) fn node(args: &Args, network: Network) -> Result<CoreRpc, Failure> {
     log_in(url, &auth, network)
 }
 
+/// [`node`] once more, for one that has restarted and has a new cookie. `None` when it cannot be reached yet, and
+/// when its password was typed: that is not asked for again, and the login it made is used as it is.
+pub(crate) fn node_again(args: &Args, network: Network) -> Option<CoreRpc> {
+    (args.get("rpc-cookie-file").is_some() || args.get("rpc-password-file").is_some())
+        .then(|| node(args, network).ok())
+        .flatten()
+}
+
 fn fee_text(offer: &Offer) -> String {
     match &offer.cjfee {
         CjFee::Relative(fee) => fee.as_str().to_string(),
@@ -973,10 +981,7 @@ impl Host for Command<'_> {
     }
 
     fn log_in_again(&self) -> Option<CoreRpc> {
-        // A password typed at the start is not asked for again: the login it made is used as it is.
-        (self.args.get("rpc-cookie-file").is_some() || self.args.get("rpc-password-file").is_some())
-            .then(|| node(self.args, self.network).ok())
-            .flatten()
+        node_again(self.args, self.network)
     }
 }
 
