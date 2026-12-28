@@ -224,7 +224,8 @@ async fn an_unlinked_line_comes_from_a_stranger() {
 }
 
 /// A tunnel to loopback directories whose task, once both ends are done, waits for `release` before it ends and
-/// closes the channel's stream, as a bridge session's task does while it still carries a line to the relays.
+/// closes the channel's stream, as a bridge session's task does while it still carries a line to the relays. It has
+/// finished once it is released, too.
 #[derive(Debug)]
 struct Stalling {
     release: tokio::sync::watch::Receiver<bool>,
@@ -260,6 +261,38 @@ impl Tunnel for Stalling {
             let stream: BoxedStream = Box::new(ours);
             Ok(stream)
         })
+    }
+
+    fn finish(&self) -> TunnelEnd<'_> {
+        let mut release = self.release.clone();
+        Box::pin(async move {
+            let _ = release.wait_for(|go| *go).await;
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_channel_that_stops_waits_for_its_tunnel_but_not_for_ever() {
+    let directory = TestDirectory::start("regtest", None).await;
+    for finishes in [true, false] {
+        let (release, stalled) = tokio::sync::watch::channel(false);
+        let mut cfg = config(&[&directory], "regtest");
+        cfg.tunnel = Some(Arc::new(Stalling { release: stalled }));
+        let maker = OnionChannel::connect(NickIdentity::generate(), cfg, &Outbound::Direct)
+            .await
+            .unwrap();
+        let started = Instant::now();
+        let released = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if finishes {
+                release.send(true).unwrap();
+            }
+        };
+        tokio::join!(maker.shutdown(), released);
+        let (least, most) = if finishes { (1, 4) } else { (5, 9) };
+        let took = started.elapsed();
+        assert!(took >= Duration::from_secs(least), "{took:?}");
+        assert!(took < Duration::from_secs(most), "{took:?}");
     }
 }
 

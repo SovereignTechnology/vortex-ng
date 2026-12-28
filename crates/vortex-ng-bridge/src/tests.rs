@@ -4,27 +4,38 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::{HashSet, VecDeque};
+use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 
 use futures::StreamExt;
-use nostr::prelude::{EventId, Filter, Keys, Kind, Tag, UnsignedEvent};
-use nostr_sdk::prelude::{Client, ClientNotification};
+use nostr::prelude::{Event, EventId, Filter, Keys, Kind, Tag, UnsignedEvent};
+use nostr_sdk::prelude::{
+    Client, ClientNotification, LocalRelay, LocalRelayBuilder, MachineReadablePrefix, WritePolicy,
+    WritePolicyResult,
+};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Semaphore, watch};
+use tokio::task::{JoinHandle, JoinSet};
 use vortex_ng_channel::socks::Outbound;
 use vortex_ng_channel::{Channel, Incoming, Next};
 use vortex_ng_core::command::Command;
 use vortex_ng_core::nick::NickIdentity;
 use vortex_ng_nostr::client::unix_now;
-use vortex_ng_nostr::testing::mock_relay;
+use vortex_ng_nostr::testing::{AuthSocks, local_relay, mock_relay};
 use vortex_ng_onion::testing::TestDirectory;
-use vortex_ng_onion::wire::{self, HANDSHAKE, PRIVMSG};
-use vortex_ng_onion::{OnionChannel, OnionConfig, PeerPolicy, Serve};
+use vortex_ng_onion::wire::{self, HANDSHAKE, PRIVMSG, PUBMSG};
+use vortex_ng_onion::{OnionChannel, OnionConfig, PeerPolicy, Serve, Tunnel};
 
 use crate::Limits;
 use crate::admit::{OpenTerms, check_proof, mine, prove, work};
 use crate::announce::{AnnouncedDirectory, BridgeAddress, announcement_event, read_announcement};
 use crate::frame::{Admission, Body, Close, Frame, MAX_PIECE_COST, pieces};
-use crate::link::{Joiner, Reorder, frame_rumor, open_frame, random_hex, wrap_frame};
+use crate::link::{
+    Joiner, Reorder, Unsent, frame_rumor, offer, open_frame, random_hex, wrap_frame,
+};
 use crate::service::{Bridge, BridgeConfig, HeldBack, Timeouts, attempt};
 use crate::token;
 use crate::tunnel::{BridgeTunnel, Bridges, Conflict, find_announcement};
@@ -835,7 +846,7 @@ async fn a_client_that_never_shakes_hands_is_closed() {
 // the work and the date an `open` must carry, `idle`, and the handshake's deadline.
 
 /// A nick that is no session's, as the other end of a line.
-const SOMEONE: &str = "J5someoneelseOOOO";
+const SOMEONE: &str = "J5someoneelseOOO";
 
 #[tokio::test]
 async fn sessions_past_the_total_or_a_directorys_share_are_refused() {
@@ -1332,12 +1343,12 @@ async fn a_stopped_bridge_leaves_the_directory_to_the_next_and_routes_keep_their
     drop(dead);
     let live = bridge(&url, &directory, Admission::Pow(8), Timeouts::default()).await;
     let step = Duration::from_secs(3);
-    let bridges = Arc::new(Bridges::new(
-        &[stopped.clone(), live.announcement().clone()],
-        Outbound::Direct,
-        8,
-        step,
-    ));
+    let both = [stopped.clone(), live.announcement().clone()];
+    let mut bridges = Bridges::new(&both, Outbound::Direct, 8, step);
+    for (tunnel, _) in &mut bridges.ways {
+        tunnel.opened_within = step;
+    }
+    let bridges = Arc::new(bridges);
     assert_eq!(
         vortex_ng_onion::Tunnel::routes(&*bridges, &directory.directory()),
         2
@@ -1823,7 +1834,407 @@ async fn a_restarted_bridge_takes_no_open_it_may_have_taken_before() {
     assert_eq!(bridge.sessions(), 3);
 }
 
-/// How many sessions a bridge spent from the tokens file `tokens`, as its log says.
+/// What a relay does with gift wraps. It takes all else.
+#[derive(Clone, Debug)]
+enum OnWraps {
+    /// It never says whether it took one, and hears nothing more on that connection.
+    Silence,
+    /// The same with so many of them, and it takes the others.
+    SilenceTo(Arc<AtomicU32>),
+    /// It refuses them, but for those to this key.
+    Refusal(Option<nostr::key::PublicKey>),
+}
+
+impl WritePolicy for OnWraps {
+    fn admit_event<'a>(
+        &'a self,
+        event: &'a Event,
+        _: &'a SocketAddr,
+    ) -> Pin<Box<dyn Future<Output = WritePolicyResult> + Send + 'a>> {
+        Box::pin(async move {
+            match self {
+                _ if event.kind != Kind::GiftWrap => WritePolicyResult::Accept,
+                OnWraps::Silence => std::future::pending().await,
+                OnWraps::SilenceTo(left) => {
+                    let one_less = |left: u32| left.checked_sub(1);
+                    match left.fetch_update(Ordering::SeqCst, Ordering::SeqCst, one_less) {
+                        Ok(_) => std::future::pending().await,
+                        Err(_) => WritePolicyResult::Accept,
+                    }
+                }
+                OnWraps::Refusal(but) if event.tags.public_keys().any(|to| Some(to) == *but) => {
+                    WritePolicyResult::Accept
+                }
+                OnWraps::Refusal(_) => {
+                    WritePolicyResult::reject(MachineReadablePrefix::Blocked, "no wraps")
+                }
+            }
+        })
+    }
+}
+
+async fn relay_with(wraps: OnWraps) -> LocalRelay {
+    local_relay(|| LocalRelayBuilder::default().write_policy(wraps.clone())).await
+}
+
+/// A way to an address: it takes connections at once, and carries as many as it has been opened for.
+struct Way {
+    address: SocketAddr,
+    gate: Arc<Semaphore>,
+    dropped: watch::Sender<()>,
+    task: JoinHandle<()>,
+}
+
+impl Way {
+    async fn to(there: SocketAddr) -> Way {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let gate = Arc::new(Semaphore::new(0));
+        let closed = Arc::clone(&gate);
+        let dropped = watch::Sender::new(());
+        let drops = dropped.clone();
+        let task = tokio::spawn(async move {
+            let mut carried = JoinSet::new();
+            while let Ok((mut near, _)) = listener.accept().await {
+                let closed = Arc::clone(&closed);
+                let mut dropped = drops.subscribe();
+                carried.spawn(async move {
+                    closed.acquire().await.unwrap().forget();
+                    let mut far = TcpStream::connect(there).await.unwrap();
+                    tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut near, &mut far) => {}
+                        _ = dropped.changed() => {}
+                    }
+                });
+            }
+        });
+        Way {
+            address,
+            gate,
+            dropped,
+            task,
+        }
+    }
+
+    /// An open way to `relay`, and the relay's address by it.
+    async fn to_relay(relay: &LocalRelay) -> (Way, String) {
+        let there = relay.url().await.to_string();
+        let there = there.trim_start_matches("ws://").trim_end_matches('/');
+        let way = Way::to(there.parse().unwrap()).await;
+        way.open();
+        let url = format!("ws://{}", way.address);
+        (way, url)
+    }
+
+    fn open(&self) {
+        self.gate.add_permits(100);
+    }
+
+    /// Cut every connection, and go on taking new ones. The ends see it at once, and a relay client comes back
+    /// after 7 seconds at the soonest.
+    async fn drop_all(&self) {
+        self.dropped.send_replace(());
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+
+    /// Cut every connection, and take no more.
+    fn cut(&self) {
+        self.task.abort();
+    }
+}
+
+#[tokio::test]
+async fn a_frame_is_out_once_one_relay_takes_it_and_nowhere_only_if_all_refuse_it() {
+    let (takes, gone) = (mock_relay().await, mock_relay().await);
+    let refuses = relay_with(OnWraps::Refusal(None)).await;
+    let silent = relay_with(OnWraps::Silence).await;
+    let (way, silent) = Way::to_relay(&silent).await;
+    let takes = takes.url().await.to_string();
+    let refuses = refuses.url().await.to_string();
+    let gone_url = gone.url().await.to_string();
+    let client = Client::default();
+    for relay in [&takes, &refuses, &silent, &gone_url] {
+        client.add_relay(relay.as_str()).await.unwrap();
+    }
+    client.connect().and_wait(WAIT).await;
+    gone.shutdown();
+    let left = client.relay(gone_url.as_str()).await.unwrap().unwrap();
+    until("the relay that stopped is gone", || {
+        !left.status().is_connected()
+    })
+    .await;
+    let (from, to) = (Keys::generate(), Keys::generate().public_key());
+    let wrap = || {
+        let frame = Frame::new(&random_hex(16), 0, Body::Keepalive);
+        let rumor = frame_rumor(&from, &to, &frame, unix_now());
+        wrap_frame(&from, &to, &rumor, unix_now()).unwrap()
+    };
+    let offer_all = |relays: Vec<String>, seconds| {
+        let (client, wrap) = (client.clone(), wrap());
+        let all = async move { offer(&client, &relays, wrap).await };
+        tokio::time::timeout(Duration::from_secs(seconds), all)
+    };
+
+    let one_works = vec![silent.clone(), refuses.clone(), gone_url.clone(), takes];
+    assert_eq!(offer_all(one_works, 5).await.unwrap(), Ok(()));
+    // One that is away is waited for, a while. One whose connection went before it answered may have it.
+    let nobody = vec![refuses.clone(), gone_url];
+    let (unsent, unknown, ()) = tokio::join!(
+        offer_all(nobody, 30),
+        offer_all(vec![refuses, silent], 30),
+        async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            way.cut();
+        }
+    );
+    assert_eq!(unsent.unwrap(), Err(Unsent::Nowhere));
+    assert_eq!(unknown.unwrap(), Err(Unsent::Unknown));
+}
+
+#[tokio::test]
+async fn a_session_goes_on_when_its_only_relay_was_away_for_a_moment() {
+    // Nor does it matter whether a frame of each end was on its way when the connections went.
+    tokio::join!(
+        a_session_goes_on_after_a_drop(false),
+        a_session_goes_on_after_a_drop(true)
+    );
+}
+
+async fn a_session_goes_on_after_a_drop(on_their_way: bool) {
+    let unanswered = Arc::new(AtomicU32::new(0));
+    let relay = relay_with(OnWraps::SilenceTo(Arc::clone(&unanswered))).await;
+    let (way, url) = Way::to_relay(&relay).await;
+    let directory = TestDirectory::start(NETWORK, None).await;
+    let scratch = Scratch::new();
+    let path = scratch.0.join("tokens");
+    // One session is all there is.
+    let token = token::mint(&path, 1, 1).unwrap().remove(0);
+    let config = token_config(&url, &directory, &path);
+    let bridge = Bridge::start(config).await.unwrap();
+    let tunnel =
+        BridgeTunnel::new(bridge.announcement(), Outbound::Direct, 8, WAIT).with_token(token);
+    let mut channel = OnionChannel::connect(
+        NickIdentity::generate(),
+        onion_config(&directory, Some(tunnel)),
+        &Outbound::Direct,
+    )
+    .await
+    .unwrap();
+    until("the nick on the directory", || directory.nicks().len() == 1).await;
+    channel.listen(false, true).await.unwrap();
+
+    // The connections of both ends go, and each end has a line to send before they are back.
+    let nick = channel.nick().to_string();
+    if on_their_way {
+        unanswered.store(2, Ordering::SeqCst);
+    } else {
+        way.drop_all().await;
+    }
+    assert!(directory.send(&nick, PUBMSG, &format!("{SOMEONE}!PUBLIC!orderbook")));
+    channel.ask_orderbook().await.unwrap();
+    if on_their_way {
+        until("the relay has a frame of each end", || {
+            unanswered.load(Ordering::SeqCst) == 0
+        })
+        .await;
+        way.drop_all().await;
+    }
+    let Next::Message(Incoming::Public { commands, .. }) = channel.receive(2 * WAIT).await else {
+        panic!("the directory's line")
+    };
+    assert_eq!(commands, vec![Command::Orderbook]);
+    until("the client's line", || {
+        let asked = |(from, kind, _): &(String, u64, String)| (from, *kind) == (&nick, PUBMSG);
+        directory.received().iter().any(asked)
+    })
+    .await;
+    assert_eq!((bridge.sessions(), spent(&path)), (1, 1));
+}
+
+#[tokio::test]
+async fn a_relay_that_never_answers_does_not_slow_a_session_another_carries() {
+    let (relay, silent) = (mock_relay().await, relay_with(OnWraps::Silence).await);
+    let url = relay.url().await.to_string();
+    let directory = TestDirectory::start(NETWORK, None).await;
+    let scratch = Scratch::new();
+    let path = scratch.0.join("tokens");
+    let token = token::mint(&path, 1, 1).unwrap().remove(0);
+    let mut config = token_config(&url, &directory, &path);
+    config.relays.push(silent.url().await.to_string());
+    let bridge = Bridge::start(config).await.unwrap();
+    let tunnel =
+        BridgeTunnel::new(bridge.announcement(), Outbound::Direct, 8, WAIT).with_token(token);
+    let started = Instant::now();
+    let _channel = OnionChannel::connect(
+        NickIdentity::generate(),
+        onion_config(&directory, Some(tunnel)),
+        &Outbound::Direct,
+    )
+    .await
+    .unwrap();
+    until("the nick on the directory", || directory.nicks().len() == 1).await;
+    // Four frames in turn: were each to wait for both relays, that would be ten seconds each.
+    assert!(started.elapsed() < Duration::from_secs(9), "{started:?}");
+}
+
+#[tokio::test]
+async fn a_token_gets_its_session_back_when_no_relay_takes_the_answer() {
+    let keys = Keys::generate();
+    let relay = relay_with(OnWraps::Refusal(Some(keys.public_key()))).await;
+    let url = relay.url().await.to_string();
+    let directory = TestDirectory::start(NETWORK, None).await;
+    let scratch = Scratch::new();
+    let path = scratch.0.join("tokens");
+    let token = token::mint(&path, 1, 1).unwrap().remove(0);
+    let mut config = token_config(&url, &directory, &path);
+    config.keys = keys;
+    let bridge = Bridge::start(config).await.unwrap();
+    // Its one session is spent and given back, a line in the log each, and can be spent again.
+    for lines in [2, 4] {
+        let mut raw = Raw::connect(&url, bridge.announcement().bridge).await;
+        raw.admission = token.as_str().to_string();
+        let identity = NickIdentity::generate();
+        let here = location(&directory);
+        raw.send_open(&here, &identity, identity.nick(), 0, false, unix_now())
+            .await;
+        until("the session is given back", || spent(&path) == lines).await;
+    }
+}
+
+#[tokio::test]
+async fn a_client_that_gives_up_while_the_bridge_connects_costs_and_holds_nothing() {
+    let relay = mock_relay().await;
+    let url = relay.url().await.to_string();
+    let directory = TestDirectory::start(NETWORK, None).await;
+    let scratch = Scratch::new();
+    let path = scratch.0.join("tokens");
+    let token = token::mint(&path, 1, 1).unwrap().remove(0);
+    // The way to the directory leads nowhere until it is opened.
+    let socks = AuthSocks::start().await.unwrap();
+    let way = Way::to(socks.addr()).await;
+    let mut config = token_config(&url, &directory, &path);
+    config.directory_outbound = Outbound::IsolatingProxy(way.address);
+    let bridge = Bridge::start(config).await.unwrap();
+    let (here, place) = (location(&directory), directory.directory());
+    // The same nick each time: it has one session at most.
+    let identity = NickIdentity::generate();
+    let connecting = || until("the bridge connects", || bridge.sessions() == 1);
+    let ended = || until("the session ended", || bridge.sessions() == 0);
+
+    let mut raw = Raw::connect(&url, bridge.announcement().bridge).await;
+    raw.admission = token.as_str().to_string();
+    raw.send_open(&here, &identity, identity.nick(), 0, false, unix_now())
+        .await;
+    connecting().await;
+    raw.send(Body::Close(Close::Done)).await;
+    ended().await;
+
+    // The tunnel says so itself: when the onion channel does not wait for it any more, and when the answer takes
+    // too long.
+    let mut tunnel = BridgeTunnel::new(bridge.announcement(), Outbound::Direct, 8, WAIT)
+        .with_token(token.clone());
+    assert_eq!(tunnel.opened_within, crate::CONNECT_WAIT + WAIT);
+    tokio::select! {
+        _ = tunnel.open(&place, &identity, NETWORK, 0) => panic!("there is no way to the directory"),
+        () = connecting() => {}
+    }
+    ended().await;
+    tunnel.opened_within = Duration::from_secs(2);
+    let (opened, ()) = tokio::join!(tunnel.open(&place, &identity, NETWORK, 0), connecting());
+    let why = opened.err().unwrap();
+    assert!(why.contains("did not answer in time"), "{why}");
+    ended().await;
+    assert_eq!(spent(&path), 0);
+
+    // Nothing is held any more. What a client sends before the answer waits for the directory.
+    let mut raw = Raw::connect(&url, bridge.announcement().bridge).await;
+    raw.admission = token.as_str().to_string();
+    raw.send_open(&here, &identity, identity.nick(), 0, false, unix_now())
+        .await;
+    connecting().await;
+    let hello = wire::client_handshake(identity.nick(), NETWORK, &["ping"], None);
+    raw.wire(HANDSHAKE, &hello).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    way.open();
+    assert_eq!(raw.next().await, Body::Opened);
+    let Body::Wire { kind, .. } = raw.next().await else {
+        panic!("the directory's handshake")
+    };
+    assert_eq!((kind, spent(&path)), (wire::DN_HANDSHAKE, 1));
+}
+
+#[tokio::test]
+async fn a_client_that_gives_up_while_its_relay_is_away_says_so_once_it_is_back() {
+    let relay = mock_relay().await;
+    let (relays, url) = Way::to_relay(&relay).await;
+    let directory = TestDirectory::start(NETWORK, None).await;
+    let scratch = Scratch::new();
+    let path = scratch.0.join("tokens");
+    let token = token::mint(&path, 1, 1).unwrap().remove(0);
+    let socks = AuthSocks::start().await.unwrap();
+    let nowhere = Way::to(socks.addr()).await;
+    let mut config = token_config(&url, &directory, &path);
+    config.directory_outbound = Outbound::IsolatingProxy(nowhere.address);
+    let bridge = Bridge::start(config).await.unwrap();
+    let tunnel =
+        BridgeTunnel::new(bridge.announcement(), Outbound::Direct, 8, WAIT).with_token(token);
+    let (identity, place) = (NickIdentity::generate(), directory.directory());
+    let mut opening = tunnel.open(&place, &identity, NETWORK, 0);
+    tokio::select! {
+        _ = &mut opening => panic!("there is no way to the directory"),
+        () = until("the bridge connects", || bridge.sessions() == 1) => {}
+    }
+    relays.drop_all().await;
+    drop(opening);
+    let told = tokio::time::timeout(2 * WAIT, tunnel.finish()).await;
+    assert!(told.is_ok(), "the session's task goes on");
+    until("the session ended", || bridge.sessions() == 0).await;
+    assert_eq!(spent(&path), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_that_ends_right_after_its_channel_leaves_no_session_behind() {
+    let relay = mock_relay().await;
+    let url = relay.url().await.to_string();
+    let directories = [
+        TestDirectory::start(NETWORK, None).await,
+        TestDirectory::start(NETWORK, None).await,
+    ];
+    let scratch = Scratch::new();
+    let path = scratch.0.join("tokens");
+    let token = token::mint(&path, 1, 2).unwrap().remove(0);
+    // The bridge reaches one of the two.
+    let socks = AuthSocks::start().await.unwrap();
+    let way = Way::to(socks.addr()).await;
+    way.gate.add_permits(1);
+    let mut config = token_config(&url, &directories[0], &path);
+    config.directories.push(AnnouncedDirectory {
+        location: location(&directories[1]),
+        id: directories[1].directory().id,
+    });
+    config.directory_outbound = Outbound::IsolatingProxy(way.address);
+    let bridge = Bridge::start(config).await.unwrap();
+    let tunnel =
+        BridgeTunnel::new(bridge.announcement(), Outbound::Direct, 8, WAIT).with_token(token);
+    let mut config = onion_config(&directories[0], Some(tunnel));
+    config.directories.push(directories[1].directory());
+    // The client is a program of its own: what it has not done when it ends is never done.
+    tokio::task::block_in_place(|| {
+        let program = tokio::runtime::Runtime::new().unwrap();
+        program.block_on(async {
+            let channel =
+                OnionChannel::connect(NickIdentity::generate(), config, &Outbound::Direct)
+                    .await
+                    .unwrap();
+            until("one session open, one asked for", || bridge.sessions() == 2).await;
+            channel.shutdown().await;
+        });
+    });
+    until("both sessions ended", || bridge.sessions() == 0).await;
+    assert_eq!(spent(&path), 1);
+}
+
+/// How many lines the log of the tokens file `tokens` has: the sessions a bridge spent from it, and those given back.
 fn spent(tokens: &std::path::Path) -> usize {
     let mut log = tokens.as_os_str().to_owned();
     log.push(".spent");

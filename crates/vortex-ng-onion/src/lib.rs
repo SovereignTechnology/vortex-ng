@@ -216,6 +216,9 @@ pub struct OnionConfig {
 /// What [`Tunnel::open`] returns.
 pub type TunnelFuture<'a> = Pin<Box<dyn Future<Output = Result<BoxedStream, String>> + Send + 'a>>;
 
+/// What [`Tunnel::finish`] returns.
+pub type TunnelEnd<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+
 /// Another way to a directory than a connection of our own: a stream that carries the onion channel's lines
 /// unchanged, both ways, as a connection would.
 pub trait Tunnel: Send + Sync + std::fmt::Debug + 'static {
@@ -235,8 +238,16 @@ pub trait Tunnel: Send + Sync + std::fmt::Debug + 'static {
     fn routes(&self, _directory: &Directory) -> usize {
         1
     }
+
+    /// Wait until nothing is left to do for the streams opened so far. A channel that stops drops its streams and
+    /// waits for this a few seconds: the tunnel may have to tell its other end, and the program may end right after.
+    fn finish(&self) -> TunnelEnd<'_> {
+        Box::pin(std::future::ready(()))
+    }
 }
 
+/// How long a channel that stops waits for its tunnel ([`Tunnel::finish`]).
+const TUNNEL_END: Duration = Duration::from_secs(5);
 /// Most tries one attempt to reach a directory makes through a tunnel, however many ways it has.
 const MAX_ROUTES: usize = 16;
 /// How often an unlinked line waiting for room looks again.
@@ -1278,6 +1289,9 @@ impl Channel for OnionChannel {
             }
         }
         self.shared.close_links();
+        if let Some(tunnel) = &self.shared.config.tunnel {
+            let _ = tokio::time::timeout(TUNNEL_END, tunnel.finish()).await;
+        }
     }
 }
 

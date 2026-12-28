@@ -1,7 +1,7 @@
 //! The bridge: reads frames addressed to its key, opens sessions, and holds one directory connection per
 //! session, passing through only what the draft allows.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -16,7 +16,7 @@ use serde_json::Value;
 use tokio::io::{AsyncWrite, BufReader};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::task::JoinHandle;
-use vortex_ng_channel::socks::Outbound;
+use vortex_ng_channel::socks::{BoxedStream, Outbound};
 use vortex_ng_nostr::client::{relay_client, unix_now};
 use vortex_ng_onion::Directory;
 use vortex_ng_onion::wire::{
@@ -29,8 +29,8 @@ use crate::admit::{OpenTerms, check_proof, work};
 use crate::announce::{AnnouncedDirectory, Announcement, MAX_ANNOUNCE_RELAYS, announcement_event};
 use crate::frame::{Admission, Body, Close, Frame, pieces};
 use crate::link::{
-    Bucket, Joiner, Received, Reorder, frame_rumor, open_frame, read_wire_line, wrap_frame,
-    write_wire_line,
+    Bucket, Joiner, Received, Reorder, Unsent, frame_rumor, offer, open_frame, read_wire_line,
+    wrap_frame, write_wire_line,
 };
 use crate::token::{Held, Spent, TokenBook};
 
@@ -53,9 +53,9 @@ const OPENS_CAP: usize = 100_000;
 /// first of them, whatever their answers: a refusal costs a token nothing, so this keeps one token from filling the
 /// `open`s remembered. The window is fixed, not rolling: around its end a token may make twice as many.
 const OPENS_PER_TOKEN: u32 = 16;
-/// Answers to `open` on their way to the relays at once; past this one is dropped.
+/// Answers to `open` that no relay has taken yet; past this many, one is dropped.
 const REPLIES_IN_FLIGHT: usize = 32;
-/// How long one write to the directory, or one frame to the relays, may take.
+/// How long one write to the directory may take.
 const WRITE_WAIT: Duration = Duration::from_secs(30);
 /// The fields a client handshake may have: one with any other is refused (it is forwarded byte for byte, so
 /// nothing in it can be removed).
@@ -72,7 +72,7 @@ const HANDSHAKE_FIELDS: [&str; 7] = [
 /// How long the bridge waits for things.
 #[derive(Clone, Copy, Debug)]
 pub struct Timeouts {
-    /// For its relays, and for a directory connection.
+    /// For its relays, and for a directory connection: no longer than [`crate::CONNECT_WAIT`], as clients expect.
     pub connect: Duration,
     /// For the client's handshake after `opened`.
     pub handshake: Duration,
@@ -89,7 +89,7 @@ pub struct Timeouts {
 impl Default for Timeouts {
     fn default() -> Timeouts {
         Timeouts {
-            connect: Duration::from_secs(60),
+            connect: crate::CONNECT_WAIT,
             handshake: Duration::from_secs(30),
             idle: crate::IDLE,
             gap: crate::GAP_WAIT,
@@ -463,7 +463,7 @@ pub(crate) fn attempt(
     true
 }
 
-/// Send `body` as frame `n` of `session` from the bridge to `to` on `relays`.
+/// Send `body` as frame `n` of `session` from the bridge to `to` on `relays`, as [`offer`] does.
 async fn send_frame(
     client: &Client,
     keys: &Keys,
@@ -477,26 +477,7 @@ async fn send_frame(
     let frame = Frame::new(session, n, body);
     let rumor = frame_rumor(keys, to, &frame, now);
     let wrap = wrap_frame(keys, to, &rumor, now).map_err(|_| Unsent::Nowhere)?;
-    let sending = client
-        .send_event(&wrap)
-        .to(relays.iter().map(String::as_str));
-    let out = tokio::time::timeout(WRITE_WAIT, sending)
-        .await
-        .map_err(|_| Unsent::Unknown)?
-        .map_err(|_| Unsent::Unknown)?;
-    if out.success.is_empty() {
-        return Err(Unsent::Nowhere);
-    }
-    Ok(())
-}
-
-/// Why a frame was not sent.
-#[derive(Debug)]
-enum Unsent {
-    /// It surely did not get out: it could not be made, or every relay it went to refused it.
-    Nowhere,
-    /// The relays did not answer in time, or the call failed: it may have got out.
-    Unknown,
+    offer(client, relays, wrap).await
 }
 
 impl Hub {
@@ -893,6 +874,18 @@ enum Verdict {
     Close(Close),
 }
 
+/// The client's next frame: first those in `early`, kept from before the session opened. None is lost when this is
+/// dropped.
+async fn next_frame(
+    early: &mut VecDeque<Frame>,
+    frames: &mut mpsc::Receiver<Frame>,
+) -> Option<Frame> {
+    match early.pop_front() {
+        Some(frame) => Some(frame),
+        None => frames.recv().await,
+    }
+}
+
 /// Write one line to the directory, giving up if it stops reading.
 async fn write_line<W: AsyncWrite + Unpin>(
     write: &mut W,
@@ -933,17 +926,48 @@ impl Session {
         self.opened
     }
 
-    /// Serve until the session ends; the `close` to send, if the client should be told.
-    async fn serve(&mut self, frames: &mut mpsc::Receiver<Frame>) -> Option<Close> {
+    /// Connect to the directory, or say with which `close` to end, if the client should be told. A client that sends
+    /// `close` meanwhile has given up: nothing is opened for it. Its other frames wait in `early`.
+    async fn reach(
+        &self,
+        frames: &mut mpsc::Receiver<Frame>,
+        early: &mut VecDeque<Frame>,
+    ) -> Result<BoxedStream, Option<Close>> {
         // Each session by a connector of its own, so the directory cannot link the bridge's sessions by circuit.
         let connector = self.connector.connector();
-        let connected = tokio::time::timeout(
+        let connecting = tokio::time::timeout(
             self.timeouts.connect,
             connector.connect(&self.directory.host, self.directory.port),
-        )
-        .await;
-        let Ok(Ok(stream)) = connected else {
-            return Some(Close::Directory);
+        );
+        tokio::pin!(connecting);
+        loop {
+            tokio::select! {
+                // A `close` that came first counts, though the directory has answered too.
+                biased;
+                frame = frames.recv() => match frame {
+                    None => return Err(Some(Close::Done)),
+                    Some(frame) if matches!(frame.body, Body::Close(_)) => return Err(None),
+                    // Past this it is dropped, as from a full queue: the session then closes with `gap`.
+                    Some(frame) => if early.len() < SESSION_INBOX {
+                        early.push_back(frame);
+                    },
+                },
+                connected = &mut connecting => {
+                    return match connected {
+                        Ok(Ok(stream)) => Ok(stream),
+                        _ => Err(Some(Close::Directory)),
+                    };
+                }
+            }
+        }
+    }
+
+    /// Serve until the session ends; the `close` to send, if the client should be told.
+    async fn serve(&mut self, frames: &mut mpsc::Receiver<Frame>) -> Option<Close> {
+        let mut early = VecDeque::new();
+        let stream = match self.reach(frames, &mut early).await {
+            Ok(stream) => stream,
+            Err(close) => return close,
         };
         // Paid for only now that it can open: on disk before the client hears so. A token taken out meanwhile, or
         // a spend that cannot be written, gets no answer, as an unknown token does.
@@ -993,7 +1017,7 @@ impl Session {
         let mut heard = Instant::now();
         'session: loop {
             tokio::select! {
-                frame = frames.recv() => {
+                frame = next_frame(&mut early, frames) => {
                     let Some(frame) = frame else { break Some(Close::Done) };
                     let ready = match reorder.push(frame) {
                         Ok(ready) => ready,

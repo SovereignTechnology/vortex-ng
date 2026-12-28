@@ -127,7 +127,11 @@ bytes.
    `refused` for an unknown directory, another network, a bridge that is full, or a nick that already has a
    session to that directory through it, and with `invalid` when the signature does not check or `nick` is not
    the nick JMP-0001 derives from `pubkey`.
-3. Otherwise the bridge connects to the directory and answers `opened`.
+3. Otherwise the bridge connects to the directory and answers `opened`, or closes the session with `directory`
+   when it has not reached it within 60 seconds. A client SHOULD wait for the answer longer than that, and MUST
+   send `close` when it stops waiting. The bridge MUST read the client's frames while it connects, and end the
+   session at a `close`, with no `opened` and nothing spent. It keeps any other frame until it has answered
+   `opened`.
 4. The client then sends its handshake as the first `wire` frame, written by the client itself, within 30
    seconds (the bridge closes the session with `invalid` otherwise). The bridge MUST check, without changing a
    byte of it, that it is a client handshake (`directory` false) for `nick` on the announced network with
@@ -158,11 +162,15 @@ The bridge forwards only these wire messages, and drops any other:
 
 ### Keeping a session alive
 
-The client MUST send a frame at least every 60 seconds (`keepalive` if it has nothing else) and the bridge MUST
-close a session that has been silent for 180 seconds (`idle`). A session lasts at most 6 hours, so that holding
-one keeps costing; a client that wants to stay longer opens a new one, with a new tunnel key, and pays again.
-The bridge bounds each write to the directory and to its relays in time, so a peer that stops reading cannot
-hold a session past these limits.
+From `opened` on, the client MUST send a frame at least every 60 seconds (`keepalive` if it has nothing else)
+and the bridge MUST close a session that has been silent for 180 seconds (`idle`). A session lasts at most 6
+hours, so that holding one keeps costing; a client that wants to stay longer opens a new one, with a new tunnel
+key, and pays again. The bridge bounds each write to the directory and to its relays in time, so a peer that
+stops reading cannot hold a session past these limits. Either end SHOULD send its next frame once one relay has
+taken the last, without waiting for the others, so that a relay that never answers does not slow a session the
+others carry. A connection to a relay may go and come back within a session: an end whose relays are all away
+SHOULD keep its frame until one is back, for at least 15 seconds, before it gives the session up. It SHOULD then
+also send again, as the same event, a frame that a relay had not answered when its connection went.
 
 ### Limits
 
@@ -200,13 +208,13 @@ method, and the client pays it in `open`:
   token). A bridge MAY offer it, alone or as an alternative to proof of work. It checks the token before anything
   else, as it checks work, and answers nothing for one it did not issue or that is spent. It spends a session of
   the token only on a session it opens: once it has reached the directory, before `opened`, giving it back if
-  every relay refused `opened`. A bridge that cannot tell whether `opened` got out, or that stops between the
-  spend and `opened`, keeps the spend: a crash costs at most the sessions being opened. It remembers the
-  `open`s it spent on for as long as their dates are taken, across a restart too, so that a copy of an `open` (a
-  relay may hand one to a restarted bridge) spends nothing. A refusal costs the token nothing, so a bridge MAY
-  stop answering a token that makes many `open`s in a short time. A client sends a token only to the bridge that
-  issued it: any bridge that reads one can spend it. A token that pays for several sessions links them at the
-  bridge; work does not.
+  every relay refused `opened` or stayed away. A bridge that cannot tell whether `opened` got out, or that stops
+  between the spend and `opened`, keeps the spend: a crash costs at most the sessions being opened. It remembers
+  the `open`s it spent on for as long as their dates are taken, across a restart too, so that a copy of an
+  `open` (a relay may hand one to a restarted bridge) spends nothing. A refusal costs the token nothing, so a
+  bridge MAY stop answering a token that makes many `open`s in a short time. A client sends a token only to the
+  bridge that issued it: any bridge that reads one can spend it. A token that pays for several sessions links
+  them at the bridge; work does not.
 - `none`: only for a private bridge whose relays and key are not published.
 
 ### Unlinked messages
@@ -330,21 +338,22 @@ A handshake with nick authentication, after that `open`:
 
 ## Reference Implementation
 
-vortex-ng, issue #48: `crates/vortex-ng-bridge` (the client's tunnel, which the onion channel uses as its way to
-the directories, and the bridge service) and `crates/vortex-ng-node/tests/regtest_bridge.rs`, a CoinJoin on
+vortex-ng, issue #48: `crates/vortex-ng-bridge` (the client's tunnel, which the onion channel uses as its way
+to the directories, and the bridge service) and `crates/vortex-ng-node/tests/regtest_bridge.rs`, a CoinJoin on
 regtest between a taker that reaches the directory only through a bridge and a maker connected to it directly.
 The command line runs a bridge (`vortex-ng bridge`) and reaches directories through bridges (`--bridge`, an
 `nprofile` of the bridge key and the relays where its announcement is found; with several, each directory goes
 through one that announces it): `crates/vortex-ng-cli/tests/regtest_bridge.rs` takes a CoinJoin between a
-bridged taker, a bridged maker and a maker connected directly. `crates/vortex-ng-bridge/src/tests.rs` trips these
-limits against a relay and a directory in memory: the sessions in total and per directory, a client's lines and
-bytes, the budget for what the directory sends (public lines first) and for public lines across sessions, a line
-too long for the onion channel either way, `idle`, `gap`, a session's longest life, the handshake's deadline,
-one session per nick, an `open`'s work and date, and a token's sessions, unknown and spent tokens, a refusal
-or an unreachable directory that spends nothing, a token's `open`s at a time, and a copied `open` that offers
-one, before and after a restart. No test trips the bound on
-answers to `open` on their way or the deadline on each write. `vortex-ng bridge --tokens-file` asks for a token
-instead of work (it does not offer both): `vortex-ng bridge tokens` mints them, 32 random bytes in hex each good
-for a number of sessions, and the bridge keeps only their SHA-256 and a log of the sessions spent, with the id
-and date of each `open` it spent on (`crates/vortex-ng-bridge/src/token.rs`). A client gives one per bridge with
+bridged taker, a bridged maker and a maker connected directly. `crates/vortex-ng-bridge/src/tests.rs` trips
+these limits against a relay and a directory in memory: the sessions in total and per directory, a client's
+lines and bytes, the budget for what the directory sends (public lines first) and for public lines across
+sessions, a line too long for the onion channel either way, `idle`, `gap`, a session's longest life, the
+handshake's deadline, one session per nick, an `open`'s work and date, and a token's sessions, unknown and
+spent tokens, a refusal, an unreachable directory, a client that gives up or an `opened` no relay takes, none
+of which spends anything, a token's `open`s at a time, a relay that never answers beside one that works, and a
+copied `open` that offers one, before and after a restart. No test trips the bound on answers to `open` on
+their way or the deadline on each write. `vortex-ng bridge --tokens-file` asks for a token instead of work (it
+does not offer both): `vortex-ng bridge tokens` mints them, 32 random bytes in hex each good for a number of
+sessions, and the bridge keeps only their SHA-256 and a log of the sessions spent, with the id and date of each
+`open` it spent on (`crates/vortex-ng-bridge/src/token.rs`). A client gives one per bridge with
 `--bridge-tokens`.

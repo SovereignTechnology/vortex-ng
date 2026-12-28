@@ -33,6 +33,9 @@ mod tests;
 
 use std::time::Duration;
 
+/// How long the bridge tries to reach a directory before it closes the session (`directory`). A client waits this long
+/// for `opened`, and as long again as it gives any other answer.
+pub const CONNECT_WAIT: Duration = Duration::from_secs(60);
 /// The longest a client stays silent: it sends `keepalive` when it has nothing else.
 pub const KEEPALIVE: Duration = Duration::from_secs(45);
 /// How long the bridge waits for a frame before closing a session (`idle`).

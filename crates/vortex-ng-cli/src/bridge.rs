@@ -38,16 +38,18 @@ use crate::wallet::{failed, network_name, parse};
 const MAX_BRIDGES: usize = 4;
 /// The most work a client does to open one session: 2^28 hashes, about a minute on one core.
 pub(crate) const MAX_POW: u8 = 28;
-/// How long a client waits for a bridge's relays and announcement, and for each answer in a session.
+/// How long a client waits for a bridge's relays and announcement, and for its answer to `open` beyond the time it may
+/// take to reach the directory.
 const STEP: Duration = Duration::from_secs(30);
 /// Relays a bridge reads at most (the announcement's limit).
 const MAX_BRIDGE_RELAYS: usize = vortex_ng_bridge::announce::MAX_ANNOUNCE_RELAYS;
 /// How often a running bridge looks at how many sessions it holds.
 const REPORT_EVERY: Duration = Duration::from_secs(5);
 /// How long one way to a directory through one bridge may take: the work (up to about a minute at
-/// [`MAX_POW`]), the bridge's answer ([`STEP`]), and the directory's handshake and nick authentication. The
-/// onion channel gives each bridge that reaches a directory this much in turn.
-pub(crate) const ATTEMPT: Duration = Duration::from_secs(120);
+/// [`MAX_POW`]), the bridge's answer ([`STEP`] and the time it may take to reach the directory), and the directory's
+/// handshake and nick authentication. The onion channel gives each bridge that reaches a directory this much in turn.
+pub(crate) const ATTEMPT: Duration =
+    Duration::from_secs(120).saturating_add(vortex_ng_bridge::CONNECT_WAIT);
 
 /// How the onion channel reaches its directories: through bridges, or by connections of its own.
 pub(crate) struct Route {

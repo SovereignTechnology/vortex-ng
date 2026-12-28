@@ -2,12 +2,16 @@
 //! reading and writing onion-channel lines, and rate limits.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use nostr::prelude::{
     Event, EventBuilder, FinalizeUnsignedEvent, Keys, Kind, Tag, Timestamp, UnsignedEvent,
 };
+use nostr_sdk::prelude::{Client, ErrorKind, Relay};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::task::JoinSet;
 use vortex_ng_core::bitcoin::hex::DisplayHex;
 use vortex_ng_onion::wire;
 
@@ -21,6 +25,13 @@ pub const MAX_HELD: usize = 64;
 const MAX_AHEAD: u64 = MAX_HELD as u64;
 /// Longest line put together from pieces, bytes: what a directory forwards at most.
 pub const MAX_JOINED: usize = wire::MAX_RECEIVE_LINE;
+
+/// How long one relay may take over one frame.
+const OFFER_WAIT: Duration = Duration::from_secs(30);
+/// How long a frame waits for a relay whose connection went: the relay client tries again 7 to 13 seconds after.
+const BACK_WAIT: Duration = Duration::from_secs(20);
+/// How often it looks whether the relay is back.
+const BACK_STEP: Duration = Duration::from_millis(100);
 
 /// `len` random bytes, hex (the operating system's randomness, through a fresh secp256k1 key).
 pub fn random_hex(len: usize) -> String {
@@ -58,6 +69,74 @@ pub fn wrap_frame(
         return Err("a frame too large for relays".into());
     }
     Ok(wrap)
+}
+
+/// Why a frame was not sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Unsent {
+    /// It surely did not get out: it could not be made, or every relay refused it or stayed away.
+    Nowhere,
+    /// No relay said it took it, and one that had it did not refuse it either: it may have got out.
+    Unknown,
+}
+
+/// Offer `wrap` to each of `relays`, and go on as soon as one takes it. The others have it offered on the side, so that
+/// a relay which never answers does not hold up a session that the others can carry; whichever relay brings a frame
+/// first, the receiver puts them in order. An offer left on the side ends within [`OFFER_WAIT`]. All of it takes at
+/// most [`BACK_WAIT`] and [`OFFER_WAIT`] together.
+pub(crate) async fn offer(client: &Client, relays: &[String], wrap: Event) -> Result<(), Unsent> {
+    let wrap = Arc::new(wrap);
+    let taken = Arc::new(AtomicBool::new(false));
+    let mut offers = JoinSet::new();
+    for relay in relays {
+        // Only a relay the client was given: it has all of `relays`.
+        let Ok(Some(relay)) = client.relay(relay.as_str()).await else {
+            continue;
+        };
+        let (wrap, taken) = (Arc::clone(&wrap), Arc::clone(&taken));
+        offers.spawn(async move { offer_to(&relay, &wrap, &taken).await });
+    }
+    let mut unsent = Unsent::Nowhere;
+    while let Some(offered) = offers.join_next().await {
+        match offered {
+            Ok(Ok(())) => {
+                taken.store(true, Ordering::SeqCst);
+                offers.detach_all();
+                return Ok(());
+            }
+            Ok(Err(Unsent::Nowhere)) => {}
+            Ok(Err(Unsent::Unknown)) | Err(_) => unsent = Unsent::Unknown,
+        }
+    }
+    Err(unsent)
+}
+
+/// Offer `wrap` to one relay and wait for its answer. A relay whose connection went, before or meanwhile, is offered it
+/// when it is back, unless another relay has `taken` it by then. A receiver drops the second copy.
+async fn offer_to(relay: &Relay, wrap: &Event, taken: &AtomicBool) -> Result<(), Unsent> {
+    let end = Instant::now() + BACK_WAIT + OFFER_WAIT;
+    let mut unsent = Unsent::Nowhere;
+    loop {
+        // The relay client would keep a frame for a relay that is away and send it whenever that is back. It gets
+        // none to keep, so a frame that was never offered surely did not get out.
+        let until = end.min(Instant::now() + BACK_WAIT);
+        while !relay.status().is_connected() {
+            if taken.load(Ordering::SeqCst) || Instant::now() >= until {
+                return Err(unsent);
+            }
+            tokio::time::sleep(BACK_STEP).await;
+        }
+        let left = end.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(OFFER_WAIT.min(left), relay.send_event(wrap)).await {
+            Ok(Ok(_)) => return Ok(()),
+            Ok(Err(e)) if e.kind() == ErrorKind::Rejected => return Err(unsent),
+            // The connection went while the answer was awaited: the relay may have it.
+            Ok(Err(e)) if e.kind() == ErrorKind::State => unsent = Unsent::Unknown,
+            // No answer in time.
+            Ok(Err(_)) | Err(_) => return Err(Unsent::Unknown),
+        }
+        tokio::time::sleep(BACK_STEP).await;
+    }
 }
 
 /// A frame received: who sealed it, what it says, and its rumor (whose id carries the proof of work).
