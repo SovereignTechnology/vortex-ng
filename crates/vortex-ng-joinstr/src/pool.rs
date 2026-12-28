@@ -515,6 +515,25 @@ mod tests {
     }
 
     #[test]
+    fn a_fee_rate_is_read_to_its_last_digit() {
+        let (author, content) = announcement(|_| {});
+        // The shares are Python's: `int(json.loads(rate) * (100 * n)) // n`.
+        for (rate, peers, share) in [
+            ("1.3499999999999999", 3, 134),
+            ("1.35", 3, 135),
+            ("1.4000000000000001", 7, 140),
+            ("1.4", 7, 139),
+            ("2.5", 3, 250),
+            ("1.15", 3, 115),
+        ] {
+            let content = content.replace("2.5", rate);
+            let pool = Pool::from_announcement(&author, &content).unwrap();
+            let read = crate::rules::per_output_fee(pool.fee_rate, peers);
+            assert_eq!(read, share, "{rate}");
+        }
+    }
+
+    #[test]
     fn malformed_announcements_are_refused_field_by_field() {
         let refused = |edit: fn(&mut Map<String, Value>)| {
             let (author, content) = announcement(edit);

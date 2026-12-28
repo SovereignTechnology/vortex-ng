@@ -97,6 +97,26 @@ fn derived(
 }
 
 #[test]
+fn an_error_cannot_steer_the_terminal() {
+    // A name with escape codes in it stands for the words of a server.
+    let steering = "\u{1b}[2J\rx\n";
+    for args in [
+        &[
+            "wallet",
+            "info",
+            "--wallet",
+            &format!("/nonexistent/{steering}"),
+        ][..],
+        &[steering][..],
+    ] {
+        let said = String::from_utf8(vortex(args).stderr).unwrap();
+        let first = said.lines().next().unwrap();
+        assert!(first.contains("?[2J?x?"), "{first:?}");
+        assert!(!said.contains(['\u{1b}', '\r']), "{said:?}");
+    }
+}
+
+#[test]
 fn a_new_wallet_is_written_once_and_read_back() {
     let scratch = Scratch::new("new");
     let (wallet, password) = (

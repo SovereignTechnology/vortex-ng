@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex};
 use rustix::process::{DumpableBehavior, geteuid, set_dumpable_behavior};
 use vortex_ng_cli::args::Args;
 use vortex_ng_cli::session::{self, Session};
+use vortex_ng_core::host::plain;
 use vortex_ng_round::claims::Claims;
 use vortex_ng_round::round::MAX_CHANNEL_WAIT;
 use vortex_ng_round::{Failure, MAX_MAKERS};
@@ -76,9 +77,10 @@ pub(crate) fn text(failure: Failure) -> String {
     }
 }
 
-/// Say `what` on standard error, whether or not anybody reads it.
+/// Say `what` on standard error, whether or not anybody reads it, and without control characters: it can carry the words
+/// of a server.
 pub(crate) fn warn(what: impl std::fmt::Display) {
-    let _ = writeln!(std::io::stderr(), "vortexd: {what}");
+    let _ = writeln!(std::io::stderr(), "vortexd: {}", plain(&what.to_string()));
 }
 
 fn run(given: &[String]) -> Result<(), Failure> {
@@ -247,7 +249,8 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(Failure::Usage(why)) => {
-            warn(format_args!("{why}\n\n{USAGE}"));
+            warn(why);
+            let _ = writeln!(std::io::stderr(), "\n{USAGE}");
             ExitCode::from(2)
         }
         Err(Failure::Failed(why)) => {

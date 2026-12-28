@@ -101,11 +101,11 @@ pub fn verify_line<C: Verification>(
         return Err(LineError::Malformed("not addressed to us"));
     }
     let tokens: Vec<&str> = rest.split(' ').collect();
-    // command, at least one body token, key, signature.
-    if tokens.len() < 4 || tokens.iter().any(|t| t.is_empty()) {
+    let command = tokens[0];
+    // command, at least one body token, key, signature. An error's text is for people, with any number of spaces.
+    if tokens.len() < 4 || (command != "error" && tokens.iter().any(|t| t.is_empty())) {
         return Err(LineError::Malformed("fields"));
     }
-    let command = tokens[0];
     let (key_hex, signature) = (tokens[tokens.len() - 2], tokens[tokens.len() - 1]);
     let body = tokens[1..tokens.len() - 2].join(" ");
     let key_bytes = Vec::<u8>::from_hex(key_hex).map_err(|_| LineError::Malformed("key"))?;
@@ -171,6 +171,29 @@ mod tests {
             (msg.command.as_str(), msg.body.as_str()),
             ("sw0reloffer", body)
         );
+    }
+
+    #[test]
+    fn an_errors_text_keeps_its_spaces() {
+        let secp = Secp256k1::new();
+        let to = nick_from_pubkey(&PublicKey::from_secret_key(&secp, &key(2)));
+        let signed = |command: &str, body: &str| {
+            let line = sign_line(&secp, &key(1), &to, command, body, NOSTR_HOSTID).unwrap();
+            verify_line(&secp, &line, NOSTR_HOSTID, &to)
+        };
+        for text in ["no such offer:  try again", " no ", " "] {
+            let msg = signed("error", text).unwrap();
+            assert_eq!((msg.command.as_str(), msg.body.as_str()), ("error", text));
+            assert!(signed("fill", text).is_err(), "{text:?}");
+        }
+        // The spaces are signed too.
+        let line = sign_line(&secp, &key(1), &to, "error", "a  b", NOSTR_HOSTID).unwrap();
+        let changed = verify_line(&secp, &line.replace("a  b", "a b"), NOSTR_HOSTID, &to);
+        assert_eq!(changed, Err(LineError::BadSignature));
+        // Neither the key nor the signature may be missing.
+        for bad in ["error  k ", "error a  s", "error   "] {
+            assert!(verify_line(&secp, &format!("x!{to}!{bad}"), NOSTR_HOSTID, &to).is_err());
+        }
     }
 
     #[test]
