@@ -180,7 +180,11 @@ impl PoolPoster {
     /// when nothing has come of a try for a while the next one starts, and the last one goes on beside it: an onion can
     /// take that long to be reached.
     async fn post(&self, event: &Event, patience: Duration) -> Result<(), ChannelError> {
-        let until = Instant::now() + patience;
+        self.post_until(event, Instant::now() + patience).await
+    }
+
+    /// [`PoolPoster::post`], until `until`.
+    async fn post_until(&self, event: &Event, until: Instant) -> Result<(), ChannelError> {
         let mut tries = FuturesUnordered::new();
         loop {
             let now = Instant::now();
@@ -245,8 +249,10 @@ impl PoolAnswers {
         let event = direct(&self.poster.keys, to, credentials)?;
         while self.admitting.try_join_next().is_some() {}
         let poster = self.poster.clone();
+        // The task may begin a while from now.
+        let until = Instant::now() + PATIENCE.min(open);
         self.admitting.spawn(async move {
-            let _ = poster.post(&event, PATIENCE.min(open)).await;
+            let _ = poster.post_until(&event, until).await;
         });
         Ok(())
     }
@@ -1629,6 +1635,25 @@ mod tests {
         assert!(answers.refuse("not a key", "no").is_err());
         // One connection for each set.
         assert_eq!(proxy.seen().len(), 7);
+    }
+
+    /// On one thread, which is busy: what is spawned begins only when the pool has closed.
+    #[tokio::test]
+    async fn credentials_that_are_late_do_not_go_out_after_the_pool_has_closed() {
+        let relay = mock_relay().await;
+        let url = relay.url().await.to_string();
+        let creator = connect(Keys::generate(), &url).await;
+        let mut joiner = connect(Keys::generate(), &url).await;
+        joiner.subscribe_direct().await.unwrap();
+        let to = joiner.public_key();
+        let mut answers = creator.answers();
+        let open = Duration::from_secs(1);
+        answers.admit(&to, "late", open).unwrap();
+        std::thread::sleep(open);
+        assert_eq!(read(&mut joiner, 2 * open).await, None);
+        answers.admit(&to, "in time", WAIT).unwrap();
+        let told = read(&mut joiner, WAIT).await;
+        assert_eq!(told, Some(("in time".into(), false)));
     }
 
     #[tokio::test(flavor = "multi_thread")]

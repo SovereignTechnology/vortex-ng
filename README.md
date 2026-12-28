@@ -374,7 +374,7 @@ the connection open after it.
   learns something by timing. It can tell one program's messages from another's, which is enough when nobody
   else in the pool uses vortex-ng. And it can keep the others' inputs from you, until those who are left are you
   and its own places (ADR 0006). A pool that closes more than a day from now is not listed yet: your coin
-  would be held until then.
+  would be held until then. One that was announced more than a week before its last day is not listed at all.
 - `coinjoin --sweep` spends every spendable confirmed coin of the pit (`--pit`, `sw0` unless given) in the
   mixdepth, with no change output, as JoinMarket's sweep does; coins of the other pits stay where they are, and
   so does a coinbase output under 100 confirmations (consensus lets it be spent only then). The amount is what

@@ -41,7 +41,8 @@ use crate::wallet::{failed, network_name, parse};
 use crate::{Failure, secret, wallet};
 
 /// How far back announcements are read. One that is older is not found, though its pool may still be open: joinstr sets
-/// no maximum. A pool comes on the list on its last day ([`LONGEST_OPEN`]).
+/// no maximum. A pool comes on the list on its last day ([`LONGEST_OPEN`]), so one that was announced longer than this
+/// before that day is never on it. All the pools of the other vortex-ng peers close within a day.
 const LOOKBACK: u64 = 7 * 86_400;
 /// How long a joiner waits for the pool's credentials. A creator may keep the last place for somebody else for a minute
 /// and a half, more than once, and answers one request after another, each through Tor.
