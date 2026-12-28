@@ -23,7 +23,7 @@ use vortex_ng_joinstr::message::PoolMessage;
 use vortex_ng_joinstr::pool::Pool;
 use vortex_ng_joinstr::rules;
 use vortex_ng_joinstr::session::Peer;
-use vortex_ng_node::joinstr::{Hosting, join_pool, list_pools, pool_client, run_pool};
+use vortex_ng_node::joinstr::{Hosting, RoundTimes, join_pool, list_pools, pool_client, run_pool};
 use vortex_ng_nostr::client::unix_now;
 use vortex_ng_nostr::socks::Outbound;
 use vortex_ng_nostr::testing::mock_relay;
@@ -149,7 +149,8 @@ async fn pool_round(node: &Node, label: &str, pits: &[Pit], ghost: bool) {
         FEE_RATE,
     )
     .unwrap();
-    let input_wait = Duration::from_secs(if ghost { 6 } else { 60 });
+    // An input goes out up to twelve seconds late.
+    let input_wait = Duration::from_secs(if ghost { 20 } else { 60 });
     let until = Instant::now() + Duration::from_secs(120);
 
     let mut handles = Vec::new();
@@ -157,7 +158,13 @@ async fn pool_round(node: &Node, label: &str, pits: &[Pit], ghost: bool) {
     for (i, w) in wallets.iter_mut().enumerate() {
         let (outpoint, txout, key) = coin(w);
         let address = w.next_receive_address(1).unwrap();
-        paid_to.push(address.clone());
+        // The recovery round pays another address than the one this round has shown the others.
+        let fresh = w.next_receive_address(1).unwrap();
+        paid_to.push(if ghost {
+            fresh.clone()
+        } else {
+            address.clone()
+        });
         let (node, url, pool, creator) = (node.clone(), url.clone(), pool.clone(), i == 0);
         handles.push(tokio::spawn(async move {
             let (pool, pool_key) = if creator {
@@ -201,16 +208,16 @@ async fn pool_round(node: &Node, label: &str, pits: &[Pit], ghost: bool) {
                 key: &pool_key,
                 autct: None,
             });
-            run_pool(
-                &mut peer,
-                &mut client,
-                hosting,
-                &node.rpc(),
-                since,
+            let times = RoundTimes {
                 input_wait,
+                closes: until,
+                spread: Duration::from_secs(2),
                 until,
-            )
-            .await
+                ends: u64::MAX,
+            };
+            let (chain, fresh) = (node.rpc(), || Ok(fresh.clone()));
+            let round = run_pool(&mut peer, &mut client, hosting, &chain, fresh, times);
+            round.await.map(|finished| finished.tx)
         }));
     }
     if ghost {
@@ -265,7 +272,7 @@ async fn pool_round(node: &Node, label: &str, pits: &[Pit], ghost: bool) {
             .expect("confirmed output");
         assert_eq!((out.confirmations, out.value), (1, paid));
     }
-    // Every peer's wallet holds exactly the pool's output, at the address it registered.
+    // Every peer's wallet holds exactly the pool's output, at the address it registered last.
     for (w, address) in wallets.iter_mut().zip(&paid_to) {
         w.sync(&rpc, 0).unwrap();
         assert_eq!(w.confirmed_balance(1).unwrap(), paid, "{label}");

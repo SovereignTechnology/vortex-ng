@@ -97,15 +97,49 @@ async fn open_trusting(
     Ok(socket)
 }
 
+/// Who sees what comes over the relay library's connections before the library does, which passes over what it cannot
+/// read, and says nothing of a connection it has lost.
+pub(crate) trait Witness: std::fmt::Debug + Send + Sync {
+    /// A connection has come about (`up`), or is gone.
+    fn changed(&self, up: bool);
+    /// The relay said `text`.
+    fn said(&self, text: &str);
+}
+
+/// A connection somebody is to know of, until it is gone.
+struct Witnessed(Arc<dyn Witness>);
+
+impl Witnessed {
+    fn by(witness: &Arc<dyn Witness>) -> Witnessed {
+        witness.changed(true);
+        Witnessed(Arc::clone(witness))
+    }
+}
+
+impl Drop for Witnessed {
+    fn drop(&mut self) {
+        self.0.changed(false);
+    }
+}
+
 /// How the relay library reaches relays by a nick's own way.
 #[derive(Clone, Debug)]
 pub(crate) struct NickTransport {
     way: Arc<NickConnector>,
+    witness: Option<Arc<dyn Witness>>,
 }
 
 impl NickTransport {
     pub(crate) fn new(way: Arc<NickConnector>) -> NickTransport {
-        NickTransport { way }
+        NickTransport { way, witness: None }
+    }
+
+    /// The same, before the eyes of `witness`.
+    pub(crate) fn seen_by(self, witness: Arc<dyn Witness>) -> NickTransport {
+        NickTransport {
+            witness: Some(witness),
+            ..self
+        }
     }
 }
 
@@ -127,9 +161,18 @@ impl WebSocketTransport for NickTransport {
                 .await
                 .map_err(Error::transport)?;
             let (to_relay, from_relay) = socket.split();
-            let heard = from_relay.filter_map(|message| {
+            // The library lets go of this when the connection is over, before it makes another one.
+            let witnessed = self.witness.as_ref().map(Witnessed::by);
+            let heard = from_relay.filter_map(move |message| {
                 std::future::ready(match message {
-                    Ok(message) => read(message).map(Ok),
+                    Ok(message) => {
+                        let message = read(message);
+                        if let (Some(witnessed), Some(Message::Text(text))) = (&witnessed, &message)
+                        {
+                            witnessed.0.said(text);
+                        }
+                        message.map(Ok)
+                    }
                     Err(e) => Some(Err(Error::transport(e))),
                 })
             });

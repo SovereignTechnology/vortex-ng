@@ -4,13 +4,12 @@
 //! Nobody can tell which output that was, so the outputs are thrown away and registered again, this time
 //! under a ring signature by the owner of a registered input ([`crate::lsag`]): one output per input owner,
 //! without revealing which owner. Every peer then builds the same new transaction from those inputs and
-//! outputs and signs its input again, with plain `SIGHASH_ALL`.
+//! outputs and signs its input again, with plain `SIGHASH_ALL`. The rules do not say that the output is the one
+//! registered first, and [`crate::session::Peer`] takes another.
 //!
 //! Only P2WPKH inputs take part: the ring is made of the public keys in their witnesses, as the reference
 //! client builds it. The round goes ahead only when every ring member re-registered; otherwise the
 //! transaction would not balance, and it is abandoned.
-
-use std::str::FromStr;
 
 use bitcoin::absolute::LockTime;
 use bitcoin::hashes::{Hash, sha256};
@@ -24,8 +23,8 @@ use bitcoin::{
 
 use crate::lsag::{self, LsagError, Signature};
 use crate::message::PoolMessage;
-use crate::rules;
-use crate::tx::{REGISTRATION_SEQUENCE, Registration, TxError, template};
+use crate::tx::{self, REGISTRATION_SEQUENCE, Registration, TxError, template};
+use crate::{psbt, rules};
 
 /// A registered input that takes part in the recovery round.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -57,9 +56,11 @@ pub fn ring_member(registration: &Registration) -> Option<RingMember> {
 
 /// The ring of a pool: one member per registered P2WPKH input, each key and each coin once, sorted by key
 /// as every client sorts it.
-pub fn ring_members(registrations: &[Registration]) -> Vec<RingMember> {
+pub fn ring_members<'a>(
+    registrations: impl IntoIterator<Item = &'a Registration>,
+) -> Vec<RingMember> {
     let mut members: Vec<RingMember> = Vec::new();
-    for member in registrations.iter().filter_map(ring_member) {
+    for member in registrations.into_iter().filter_map(ring_member) {
         if !members
             .iter()
             .any(|m| m.key == member.key || m.outpoint == member.outpoint)
@@ -123,14 +124,15 @@ pub fn accept_reregister(
     };
     let address = rules::output_address(&sent, network)?;
     let signature = Signature::from_field(&sig)?;
-    if !lsag::verify(&reregister_message(&sent, pool_id), &signature, ring) {
-        return None;
-    }
     let script = address.script_pubkey();
     if accepted
         .iter()
         .any(|a| a.key_image == signature.y0 || a.address.script_pubkey() == script)
     {
+        return None;
+    }
+    // Last, since it takes work for every key in the ring.
+    if !lsag::verify(&reregister_message(&sent, pool_id), &signature, ring) {
         return None;
     }
     Some(Reregistered {
@@ -169,11 +171,34 @@ pub struct Recovery {
     pub coins: Vec<TxOut>,
 }
 
+/// Phase 4: what each output pays when every one of `members` puts its coin in and gets one output
+/// ([`rules::recovery_output_amount`]). Refused unless that is something, the inputs exceed the outputs, and, with
+/// `fee_bounds`, the fee is within 100 to 10,000 sats per input. The coins alone decide that, so a peer can know it
+/// before it shows anything of itself.
+pub fn recovery_amount(
+    members: &[RingMember],
+    denomination_btc: f64,
+    fee_rate: f64,
+    fee_bounds: bool,
+) -> Result<u64, TxError> {
+    let peers = u32::try_from(members.len()).map_err(|_| TxError::Combine("too many peers"))?;
+    let amount = rules::recovery_output_amount(denomination_btc, fee_rate, peers, peers);
+    let amount = u64::try_from(amount).map_err(|_| TxError::Combine("outputs below dust"))?;
+    let paid_in: u64 = members.iter().map(|m| m.coin.value.to_sat()).sum();
+    let paid_out = amount.saturating_mul(members.len() as u64);
+    if paid_in <= paid_out {
+        return Err(TxError::Combine("inputs do not exceed outputs"));
+    }
+    if fee_bounds && !rules::fee_in_bounds(paid_in - paid_out, members.len()) {
+        return Err(TxError::Combine("fee outside 100 to 10000 sats per input"));
+    }
+    Ok(amount)
+}
+
 /// Phase 4: the transaction every peer builds from the ring's inputs and the re-registered outputs:
 /// version 2, locktime 0, inputs in BIP69 order with nSequence `0xfffffffe`, outputs in BIP69 order, each
-/// paying [`rules::recovery_output_amount`]. Refused unless every ring member re-registered (one output per
-/// input), the outputs clear dust, the inputs exceed them, and, with `fee_bounds`, the fee is within 100 to
-/// 10,000 sats per input.
+/// paying [`recovery_amount`]. Refused where that is, and unless every ring member re-registered (one output per
+/// input) and the outputs clear dust.
 pub fn recovery_transaction(
     members: &[RingMember],
     outputs: &[ScriptBuf],
@@ -184,33 +209,14 @@ pub fn recovery_transaction(
     if members.is_empty() || outputs.len() != members.len() {
         return Err(TxError::Combine("not every ring member re-registered"));
     }
-    let count = |n: usize| u32::try_from(n).map_err(|_| TxError::Combine("too many peers"));
-    let amount = rules::recovery_output_amount(
-        denomination_btc,
-        fee_rate,
-        count(outputs.len())?,
-        count(members.len())?,
-    );
-    let dust = outputs
-        .iter()
-        .map(|s| rules::dust_limit(s))
-        .max()
-        .unwrap_or(546);
-    if amount < dust {
+    let amount = recovery_amount(members, denomination_btc, fee_rate, fee_bounds)?;
+    let clears_dust = |s: &ScriptBuf| i64::try_from(amount).unwrap_or(0) >= rules::dust_limit(s);
+    if !outputs.iter().all(clears_dust) {
         return Err(TxError::Combine("outputs below dust"));
     }
-    let amount = u64::try_from(amount).map_err(|_| TxError::Combine("outputs below dust"))?;
     let outputs = template(outputs, amount);
     let mut inputs: Vec<&RingMember> = members.iter().collect();
     inputs.sort_by_key(|m| (m.outpoint.txid.to_string(), m.outpoint.vout));
-    let paid_in: u64 = inputs.iter().map(|m| m.coin.value.to_sat()).sum();
-    let paid_out = amount.saturating_mul(outputs.len() as u64);
-    if paid_in <= paid_out {
-        return Err(TxError::Combine("inputs do not exceed outputs"));
-    }
-    if fee_bounds && !rules::fee_in_bounds(paid_in - paid_out, inputs.len()) {
-        return Err(TxError::Combine("fee outside 100 to 10000 sats per input"));
-    }
     Ok(Recovery {
         tx: Transaction {
             version: Version::TWO,
@@ -243,11 +249,13 @@ fn all_digest(tx: &Transaction, index: usize, coin: &TxOut) -> Option<Message> {
 }
 
 /// Phase 4: our `resign` message: the recovery transaction as a PSBT with every input's `witness_utxo` and
-/// our own input signed `SIGHASH_ALL` and finalized. Refused unless our output is in the transaction.
+/// our own input signed `SIGHASH_ALL` and finalized, with `previous` as in the registration
+/// ([`crate::tx::build_registration`]). Refused unless our output is in the transaction.
 pub fn build_resign(
     recovery: &Recovery,
     my_script: &ScriptBuf,
     key: &SecretKey,
+    previous: Option<&Transaction>,
 ) -> Result<PoolMessage, TxError> {
     if !recovery
         .tx
@@ -267,18 +275,20 @@ pub fn build_resign(
         .ok_or(TxError::Key("not the key of a ring input"))?;
     let digest =
         all_digest(&recovery.tx, index, &recovery.coins[index]).ok_or(TxError::Key("sighash"))?;
+    // With a low R, as in a registration.
     let signature = ecdsa::Signature {
-        signature: secp.sign_ecdsa(&digest, key),
+        signature: secp.sign_ecdsa_low_r(&digest, key),
         sighash_type: EcdsaSighashType::All,
     };
     let mut psbt = Psbt::from_unsigned_tx(recovery.tx.clone()).map_err(|_| TxError::Key("psbt"))?;
     for (input, coin) in psbt.inputs.iter_mut().zip(&recovery.coins) {
         input.witness_utxo = Some(coin.clone());
     }
+    psbt.inputs[index].non_witness_utxo = previous.cloned();
     psbt.inputs[index].final_script_witness = Some(Witness::p2wpkh(&signature, &public));
     psbt.inputs[index].final_script_sig = Some(ScriptBuf::new());
     Ok(PoolMessage::Resign {
-        psbt: psbt.to_string(),
+        psbt: tx::text(&psbt),
     })
 }
 
@@ -290,8 +300,7 @@ pub fn accept_resign(
     psbt_base64: &str,
     recovery: &Recovery,
 ) -> Result<Vec<(usize, Witness)>, TxError> {
-    let psbt =
-        Psbt::from_str(psbt_base64.trim()).map_err(|_| TxError::Registration("unreadable PSBT"))?;
+    let psbt = psbt::read(psbt_base64)?;
     if psbt.unsigned_tx != recovery.tx {
         return Err(TxError::Outputs);
     }
@@ -342,6 +351,8 @@ pub fn finish(recovery: &Recovery, witnesses: &[Option<Witness>]) -> Option<Tran
 
 #[cfg(test)]
 mod tests {
+    use std::str::FromStr;
+
     use bitcoin::{Amount, Txid};
 
     use super::*;
@@ -382,8 +393,8 @@ mod tests {
                     txid: Txid::from_byte_array([0x10 + i as u8; 32]),
                     vout: i as u32,
                 };
-                let psbt =
-                    build_registration(outpoint, &coin, &template, &outputs[i], 3, k).unwrap();
+                let psbt = build_registration(outpoint, &coin, &template, &outputs[i], 3, k, None)
+                    .unwrap();
                 read_registration(&psbt.to_string(), Some(&template)).unwrap()
             })
             .collect();
@@ -473,7 +484,8 @@ mod tests {
         let mut witnesses: Vec<Option<Witness>> = vec![None; 3];
         for (k, out) in keys.iter().zip(&fresh) {
             assert!(finish(&recovery, &witnesses).is_none());
-            let PoolMessage::Resign { psbt } = build_resign(&recovery, &p2wpkh(out), k).unwrap()
+            let PoolMessage::Resign { psbt } =
+                build_resign(&recovery, &p2wpkh(out), k, None).unwrap()
             else {
                 panic!("not a resign")
             };
@@ -543,32 +555,47 @@ mod tests {
             Err(TxError::Combine("not every ring member re-registered"))
         );
         assert_eq!(
-            recovery_transaction(&members, &outputs, 0.000004, 1.0, true),
+            recovery_transaction(&members, &outputs, 0.000004, 1.0, false),
             Err(TxError::Combine("outputs below dust"))
         );
+        // The fee is known from the coins alone: 100,000 - 503 for each output, and at 30 sat/vB 100,000 - 6,040.
+        assert_eq!(recovery_amount(&members, DENOM, FEE, true), Ok(99_497));
+        assert_eq!(recovery_amount(&members, DENOM, 30.0, true), Ok(93_960));
+        let refused = recovery_amount(&members, DENOM, 50.0, true);
+        assert_eq!(
+            refused,
+            Err(TxError::Combine("fee outside 100 to 10000 sats per input"))
+        );
+        assert!(recovery_amount(&members, DENOM, 50.0, false).is_ok());
         let recovery = recovery_transaction(&members, &outputs, DENOM, FEE, true).unwrap();
         // A key outside the ring, and an output that is not ours.
         assert_eq!(
-            build_resign(&recovery, &outputs[0], &key(99)),
+            build_resign(&recovery, &outputs[0], &key(99), None),
             Err(TxError::Key("not the key of a ring input"))
         );
         assert_eq!(
-            build_resign(&recovery, &p2wpkh(&key(50)), &keys[0]),
+            build_resign(&recovery, &p2wpkh(&key(50)), &keys[0], None),
             Err(TxError::Template("our output is missing"))
         );
         // A resign for another transaction is refused; one with a broken signature contributes nothing.
         let other = recovery_transaction(&members, &outputs, DENOM, 3.0, true).unwrap();
-        let PoolMessage::Resign { psbt } = build_resign(&other, &outputs[0], &keys[0]).unwrap()
+        let PoolMessage::Resign { psbt } =
+            build_resign(&other, &outputs[0], &keys[0], None).unwrap()
         else {
             panic!()
         };
         assert_eq!(accept_resign(&psbt, &recovery), Err(TxError::Outputs));
-        let PoolMessage::Resign { psbt } = build_resign(&recovery, &outputs[0], &keys[0]).unwrap()
+        let PoolMessage::Resign { psbt } =
+            build_resign(&recovery, &outputs[0], &keys[0], None).unwrap()
         else {
             panic!()
         };
-        assert_eq!(accept_resign(&psbt, &recovery).unwrap().len(), 1);
+        let accepted = accept_resign(&psbt, &recovery).unwrap();
+        assert_eq!(accepted.len(), 1);
         let mut broken = Psbt::from_str(&psbt).unwrap();
+        // The same in version 2, as a node may make it.
+        let version_2 = psbt::version_2(&broken);
+        assert_eq!(accept_resign(&version_2, &recovery), Ok(accepted));
         for input in &mut broken.inputs {
             if let Some(w) = &input.final_script_witness {
                 let mut items: Vec<Vec<u8>> = w.iter().map(<[u8]>::to_vec).collect();
