@@ -15,7 +15,7 @@ use nostr::prelude::{EventId, Filter, Keys, Kind, RelayUrl, Timestamp};
 use nostr_sdk::prelude::{Client, ClientNotification};
 use tokio::io::{AsyncWriteExt, BufReader, DuplexStream};
 use tokio::sync::mpsc;
-use vortex_ng_channel::socks::{BoxedStream, NickPath, Outbound};
+use vortex_ng_channel::socks::{BoxedStream, Outbound};
 use vortex_ng_core::nick::NickIdentity;
 use vortex_ng_nostr::client::{relay_client, unix_now};
 use vortex_ng_onion::{Directory, Tunnel, TunnelFuture};
@@ -54,7 +54,7 @@ pub struct BridgeTunnel {
 
 impl BridgeTunnel {
     /// Through the bridge that made `announcement`, on its relays, at the price it announced, reached by
-    /// `outbound` (each session on a path of its own). The bridge may ask for up to `max_pow` bits of work per
+    /// `outbound` (each session by a connector of its own). The bridge may ask for up to `max_pow` bits of work per
     /// session; each answer may take up to `step`.
     pub fn new(
         announcement: &Announcement,
@@ -92,9 +92,8 @@ impl BridgeTunnel {
         }
         let location = format!("{}:{}", directory.host, directory.port);
         let tunnel = Keys::generate();
-        let path = self.outbound.path().await.map_err(|e| e.to_string())?;
         // AUTH with the tunnel key, which the subscription names anyway.
-        let client = relay_client(&path, Some(&tunnel));
+        let client = relay_client(self.outbound.connector(), Some(&tunnel));
         let notifications = client.notifications();
         for relay in &self.relays {
             client
@@ -128,7 +127,6 @@ impl BridgeTunnel {
                 seen: HashSet::new(),
                 ready: VecDeque::new(),
             },
-            _path: path,
         };
         link.inbox.session = link.out.session.clone();
         let result = self
@@ -224,7 +222,7 @@ impl Tunnel for BridgeTunnel {
 const ANNOUNCEMENTS_ASKED: usize = 8;
 
 /// The announcement `address`'s bridge made for `network`, the newest that reads as valid now, fetched from the
-/// relays `address` names on a path of its own from `outbound`. Each step waits up to `wait`. Its relays are
+/// relays `address` names by a connector of its own from `outbound`. Each step waits up to `wait`. Its relays are
 /// narrowed to those `address` names, so whoever gave the address chooses who sees the client's sessions,
 /// whatever else the bridge announces; none in common is an error.
 pub async fn find_announcement(
@@ -233,8 +231,7 @@ pub async fn find_announcement(
     outbound: &Outbound,
     wait: Duration,
 ) -> Result<Announcement, String> {
-    let path = outbound.path().await.map_err(|e| e.to_string())?;
-    let client = relay_client(&path, None);
+    let client = relay_client(outbound.connector(), None);
     for relay in &address.relays {
         client
             .add_relay(relay.as_str())
@@ -558,7 +555,6 @@ impl Inbox {
 struct Link {
     out: Out,
     inbox: Inbox,
-    _path: NickPath,
 }
 
 impl Link {

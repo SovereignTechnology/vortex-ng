@@ -1164,8 +1164,8 @@ async fn a_frame_that_stays_missing_closes_the_session() {
 }
 
 #[tokio::test]
-async fn directories_are_reached_only_on_paths_of_their_own() {
-    let config = |network: &str, directory_outbound: Outbound| BridgeConfig {
+async fn directories_are_reached_directly_on_regtest_only() {
+    let config = |network: &str| BridgeConfig {
         keys: Keys::generate(),
         network: network.into(),
         relays: vec!["wss://relay.example".into()],
@@ -1177,15 +1177,11 @@ async fn directories_are_reached_only_on_paths_of_their_own() {
         tokens: None,
         limits: Limits::default(),
         relay_outbound: Outbound::Direct,
-        directory_outbound,
+        directory_outbound: Outbound::Direct,
         timeouts: Timeouts::default(),
     };
-    let proxy = "127.0.0.1:9050".parse().unwrap();
-    for refused in [
-        config("signet", Outbound::Proxy(proxy)),
-        config("signet", Outbound::Direct),
-    ] {
-        let why = Bridge::start(refused).await.unwrap_err();
+    for network in ["signet", "mainnet"] {
+        let why = Bridge::start(config(network)).await.unwrap_err();
         assert!(why.contains("isolates"), "{why}");
     }
 }

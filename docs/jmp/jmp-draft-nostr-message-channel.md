@@ -172,7 +172,10 @@ JMP-0001 `<from_nick>!PUBLIC` prefix:
   Ephemeral events reach only peers subscribed at the time, so a taker MAY repeat `!orderbook` while it
   gathers, at most once a second, when an offer event reveals a maker that has not answered yet.
 - `!hp2 <commitment>`: the PoDLE commitment broadcast of JMP-0001 "Phase 3". It MUST be published from a fresh
-  throwaway nick, over a connection and Tor circuit used for nothing else, which is closed afterwards.
+  throwaway nick, over a connection and Tor circuit used for nothing else, which is closed afterwards. A maker that
+  publishes it on several relays SHOULD use another throwaway nick for each, and name only that relay in its `relay`
+  tag (nobody answers it): to whoever reads several relays, the list, or the nick they have in common, can tell
+  which maker it came from.
 - `!cancel <oid>`: as JMP-0001.
 
 Ephemeral events reach only peers subscribed at the time, as on JoinMarket's directories.
@@ -205,12 +208,14 @@ to `n` and `id` is 16 random bytes in lowercase hex shared by all parts. A recei
 characters: receivers key reassembly on the `id` as sent. The receiver concatenates the parts in
 order once all `n` with the same sender and `id` have arrived, and drops parts it cannot complete within 60
 seconds. The sender is the seal's authenticated `pubkey`, so no one can inject parts into another sender's
-message. A receiver MUST bound the memory reassembly can take: at most 4 incomplete messages per sender and a
-global cap it chooses; parts beyond a cap are dropped. This keeps each wrap inside NIP-44 v2's 65,535-byte
-plaintext limit and common relay event limits. JSON escaping (`"` and `\` take two bytes, control characters
-six) grows a part inside the encryption, so a sender MUST NOT publish a wrap whose `EVENT` message exceeds 40,000
-bytes or whose `content` exceeds 39,000 characters (the floor under "Relay requirements"): such a line is not
-sent. JoinMarket's lines contain no such characters.
+message. A receiver MUST bound the memory reassembly can take: at most 4 incomplete messages per sender, beyond
+which that sender's parts are dropped, and a global cap it chooses. Senders cost nothing, so at the global cap a
+receiver SHOULD NOT refuse the next one; it SHOULD drop one of the incomplete messages instead, picked at random,
+because a burst of first parts could count on any fixed choice to push out a real message. Splitting keeps each
+wrap inside NIP-44 v2's 65,535-byte plaintext limit and common relay event limits. JSON escaping (`"` and `\`
+take two bytes, control characters six) grows a part inside the encryption, so a sender MUST NOT publish a wrap
+whose `EVENT` message exceeds 40,000 bytes or whose `content` exceeds 39,000 characters (the floor under "Relay
+requirements"): such a line is not sent. JoinMarket's lines contain no such characters.
 
 **Receiving.** The receiver MUST unwrap and unseal per NIP-59, verify the seal's signature, and drop the message
 unless all of the following hold: the rumor's `pubkey` equals the seal's `pubkey`; the line's `to_nick` is the
@@ -218,9 +223,18 @@ receiver's nick; the line verifies per JMP-0001 "Nick Signature Verification" wi
 the x-only form of the line's `hex_pubkey` equals the seal's `pubkey`; and the nick derived from `hex_pubkey`
 equals the line's `from_nick`. It then processes the line as a JMP-0001 private message.
 
-**Where to send.** A sender publishes each wrap to at least two of the recipient's `relay`s (all of them if
-there are fewer), learned from the recipient's latest 31402 or 21402 event or from the `relay` tags of the
-recipient's last private message.
+**Clocks.** Private and public messages are read as they are sent, so a receiver SHOULD drop one whose event's
+`created_at` is more than 600 seconds from its own clock: it is a repeat, or its sender's clock is wrong. It
+SHOULD drop an offer dated more than 600 seconds ahead as well. A relay need not take what is dated more than
+60 seconds ahead (see "Relay requirements"), so a sender's clock should not be faster than that. Whoever is
+ignored by everybody should look at the clock first.
+
+**Where to send.** A sender publishes each wrap to at least two of the recipient's `relay`s that it can reach
+(all of them if there are fewer), learned from the recipient's latest 31402 or 21402 event or from the `relay`
+tags of the recipient's last private message. The recipient chooses those names, so a sender SHOULD leave out a
+relay on the sender's own machine or network, by its name or by the address the name leads to, unless it uses
+that relay too: otherwise anybody can have it connect to whatever listens there. On regtest, where relays are
+local, it does not.
 
 **Deduplication.** Receivers MUST drop events whose id they have already processed, and SHOULD apply
 joinmarket-ng's message deduplication (`from_nick:command:first_arg` within 30 seconds), since a message
@@ -231,9 +245,10 @@ published to several relays arrives several times.
 - A maker subscribes to kind 1059 with `#p` = its key, and to kind 21402 with `#t` = `joinmarket-<network>`.
 - A taker subscribes to kind 31402 with `#t` = `joinmarket-<network>` (and `#f` for the pits it wants), and to
   kind 1059 with `#p` = its key.
-- Subscriptions for private messages SHOULD use `since` = the time the nick was created. Subscriptions to kind
-  21402 SHOULD use `limit` 0, so a relay that keeps public messages replays none of them (`since` alone is
-  inclusive, so it would still let through one from the same second).
+- Subscriptions for private messages SHOULD use `since` = 600 seconds before the nick was created: nobody can
+  have written to it earlier, and a sender's clock may be slow by that much. Subscriptions to kind 21402 SHOULD
+  use `limit` 0, so a relay that keeps public messages replays none of them (`since` alone is inclusive, so it
+  would still let through one from the same second).
 - If a relay requires NIP-42 authentication to deliver kind 1059 events, the client authenticates with the nick
   key on that nick's connection.
 
