@@ -753,8 +753,6 @@ async fn a_maker_serving_a_configured_onion_is_reached_through_the_proxy() {
 
 #[tokio::test]
 async fn inbound_peers_are_held_to_their_handshake() {
-    use tokio::net::TcpStream;
-
     let directory = TestDirectory::start("regtest", None).await;
     let identity = NickIdentity::generate();
     let mut maker = serving_maker(&directory, identity.clone()).await;
@@ -824,10 +822,126 @@ async fn inbound_peers_are_held_to_their_handshake() {
     ));
 }
 
+/// A connection to the maker at `location` that has said `who`'s handshake and heard the maker's.
+async fn greeted(location: &str, who: &NickIdentity) -> BufReader<TcpStream> {
+    let mut conn = BufReader::new(TcpStream::connect(location).await.unwrap());
+    let hello = wire::client_handshake(who.nick(), "regtest", &[], None);
+    let hello = encode(HANDSHAKE, &hello).unwrap();
+    conn.get_mut().write_all(hello.as_bytes()).await.unwrap();
+    let heard = tokio::time::timeout(WAIT, read_line(&mut conn)).await;
+    let (kind, _) = heard.expect("no handshake").expect("no place");
+    assert_eq!(kind, HANDSHAKE);
+    conn
+}
+
+/// `who` says `!command body` to `maker` on `conn`, and the maker's channel hands it on.
+async fn say_to(
+    maker: &mut OnionChannel,
+    conn: &mut BufReader<TcpStream>,
+    who: &NickIdentity,
+    command: &str,
+) -> OnionRoute {
+    let secp = Secp256k1::signing_only();
+    let line = sign_line(
+        &secp,
+        who.secret(),
+        maker.nick(),
+        command,
+        "0 50000 abc",
+        ONION_HOSTID,
+    );
+    let line = encode(PRIVMSG, &line.unwrap()).unwrap();
+    conn.get_mut().write_all(line.as_bytes()).await.unwrap();
+    let Next::Message(Incoming::Private { msg, route }) = maker.receive(WAIT).await else {
+        panic!("the !{command} did not arrive")
+    };
+    assert_eq!(
+        (msg.from.as_str(), msg.command.as_str()),
+        (who.nick(), command)
+    );
+    assert!(maker.first_hand(&route));
+    route
+}
+
+#[tokio::test]
+async fn strangers_cannot_hold_all_the_places_of_a_makers_onion() {
+    let directory = TestDirectory::start("regtest", None).await;
+    let mut maker = serving_maker(&directory, NickIdentity::generate()).await;
+    maker.listen(false, true).await.unwrap();
+    let location = maker.location().unwrap().to_string();
+    // As many as there may be say their handshake and no more.
+    let stranger = NickIdentity::generate();
+    let mut strangers = Vec::new();
+    for _ in 0..MAX_LINKS {
+        strangers.push(greeted(&location, &stranger).await);
+    }
+    assert!(eventually(|| maker.direct() == MAX_LINKS).await);
+
+    // As long as they are new, a taker is turned away, and before it has said anything.
+    let mut conn = BufReader::new(TcpStream::connect(&location).await.unwrap());
+    let heard = tokio::time::timeout(WAIT, read_line(&mut conn)).await;
+    assert!(heard.expect("it was left waiting").is_err());
+
+    // Then it gets in. It stays for as long as its round goes on, however many come after it.
+    let room = Arc::clone(&maker.shared.room);
+    time_passes(&room, LINK_KEPT);
+    let taker = NickIdentity::generate();
+    let mut conn = greeted(&location, &taker).await;
+    for step in ["fill", "auth", "tx"] {
+        let route = say_to(&mut maker, &mut conn, &taker, step).await;
+        maker.keep(&route);
+        // All the others have been there for longer.
+        time_passes(&room, LINK_KEPT - WAIT);
+        for _ in 1..MAX_LINKS {
+            strangers.push(greeted(&location, &stranger).await);
+        }
+        time_passes(&room, WAIT);
+    }
+    say_to(&mut maker, &mut conn, &taker, "push").await;
+    assert!(eventually(|| maker.direct() == MAX_LINKS).await);
+}
+
+/// So much time goes by for the places of `room`.
+fn time_passes(room: &Room, time: Duration) {
+    for taken in room.places.lock().unwrap().taken.values_mut() {
+        taken.kept_until -= time;
+    }
+}
+
+/// Whether somebody else has got this place.
+async fn lost(place: &mut Place) -> bool {
+    let still_there = tokio::time::sleep(Duration::from_millis(50));
+    place.during(still_there).await.is_none()
+}
+
+#[tokio::test]
+async fn a_place_that_is_kept_is_given_to_nobody_else() {
+    let room = Room::new(2, 3 * WAIT);
+    let mut first = room.enter().unwrap();
+    time_passes(&room, 2 * WAIT);
+    let mut second = room.enter().unwrap();
+    assert!(room.enter().is_none(), "both are new");
+    // The first one is the only one that is kept no longer.
+    time_passes(&room, WAIT);
+    let mut third = room.enter().unwrap();
+    assert!(lost(&mut first).await && !lost(&mut second).await);
+    // When it ends, that frees nobody else's place.
+    drop(first);
+    assert!(room.enter().is_none(), "both are kept");
+    // Kept once more, the second one stays, though it is older than the third.
+    time_passes(&room, WAIT);
+    room.keep(second.number);
+    time_passes(&room, 2 * WAIT);
+    let mut fourth = room.enter().unwrap();
+    assert!(lost(&mut third).await && !lost(&mut second).await && !lost(&mut fourth).await);
+    // Free again once whoever had it has gone.
+    drop(second);
+    assert!(room.enter().is_some());
+    assert!(!lost(&mut fourth).await);
+}
+
 #[tokio::test]
 async fn a_stranger_claiming_a_nick_gets_none_of_its_lines() {
-    use tokio::net::TcpStream;
-
     let directory = TestDirectory::start("regtest", None).await;
     let identity = NickIdentity::generate();
     let mut maker = serving_maker(&directory, identity.clone()).await;
