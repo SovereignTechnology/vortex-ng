@@ -104,6 +104,18 @@ pub struct Utxo {
     pub coinbase: bool,
 }
 
+/// How deep a coinbase output must be before it can be spent: a transaction in the next block may spend it once
+/// it has this many confirmations (consensus).
+pub const COINBASE_MATURITY: u32 = 100;
+
+impl Utxo {
+    /// Whether it is confirmed, and no coinbase output too young to be spent: the whole transaction it goes into would
+    /// be invalid.
+    pub fn is_ripe(&self) -> bool {
+        self.confirmations >= if self.coinbase { COINBASE_MATURITY } else { 1 }
+    }
+}
+
 /// Convert a BTC amount as Core prints it (a JSON number) to satoshis, as Core's `AmountFromValue` does:
 /// round `btc * 1e8`. Exact for every valid amount, since `21e14 < 2^53`.
 fn btc_to_amount(value: &Value) -> Result<Amount, ChainError> {

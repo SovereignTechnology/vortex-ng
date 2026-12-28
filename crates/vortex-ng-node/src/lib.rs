@@ -229,21 +229,22 @@ async fn deliver<C: Channel>(
     result
 }
 
-/// Send the round's `!fill`s all at once. Sent one after another, each waits out the route's round trip (a
-/// relay's, say) before the next goes, so the last maker hears of the round long after the first, and a maker
-/// that is itself against the round gets a head start. Returns the makers whose `!fill` could not go, and why.
-async fn send_fills<C: Channel>(
+/// Send a taker's lines of one step, one to each maker, all at once. Sent one after another, each waits out the
+/// route's round trip (a relay's, say) before the next goes, so the last maker hears of the round long after the
+/// first, and a maker that is itself against the round gets a head start. Returns the makers whose line could not go,
+/// and why.
+async fn send_at_once<C: Channel>(
     client: &C,
     peers: &HashMap<String, C::Route>,
     chain: &impl ChainLookup,
-    fills: Vec<Outgoing>,
+    lines: Vec<Outgoing>,
 ) -> Vec<(String, NodeError)> {
-    let sends = fills.into_iter().map(|fill| async move {
-        let to = match &fill {
+    let sends = lines.into_iter().map(|line| async move {
+        let to = match &line {
             Outgoing::Private { to, .. } => Some(to.clone()),
             _ => None,
         };
-        let why = deliver(client, peers, chain, vec![fill]).await.err()?;
+        let why = deliver(client, peers, chain, vec![line]).await.err()?;
         Some((to?, why))
     });
     let failed = futures::future::join_all(sends).await;
@@ -966,6 +967,10 @@ pub async fn fetch_orderbook_with_bonds<C: Channel>(
 /// that the makers still have time to sign.
 const MAKER_ANSWER_TIME: Duration = Duration::from_secs(60);
 
+/// How long after our first `!auth` the round's transaction may still go out. The maker that got it keeps its coins for
+/// us from then on, for three minutes if it is one of ours, and what is sent to it later finds no round there.
+const AUTHED_TIME: Duration = Duration::from_secs(if cfg!(test) { 20 } else { 150 });
+
 /// Makers a round leaves out: by nick, and by the fidelity bond a maker showed, since a bond outlives the nick
 /// (a maker takes a new nick when it restarts). A mix of several rounds passes the makers of the earlier
 /// ones, so that each round has new counterparties.
@@ -1129,7 +1134,7 @@ pub async fn run_taker_with<C: Channel>(
         .collect();
     let fills = taker.start(chosen).map_err(NodeError::Taker)?;
     blocking(|| steps.before_fill()).map_err(NodeError::BeforeFill)?;
-    let unreached = send_fills(client, &peers, chain, fills).await;
+    let unreached = send_at_once(client, &peers, chain, fills).await;
     if let Some((_, why)) = unreached.first() {
         // How a maker is reached is its own doing (on Nostr, the relays it names), so one that cannot be counts as
         // one that never answers: the round goes on if it may with those that are left. Nobody has answered yet,
@@ -1140,12 +1145,15 @@ pub async fn run_taker_with<C: Channel>(
     }
     let now = Instant::now();
     let answer_by = now + MAKER_ANSWER_TIME.min(until.saturating_duration_since(now) / 2);
+    // Until when the transaction has to be out, once a maker was shown our coin.
+    let mut tx_by: Option<Instant> = None;
     while let Some(left) = until.checked_duration_since(Instant::now()) {
-        // Wake up for the answer time while it is still ahead.
-        let wait = match answer_by.checked_duration_since(Instant::now()) {
-            Some(to_answer) if !to_answer.is_zero() => left.min(to_answer),
-            _ => left,
-        };
+        // Wake up for these times while they are still ahead.
+        let ahead = [Some(answer_by), tx_by].into_iter().flatten();
+        let ahead = ahead.filter_map(|at| at.checked_duration_since(Instant::now()));
+        let wait = ahead
+            .filter(|wait| !wait.is_zero())
+            .fold(left, Duration::min);
         match client.receive(wait).await {
             // Anyone who can reach our nick can write to us: only the round's makers are heard, so an outsider
             // cannot abort the round.
@@ -1169,8 +1177,12 @@ pub async fn run_taker_with<C: Channel>(
                     let (outgoing, progress) =
                         blocking(|| taker.handle_from(&msg.from, cmd, chain, first_hand))
                             .map_err(NodeError::Taker)?;
+                    let auth = |line: &Outgoing| matches!(line, Outgoing::Private { command, .. } if command == "auth");
+                    if outgoing.iter().any(auth) {
+                        tx_by.get_or_insert_with(|| Instant::now() + AUTHED_TIME);
+                    }
                     // A line that could not go (a full queue, say) does not end the round: the deadline does.
-                    let _ = deliver(client, &peers, chain, outgoing).await;
+                    let _ = send_at_once(client, &peers, chain, outgoing).await;
                     if progress == Progress::MakersSigned {
                         let unsigned = taker.unsigned_tx().ok_or_else(|| {
                             NodeError::BeforeSigning("no transaction to hand over".into())
@@ -1200,7 +1212,11 @@ pub async fn run_taker_with<C: Channel>(
         if Instant::now() >= answer_by {
             let outgoing =
                 blocking(|| taker.go_on_without_silent(chain)).map_err(NodeError::Taker)?;
-            let _ = deliver(client, &peers, chain, outgoing).await;
+            let _ = send_at_once(client, &peers, chain, outgoing).await;
+        }
+        if tx_by.is_some_and(|by| Instant::now() >= by) {
+            let outgoing = blocking(|| taker.wait_no_longer(chain)).map_err(NodeError::Taker)?;
+            let _ = send_at_once(client, &peers, chain, outgoing).await;
         }
     }
     Err(NodeError::Timeout)

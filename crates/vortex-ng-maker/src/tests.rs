@@ -869,6 +869,15 @@ fn coins_the_node_shows_spent_are_passed_over() {
     let ioauth = auth_round(&mut funded_maker(), &taker, &chain, 200_000).unwrap();
     assert_eq!(ioauth.utxos, vec![coins[1]]);
 
+    // So it is when the 500,000 is a mining reward under a hundred blocks deep: no block would take the round.
+    for (deep, shown) in [(99, coins[1]), (100, coins[0])] {
+        let (taker, mut chain) = new_taker();
+        let coin = chain.utxos.get_mut(&coins[0]).unwrap();
+        (coin.coinbase, coin.confirmations) = (true, deep);
+        let ioauth = auth_round(&mut funded_maker(), &taker, &chain, 200_000).unwrap();
+        assert_eq!(ioauth.utxos, vec![shown], "{deep} blocks deep");
+    }
+
     // What is left cannot cover a 400,000 round: refused, rather than offering a spent coin.
     assert!(auth_round(&mut funded_maker(), &taker, &chain, 400_000).is_none());
     // With both unspent the same round takes both coins.
@@ -894,6 +903,34 @@ fn liquidity_and_offers_follow_the_wallet() {
     // No offers: nothing is said to a taker that asks.
     maker.set_offers(Vec::new()).unwrap();
     assert!(maker.on_orderbook("J5taker", "J5maker").is_empty());
+}
+
+#[test]
+fn a_mining_reward_is_offered_once_it_can_be_spent() {
+    let mut wallet = maker_wallet();
+    let mut reward = maker_funding(&mut wallet);
+    let mut payment = reward.clone();
+    reward.output.truncate(1);
+    reward.input[0].previous_output = OutPoint::null();
+    payment.output.remove(0);
+    let genesis = genesis_block(Network::Regtest);
+    let mut block = Block {
+        header: genesis.header,
+        txdata: vec![reward, payment],
+    };
+    block.header.prev_blockhash = genesis.block_hash();
+    wallet.apply_block(&block, 1).unwrap();
+    let offer = Offer::parse("sw0reloffer", "0 10000 10000000 100 0.001").unwrap();
+    let mut maker = Maker::new(MakerConfig::new(vec![offer]), wallet).unwrap();
+    // The payment counts at once. The reward does from a hundred blocks on, its own among them.
+    assert_eq!(maker.liquidity().unwrap(), 300_000);
+    for height in 2..=COINBASE_MATURITY {
+        assert_eq!(maker.liquidity().unwrap(), 300_000, "at height {height}");
+        block.header.prev_blockhash = block.block_hash();
+        block.txdata.clear();
+        maker.wallet_mut().apply_block(&block, height).unwrap();
+    }
+    assert_eq!(maker.liquidity().unwrap(), 800_000);
 }
 
 #[test]

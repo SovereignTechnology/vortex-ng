@@ -9,6 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+pub use vortex_ng_chain::COINBASE_MATURITY;
 use vortex_ng_chain::ChainLookup;
 use vortex_ng_core::bitcoin::absolute::LockTime;
 use vortex_ng_core::bitcoin::base64::Engine;
@@ -334,10 +335,6 @@ impl Coin {
         !coinbase || self.confirmations >= COINBASE_MATURITY
     }
 }
-
-/// How deep a coinbase output must be before it can be spent: a transaction in the next block may spend it once
-/// it has this many confirmations (consensus).
-pub const COINBASE_MATURITY: u32 = 100;
 
 /// What a round is estimated to cost the taker beyond its amount, for choosing coins before any maker is
 /// known: the highest fee each maker may charge, plus the mining fee of a transaction with `taker_inputs`
@@ -1119,6 +1116,9 @@ impl Taker {
             if u.confirmations == 0 || !in_family(pit, &u.script_pubkey) {
                 return Err(err(from, "input unconfirmed or of another type"));
             }
+            if !u.is_ripe() {
+                return Err(err(from, "input is a mining reward too young to be spent"));
+            }
             utxos.push((
                 *op,
                 TxOut {
@@ -1220,6 +1220,24 @@ impl Taker {
         }
         self.makers.retain(|_, slot| slot.io.is_some());
         Ok(self.build_when_ready(chain)?.0)
+    }
+
+    /// The makers that answered will soon keep their coins for us no longer: go on with them now, as
+    /// [`Taker::go_on_without_silent`] does. If they are too few the round ends here, and the error names one that did
+    /// not answer. It does nothing once the transaction has gone out.
+    pub fn wait_no_longer(
+        &mut self,
+        chain: &impl ChainLookup,
+    ) -> Result<Vec<Outgoing>, TakerError> {
+        let txs = self.go_on_without_silent(chain)?;
+        let silent = self.makers.iter().find(|(_, slot)| slot.io.is_none());
+        match silent {
+            Some((nick, _)) if self.tx.is_none() => Err(err(
+                nick,
+                "it did not answer in time, and the round cannot go on without it",
+            )),
+            _ => Ok(txs),
+        }
     }
 
     fn build_and_send(

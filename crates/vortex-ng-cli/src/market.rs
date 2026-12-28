@@ -737,7 +737,8 @@ pub(crate) fn maker(rest: &[String]) -> Result<(), Failure> {
                 offer: None,
             } => println!(
                 "height {height}: nothing to offer ({liquidity} sat available to one round is too little; coins that \
-                 another command, or an earlier run of this one, still holds do not count)"
+                 another command, or an earlier run of this one, still holds do not count, nor do mining rewards less \
+                 than 100 blocks deep)"
             ),
             MakerReport::Trouble(why) => warn(format_args!("{why}")),
         };

@@ -347,12 +347,14 @@ and for LND, because its name would go to the system's DNS: give the local end o
 - No command hands out an address twice: each is written to `<wallet>.claims` (the highest index per pit,
   mixdepth and chain) before it leaves the process, and every command starts past them, so a failed or
   unconfirmed round's addresses do not come back in the next one, whichever command or process asks.
-- By default `coinjoin` needs every maker it asked for. With `--min-makers <n>` it leaves out a maker that fails
-  or does not answer within 60 seconds and goes on with at least `n`, up to the moment the transaction goes out;
-  after that every maker in it has to sign. Fewer makers is a smaller anonymity set, and another maker in the
-  round, or whoever carries the lines, can get an honest maker left out, so `n` is also how far they could thin
-  out a round. A `--sweep` has no change output, so the fee of a maker left out that way goes to the miners; the
-  command says how much that can be at most.
+- By default `coinjoin` needs every maker it asked for. With `--min-makers <n>` it leaves out a maker that
+  fails or does not answer within 60 seconds and goes on with at least `n`, up to the moment the transaction
+  goes out; after that every maker in it has to sign. If too few have answered two and a half minutes after
+  the first of them was shown your coin, the round ends: a maker does not keep its own coins for you much
+  longer. Fewer makers is a smaller anonymity set, and another maker in the round, or whoever carries the
+  lines, can get an honest maker left out, so `n` is also how far they could thin out a round. A `--sweep` has
+  no change output, so the fee of a maker left out that way goes to the miners; the command says how much that
+  can be at most.
 - Every PoDLE commitment sent is first written to `<wallet>.podle` (the public value makers broadcast, one
   per line), right before the first maker is asked to join: from then on it is spent, even by a round that
   fails, and each coin has three. A round that ends sooner (too few suitable makers, say) costs none. Commands on

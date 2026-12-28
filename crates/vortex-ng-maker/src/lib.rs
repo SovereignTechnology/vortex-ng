@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use vortex_ng_chain::COINBASE_MATURITY;
 pub use vortex_ng_chain::ChainLookup as Chain;
 use vortex_ng_core::bitcoin::base64::Engine;
 use vortex_ng_core::bitcoin::base64::engine::general_purpose::STANDARD;
@@ -24,7 +25,7 @@ use vortex_ng_core::podle::{DEFAULT_INDICES, Podle};
 use vortex_ng_core::protocol::MAKER_CHANGE_THRESHOLD_SAT;
 use vortex_ng_core::sigmsg;
 use vortex_ng_core::tx::{ChainView as TxChainView, MakerTerms, verify_unsigned};
-use vortex_ng_wallet::{MIXDEPTHS, PitWallet};
+use vortex_ng_wallet::{MIXDEPTHS, PitWallet, WalletError};
 
 /// Maker policy. Defaults follow the deployed JoinMarket implementations.
 #[derive(Clone, Debug)]
@@ -960,26 +961,36 @@ impl Maker {
         later.any(|coin| round.our_utxos.contains_key(coin))
     }
 
-    /// Confirmed UTXOs per mixdepth that no other user of the wallet holds and that are not in `taken`,
-    /// largest first, with each mixdepth's total.
+    /// Confirmed UTXOs per mixdepth that no other user of the wallet holds and that are not in `taken`, largest first,
+    /// with each mixdepth's total. A mining reward that no block lets anybody spend yet is not among them.
     fn confirmed(
         &self,
         taken: &HashSet<OutPoint>,
     ) -> Result<Vec<(u64, u32, Vec<vortex_ng_wallet::bdk_wallet::LocalOutput>)>, MakerError> {
         let held = self.held_elsewhere()?;
+        let internal = |e: WalletError| MakerError::Internal(e.to_string());
+        let height = self.wallet.synced_height();
         let mut all = Vec::new();
         for m in 0..MIXDEPTHS {
-            let mut utxos: Vec<_> = self
-                .wallet
-                .utxos(m)
-                .map_err(|e| MakerError::Internal(e.to_string()))?
-                .into_iter()
-                .filter(|u| {
-                    u.chain_position.is_confirmed()
-                        && !held.contains(&u.outpoint)
-                        && !taken.contains(&u.outpoint)
-                })
-                .collect();
+            let mut utxos = Vec::new();
+            for u in self.wallet.utxos(m).map_err(internal)? {
+                let Some(at) = u.chain_position.confirmation_height_upper_bound() else {
+                    continue;
+                };
+                if held.contains(&u.outpoint) || taken.contains(&u.outpoint) {
+                    continue;
+                }
+                let young = (height + 1).saturating_sub(at) < COINBASE_MATURITY;
+                if young
+                    && self
+                        .wallet
+                        .from_coinbase(m, &u.outpoint)
+                        .map_err(internal)?
+                {
+                    continue;
+                }
+                utxos.push(u);
+            }
             utxos.sort_by_key(|u| std::cmp::Reverse(u.txout.value));
             let total = utxos.iter().map(|u| u.txout.value.to_sat()).sum();
             all.push((total, m, utxos));
@@ -1018,10 +1029,10 @@ impl Maker {
     /// transactions could confirm. The price, there too: each proof can show all the coins a round needs, and keep
     /// them from other takers for [`AUTHED_TTL`] seconds, or [`SIGNED_HOLD`] with a transaction that is never sent.
     ///
-    /// A UTXO the node no longer has unspent (mempool included) is passed over. The wallet learns of a
-    /// spend only when its block arrives, so a maker that has just signed a round would otherwise put the
-    /// same coins into the next taker's round, which then cannot confirm. At most [`MAX_SELECT_LOOKUPS`]
-    /// UTXOs are looked up per fill.
+    /// A UTXO the node no longer has unspent (mempool included), or a mining reward that no block lets anybody spend
+    /// yet, is passed over. The wallet learns of a spend only when its block arrives, so a maker that has just signed
+    /// a round would otherwise put the same coins into the next taker's round, which then cannot confirm. At most
+    /// [`MAX_SELECT_LOOKUPS`] UTXOs are looked up per fill.
     fn select(
         &self,
         needed: u64,
@@ -1044,7 +1055,7 @@ impl Maker {
                     break;
                 }
                 lookups += 1;
-                if !matches!(chain.utxo(&u.outpoint), Ok(Some(_))) {
+                if !matches!(chain.utxo(&u.outpoint), Ok(Some(there)) if there.is_ripe()) {
                     continue;
                 }
                 sum += u.txout.value.to_sat();
