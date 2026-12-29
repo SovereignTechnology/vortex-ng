@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
+pub use vortex_ng_core::host::is_onion;
 
 /// A byte stream a [`NickConnector`] opened: TCP, or a Tor stream.
 pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
@@ -198,13 +199,6 @@ fn is_beside(ours: IpAddr, other: IpAddr) -> bool {
         (IpAddr::V6(ours), IpAddr::V6(other)) => ours.segments()[..4] == other.segments()[..4],
         _ => ours == other,
     }
-}
-
-/// Whether `host` is an onion name, however it is written.
-pub fn is_onion(host: &str) -> bool {
-    host.trim_end_matches('.')
-        .to_ascii_lowercase()
-        .ends_with(".onion")
 }
 
 /// Outbound through a SOCKS5 proxy, under a username and password of this connector's own.
@@ -481,7 +475,6 @@ mod tests {
                 "{host}"
             );
         }
-        assert!(!is_onion("onion.example.org"));
     }
 
     #[tokio::test]

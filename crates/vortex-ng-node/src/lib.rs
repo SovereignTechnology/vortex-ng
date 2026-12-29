@@ -407,7 +407,13 @@ fn maker_step<C: Channel>(
                 .map(|cmd| blocking(|| maker.handle(&msg.from, cmd, chain, unix_now())))
                 .find(|answers| !answers.is_empty())
                 .unwrap_or_default();
-            if before >= 1 && maker.progress(&msg.from, unix_now()) > before {
+            let after = maker.progress(&msg.from, unix_now());
+            // An `!auth` that was answered showed a coin of the taker's, which strangers cannot do for free. They can
+            // repeat a `!fill` for ever.
+            if after > before && after >= 2 {
+                client.keep(&route);
+            }
+            if before >= 1 && after > before {
                 peers.insert(msg.from.clone(), route);
             }
             out

@@ -24,9 +24,14 @@
 //! `MAKER__ONION_HOST` does). An inbound peer gets 10 s to say a valid
 //! handshake and gets ours back (joinmarket-clientserver counts a peer as handshaked only once it has had
 //! the peer's handshake, whichever side connected), then may send private lines in its own nick only, at a
-//! bounded rate, and is dropped after 5 minutes of silence; at most 32 connections are open and 16 handshakes
-//! pending at once. The nick in a handshake proves nothing, so a connection is never chosen for a nick: an
-//! answer goes back on it only when the line being answered, signed by that nick, came in on it.
+//! bounded rate, and is dropped after 5 minutes of silence; at most 32 connections are open, 16 of them in their
+//! handshake. Anybody can open one, so nobody holds a place for good: when all are taken, one drawn at random gives
+//! way to a new one, but not in its first 5 minutes, nor in the 5 after its peer showed a coin in a round of ours
+//! or went on with that round ([`Channel::keep`]), since a line on its way on a connection that gives way is lost,
+//! and the maker's part in the round with it. If none can give way, the new one is closed at once, and its taker
+//! sends everything through the directories. The nick in a handshake proves nothing, so a connection is never
+//! chosen for a nick: an answer goes back on it only when the line being answered, signed by that nick, came in on
+//! it.
 //!
 //! A line's signature does not cover its recipient, so a maker chosen for a round can hand the taker's signed
 //! `!fill` to another maker over a connection of its own. The maker driver keeps that from taking the
@@ -55,7 +60,7 @@ pub mod testing;
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -63,8 +68,8 @@ use serde_json::{Value, json};
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
 };
-use tokio::net::TcpListener;
-use tokio::sync::mpsc;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use vortex_ng_channel::socks::{BoxedStream, NickConnector, Outbound};
 use vortex_ng_channel::{Channel, ChannelError, Incoming, MAX_UNLINKED, Next, SideSlot, SideTasks};
@@ -119,6 +124,13 @@ const MAX_PENDING_INBOUND: usize = 16;
 const MAX_LINK_LINES_PER_MINUTE: u32 = 600;
 /// A direct connection silent this long is closed.
 const LINK_IDLE: Duration = Duration::from_secs(300);
+/// How long an inbound connection keeps its place from its opening, and from each step of its peer's round after that
+/// ([`Channel::keep`]). As long as a maker lets a taker wait with its `!auth`, which is longer than with any later
+/// step.
+const LINK_KEPT: Duration = Duration::from_secs(300);
+/// How long one line may take to go out on a direct connection, and everything still queued once nobody reads from it
+/// any more.
+const LINK_WRITE: Duration = Duration::from_secs(30);
 
 fn transport(e: impl std::fmt::Display) -> ChannelError {
     ChannelError::Transport(format!("onion directory: {e}"))
@@ -216,6 +228,9 @@ pub struct OnionConfig {
 /// What [`Tunnel::open`] returns.
 pub type TunnelFuture<'a> = Pin<Box<dyn Future<Output = Result<BoxedStream, String>> + Send + 'a>>;
 
+/// What [`Tunnel::finish`] returns.
+pub type TunnelEnd<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+
 /// Another way to a directory than a connection of our own: a stream that carries the onion channel's lines
 /// unchanged, both ways, as a connection would.
 pub trait Tunnel: Send + Sync + std::fmt::Debug + 'static {
@@ -235,8 +250,17 @@ pub trait Tunnel: Send + Sync + std::fmt::Debug + 'static {
     fn routes(&self, _directory: &Directory) -> usize {
         1
     }
+
+    /// Wait until nothing is left to do for the streams opened so far. A channel that stops, or reaches no directory
+    /// when it starts, drops its streams and waits for this a few seconds: the tunnel may have to tell its other end,
+    /// and the program may end right after.
+    fn finish(&self) -> TunnelEnd<'_> {
+        Box::pin(std::future::ready(()))
+    }
 }
 
+/// How long a channel that stops, or reaches no directory when it starts, waits for its tunnel ([`Tunnel::finish`]).
+const TUNNEL_END: Duration = Duration::from_secs(5);
 /// Most tries one attempt to reach a directory makes through a tunnel, however many ways it has.
 const MAX_ROUTES: usize = 16;
 /// How often an unlinked line waiting for room looks again.
@@ -332,9 +356,10 @@ struct Shared {
     locations: Mutex<Vec<Locations>>,
     /// Connections we opened: nick -> writer.
     links: Mutex<HashMap<String, mpsc::Sender<String>>>,
-    /// Connections peers opened to us: id -> (claimed nick, writer).
+    /// Connections peers opened to us: the number of its place -> (claimed nick, writer).
     inbound: Mutex<HashMap<u64, (String, mpsc::Sender<String>)>>,
-    next_inbound: AtomicU64,
+    /// The places of those connections.
+    room: Arc<Room>,
     /// The tasks of the direct connections.
     link_tasks: Mutex<Vec<JoinHandle<()>>>,
     /// Where we serve, if we do.
@@ -344,23 +369,99 @@ struct Shared {
 /// Where peers serve, as one directory said: nick -> (host, port, when it said so).
 type Locations = HashMap<String, (String, u16, Instant)>;
 
-/// A place in a bounded count, given back when dropped (a task that is aborted gives it back too).
-struct Slot(Arc<AtomicUsize>);
+/// So many places for connections that anybody can open. Each is kept for a while. When all are taken, one that no
+/// longer is, drawn at random, gives way to a new one: whoever holds many loses many, and nobody can tell which.
+struct Room {
+    max: usize,
+    kept_for: Duration,
+    places: Mutex<Places>,
+}
 
-impl Slot {
-    fn take(count: &Arc<AtomicUsize>, max: usize) -> Option<Slot> {
-        count
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-                (n < max).then_some(n + 1)
-            })
-            .ok()?;
-        Some(Slot(Arc::clone(count)))
+#[derive(Default)]
+struct Places {
+    /// The number of the next place.
+    next: u64,
+    taken: HashMap<u64, Taken>,
+}
+
+struct Taken {
+    kept_until: Instant,
+    /// Dropped with the place: that tells its [`Place`].
+    _held: oneshot::Sender<()>,
+}
+
+/// A place in a [`Room`], given back when dropped (a task that is aborted gives it back too).
+struct Place {
+    room: Arc<Room>,
+    number: u64,
+    lost: oneshot::Receiver<()>,
+}
+
+impl Room {
+    fn new(max: usize, kept_for: Duration) -> Arc<Room> {
+        Arc::new(Room {
+            max,
+            kept_for,
+            places: Mutex::new(Places::default()),
+        })
+    }
+
+    /// Take a place, if need be that of another one. None if all are kept.
+    fn enter(self: &Arc<Self>) -> Option<Place> {
+        let mut places = self.places.lock().ok()?;
+        let now = Instant::now();
+        if places.taken.len() >= self.max {
+            let not_kept: Vec<u64> = places
+                .taken
+                .iter()
+                .filter(|(_, taken)| taken.kept_until <= now)
+                .map(|(number, _)| *number)
+                .collect();
+            let count = u64::try_from(not_kept.len()).ok()?;
+            let drawn = random_u64().checked_rem(count)?;
+            let gives_way = not_kept.get(usize::try_from(drawn).ok()?)?;
+            places.taken.remove(gives_way);
+        }
+        let number = places.next;
+        places.next += 1;
+        let (held, lost) = oneshot::channel();
+        let taken = Taken {
+            kept_until: now + self.kept_for,
+            _held: held,
+        };
+        places.taken.insert(number, taken);
+        Some(Place {
+            room: Arc::clone(self),
+            number,
+            lost,
+        })
+    }
+
+    /// Whoever has place `number` keeps it for a while from now.
+    fn keep(&self, number: u64) {
+        if let Ok(mut places) = self.places.lock()
+            && let Some(taken) = places.taken.get_mut(&number)
+        {
+            taken.kept_until = Instant::now() + self.kept_for;
+        }
     }
 }
 
-impl Drop for Slot {
+impl Place {
+    /// Do `work` for as long as the place is ours; `None` if it was lost before the work was done.
+    async fn during<T>(&mut self, work: impl Future<Output = T>) -> Option<T> {
+        tokio::select! {
+            done = work => Some(done),
+            _ = &mut self.lost => None,
+        }
+    }
+}
+
+impl Drop for Place {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        if let Ok(mut places) = self.room.places.lock() {
+            places.taken.remove(&self.number);
+        }
     }
 }
 
@@ -678,7 +779,10 @@ async fn session(
         }
     };
     let (out_tx, mut out_rx) = mpsc::channel::<String>(OUTBOX);
-    if let Ok(mut slot) = shared.writers[index].lock() {
+    // A channel that stops says so first, then takes the writers away: one put here later would keep the stream open.
+    if let Ok(mut slot) = shared.writers[index].lock()
+        && !shared.stop.load(Ordering::SeqCst)
+    {
         *slot = Some(out_tx.clone());
     }
     if let Some(ready) = ready.take() {
@@ -742,7 +846,8 @@ async fn supervise(shared: Arc<Shared>, index: usize, ready: mpsc::Sender<Result
 impl OnionChannel {
     /// Connect `identity`'s nick to the directories in `config`, through its own way out from `outbound`.
     /// Returns once one directory has accepted it (the others keep trying in the background), or fails when
-    /// none has within `config.timeout` for each way a tunnel has to it.
+    /// none has within `config.timeout` for each way a tunnel has to it. A tunnel may take a few seconds more to end
+    /// ([`Tunnel::finish`]).
     pub async fn connect(
         identity: NickIdentity,
         config: OnionConfig,
@@ -807,7 +912,7 @@ impl OnionChannel {
             locations: Mutex::new((0..count).map(|_| HashMap::new()).collect()),
             links: Mutex::new(HashMap::new()),
             inbound: Mutex::new(HashMap::new()),
-            next_inbound: AtomicU64::new(0),
+            room: Room::new(MAX_LINKS, LINK_KEPT),
             link_tasks: Mutex::new(Vec::new()),
             location,
         });
@@ -836,21 +941,21 @@ impl OnionChannel {
         };
         let deadline = tokio::time::Instant::now() + timeout + Duration::from_secs(1);
         let mut failures = Vec::new();
-        loop {
+        let why = loop {
             match tokio::time::timeout_at(deadline, ready_rx.recv()).await {
                 Ok(Some(Ok(()))) => return Ok(channel),
                 Ok(Some(Err(e))) => {
                     failures.push(e);
                     if failures.len() == count {
-                        return Err(transport(format!(
-                            "no directory accepted us: {}",
-                            failures.join("; ")
-                        )));
+                        break format!("no directory accepted us: {}", failures.join("; "));
                     }
                 }
-                Ok(None) | Err(_) => return Err(transport("no directory answered in time")),
+                Ok(None) | Err(_) => break "no directory answered in time".to_string(),
             }
-        }
+        };
+        // The tunnel may still have to tell its other end, and the program may end right after.
+        channel.shutdown().await;
+        Err(transport(why))
     }
 
     /// Send one line to directory `index`.
@@ -969,6 +1074,12 @@ impl Channel for OnionChannel {
     // a line to it. (That peer is where a directory said it was: see `authenticates`.)
     fn first_hand(&self, route: &OnionRoute) -> bool {
         matches!(route.via, Via::Peer(_) | Via::Inbound(..))
+    }
+
+    fn keep(&self, route: &OnionRoute) {
+        if let Via::Inbound(number, _) = &route.via {
+            self.shared.room.keep(*number);
+        }
     }
 
     async fn listen(&self, offers: bool, public: bool) -> Result<(), ChannelError> {
@@ -1267,10 +1378,12 @@ impl Channel for OnionChannel {
 
     async fn shutdown(&self) {
         self.shared.halt();
-        if let Ok(mut tasks) = self.tasks.lock() {
-            for task in tasks.drain(..) {
-                task.abort();
-            }
+        let tasks: Vec<JoinHandle<()>> = match self.tasks.lock() {
+            Ok(mut tasks) => tasks.drain(..).collect(),
+            Err(_) => Vec::new(),
+        };
+        for task in &tasks {
+            task.abort();
         }
         for slot in &self.shared.writers {
             if let Ok(mut writer) = slot.lock() {
@@ -1278,13 +1391,22 @@ impl Channel for OnionChannel {
             }
         }
         self.shared.close_links();
+        if let Some(tunnel) = &self.shared.config.tunnel {
+            // An aborted task goes on until it next waits for something, and can open one more stream before that.
+            let end = async {
+                for task in tasks {
+                    let _ = task.await;
+                }
+                tunnel.finish().await;
+            };
+            let _ = tokio::time::timeout(TUNNEL_END, end).await;
+        }
     }
 }
 
 /// Take inbound direct connections until the channel stops.
 async fn accept_peers(shared: Arc<Shared>, listener: TcpListener) {
-    let open = Arc::new(AtomicUsize::new(0));
-    let pending = Arc::new(AtomicUsize::new(0));
+    let in_handshake = Arc::new(Semaphore::new(MAX_PENDING_INBOUND));
     loop {
         let conn = match listener.accept().await {
             Ok((conn, _)) => conn,
@@ -1297,55 +1419,54 @@ async fn accept_peers(shared: Arc<Shared>, listener: TcpListener) {
         if shared.stop.load(Ordering::SeqCst) {
             break;
         }
-        let Some(place) = Slot::take(&open, MAX_LINKS) else {
+        // A peer that is turned away is to know it at once. After 2 s without a handshake of ours one may take the
+        // connection for good (as [`open_peer`] does), and lose the line it sends on it.
+        let Ok(waiting) = Arc::clone(&in_handshake).try_acquire_owned() else {
             continue;
         };
-        let Some(in_hello) = Slot::take(&pending, MAX_PENDING_INBOUND) else {
+        let Some(place) = shared.room.enter() else {
             continue;
         };
         let task_shared = Arc::clone(&shared);
         let task = tokio::spawn(async move {
-            let shared = task_shared;
-            let stream: BoxedStream = Box::new(conn);
-            let (read, mut writer) = tokio::io::split(stream);
-            let mut reader = BufReader::new(read);
-            let hello = tokio::time::timeout(INBOUND_HELLO, read_line(&mut reader)).await;
-            let Ok(Ok((HANDSHAKE, line))) = hello else {
-                return;
-            };
-            let Ok(nick) = read_client_hello(&line, &shared.config.network) else {
-                return;
-            };
-            if nick == shared.identity.nick() {
-                return;
-            }
-            let ours = wire::client_handshake(
-                shared.identity.nick(),
-                &shared.config.network,
-                &[],
-                shared.location.as_deref(),
-            );
-            let answered =
-                tokio::time::timeout(INBOUND_HELLO, write_line(&mut writer, HANDSHAKE, &ours));
-            if !matches!(answered.await, Ok(Ok(()))) {
-                return;
-            }
-            drop(in_hello);
-            let id = shared.next_inbound.fetch_add(1, Ordering::SeqCst);
-            start_link(
-                Arc::clone(&shared),
-                Via::Inbound(id, nick),
-                reader,
-                writer,
-                None,
-                Some(place),
-            );
+            let _waiting = waiting;
+            greet_peer(task_shared, conn, place).await;
         });
         if let Ok(mut tasks) = shared.link_tasks.lock() {
             tasks.retain(|t| !t.is_finished());
             tasks.push(task);
         }
     }
+}
+
+/// Hear the handshake of a peer that connected to us and got `place`, and answer it. From then on the connection is a
+/// direct one.
+async fn greet_peer(shared: Arc<Shared>, conn: TcpStream, place: Place) {
+    let stream: BoxedStream = Box::new(conn);
+    let (read, mut writer) = tokio::io::split(stream);
+    let mut reader = BufReader::new(read);
+    let hello = tokio::time::timeout(INBOUND_HELLO, read_line(&mut reader)).await;
+    let Ok(Ok((HANDSHAKE, line))) = hello else {
+        return;
+    };
+    let Ok(nick) = read_client_hello(&line, &shared.config.network) else {
+        return;
+    };
+    if nick == shared.identity.nick() {
+        return;
+    }
+    let ours = wire::client_handshake(
+        shared.identity.nick(),
+        &shared.config.network,
+        &[],
+        shared.location.as_deref(),
+    );
+    let answered = tokio::time::timeout(INBOUND_HELLO, write_line(&mut writer, HANDSHAKE, &ours));
+    if !matches!(answered.await, Ok(Ok(()))) {
+        return;
+    }
+    let via = Via::Inbound(place.number, nick);
+    start_link(shared, via, reader, writer, None, Some(place));
 }
 
 /// Connect to a peer that serves an onion and say our handshake. Returns the connection and, if the peer
@@ -1380,15 +1501,15 @@ async fn open_peer(
 }
 
 /// Keep a direct connection (`via`: [`Via::Peer`] or [`Via::Inbound`]): its writer is registered, its reader
-/// hands that peer's private lines on, at most [`MAX_LINK_LINES_PER_MINUTE`], until it drops or stays silent
-/// for [`LINK_IDLE`]. `place` is the connection's place in the inbound count, held until then.
+/// hands that peer's private lines on, at most [`MAX_LINK_LINES_PER_MINUTE`], until it drops, stays silent
+/// for [`LINK_IDLE`] or loses its `place`, which only an inbound one has.
 fn start_link(
     shared: Arc<Shared>,
     via: Via,
     mut reader: Reader,
     mut writer: Writer,
     first: Option<(u64, String)>,
-    place: Option<Slot>,
+    place: Option<Place>,
 ) {
     let (out_tx, mut out_rx) = mpsc::channel::<String>(OUTBOX);
     match &via {
@@ -1404,49 +1525,74 @@ fn start_link(
         }
         Via::Directory(_) => return,
     }
+    // Dropped when the read task ends.
+    let (reading, read) = oneshot::channel::<()>();
     let write_task = tokio::spawn(async move {
-        while let Some(line) = out_rx.recv().await {
-            if writer.write_all(line.as_bytes()).await.is_err() || writer.flush().await.is_err() {
-                break;
+        let write = async {
+            while let Some(line) = out_rx.recv().await {
+                let written = tokio::time::timeout(LINK_WRITE, async {
+                    writer.write_all(line.as_bytes()).await?;
+                    writer.flush().await
+                });
+                if !matches!(written.await, Ok(Ok(()))) {
+                    break;
+                }
             }
+            let _ = tokio::time::timeout(LINK_WRITE, writer.shutdown()).await;
+        };
+        // A peer that takes one line after the other slowly must not hold the connection open once its place is gone.
+        let cut_off = async {
+            let _ = read.await;
+            tokio::time::sleep(LINK_WRITE).await;
+        };
+        tokio::select! {
+            () = write => {}
+            () = cut_off => {}
         }
-        let _ = writer.shutdown().await;
     });
     let task_shared = Arc::clone(&shared);
     let read_task = tokio::spawn(async move {
+        let _reading = reading;
         let shared = task_shared;
-        let _place = place;
-        let mut next = first;
-        let (mut window, mut lines) = (Instant::now(), 0u32);
-        loop {
-            let (kind, line) = match next.take() {
-                Some(item) => item,
-                None => match tokio::time::timeout(LINK_IDLE, read_line(&mut reader)).await {
-                    Ok(Ok(item)) => item,
-                    _ => break,
-                },
-            };
-            if window.elapsed() >= Duration::from_secs(60) {
-                (window, lines) = (Instant::now(), 0);
-            }
-            lines += 1;
-            if lines > MAX_LINK_LINES_PER_MINUTE {
-                break;
-            }
-            match kind {
-                PRIVMSG => {
-                    if shared.inbox.send((via.clone(), kind, line)).await.is_err() {
-                        break;
-                    }
+        let hand_on = async {
+            let mut next = first;
+            let (mut window, mut lines) = (Instant::now(), 0u32);
+            loop {
+                let (kind, line) = match next.take() {
+                    Some(item) => item,
+                    None => match tokio::time::timeout(LINK_IDLE, read_line(&mut reader)).await {
+                        Ok(Ok(item)) => item,
+                        _ => break,
+                    },
+                };
+                if window.elapsed() >= Duration::from_secs(60) {
+                    (window, lines) = (Instant::now(), 0);
                 }
-                PING => {
-                    if let Ok(pong) = encode(PONG, "") {
-                        let _ = out_tx.try_send(pong);
-                    }
+                lines += 1;
+                if lines > MAX_LINK_LINES_PER_MINUTE {
+                    break;
                 }
-                // A late handshake, or anything else a peer has no business sending here.
-                _ => {}
+                match kind {
+                    PRIVMSG => {
+                        if shared.inbox.send((via.clone(), kind, line)).await.is_err() {
+                            break;
+                        }
+                    }
+                    PING => {
+                        if let Ok(pong) = encode(PONG, "") {
+                            let _ = out_tx.try_send(pong);
+                        }
+                    }
+                    // A late handshake, or anything else a peer has no business sending here.
+                    _ => {}
+                }
             }
+        };
+        match place {
+            Some(mut place) => {
+                let _ = place.during(hand_on).await;
+            }
+            None => hand_on.await,
         }
         match &via {
             Via::Peer(nick) => {

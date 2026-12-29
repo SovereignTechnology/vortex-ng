@@ -739,7 +739,7 @@ pub(crate) fn maker(rest: &[String]) -> Result<(), Failure> {
                 "height {height}: nothing to offer ({liquidity} sat available to one round is too little; coins that \
                  another command, or an earlier run of this one, still holds do not count)"
             ),
-            MakerReport::Trouble(why) => eprintln!("vortex-ng: {why}"),
+            MakerReport::Trouble(why) => warn(format_args!("{why}")),
         };
         serve_maker(
             &mut maker,

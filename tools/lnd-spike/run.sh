@@ -16,14 +16,14 @@ LND_VERSION=v0.21.8-beta
 LND_SHA256=4910a14801e10164ca2ea67f5935e2486874331d56bbd0638a68c6158a8e82c9
 
 repo=$(cd "$(dirname "$0")/../.." && pwd)
+. "$repo/tools/download.sh"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
 core="bitcoin-${CORE_VERSION}-x86_64-linux-gnu.tar.gz"
 lnd="lnd-linux-amd64-${LND_VERSION}.tar.gz"
-curl -fsSL --proto '=https' -o "$work/$core" "https://bitcoincore.org/bin/bitcoin-core-${CORE_VERSION}/${core}"
-curl -fsSL --proto '=https' -o "$work/$lnd" \
-  "https://github.com/lightningnetwork/lnd/releases/download/${LND_VERSION}/${lnd}"
+download "https://bitcoincore.org/bin/bitcoin-core-${CORE_VERSION}/${core}" "$work/$core"
+download "https://github.com/lightningnetwork/lnd/releases/download/${LND_VERSION}/${lnd}" "$work/$lnd"
 echo "${CORE_SHA256}  ${work}/${core}" | sha256sum -c - >/dev/null
 echo "${LND_SHA256}  ${work}/${lnd}" | sha256sum -c - >/dev/null
 tar -xzf "$work/$core" -C "$work"

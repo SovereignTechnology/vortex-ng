@@ -45,6 +45,7 @@ use vortex_ng_core::bitcoin::{
     Address, Amount, Network, OutPoint, Script, ScriptBuf, Sequence, Transaction, TxIn, TxOut,
     Txid, Witness, absolute, ecdsa,
 };
+use vortex_ng_core::host::{ONION_REFUSED, is_onion};
 use vortex_ng_core::lnclose::CloseKind;
 use vortex_ng_core::sig::{InputSigner, encode_sw0, encode_tr0};
 use vortex_ng_core::tx::random_u64;
@@ -185,6 +186,10 @@ impl Lnd {
     /// The node at `address` (`host:port`, its `restlisten`), which must present the certificate in
     /// `tls_cert`, authenticated with the macaroon in `macaroon`: a file no other user may read.
     pub fn open(address: &str, tls_cert: &Path, macaroon: &Path) -> Result<Lnd, LndError> {
+        let host = address.rsplit_once(':').map_or(address, |(host, _)| host);
+        if is_onion(host) {
+            return Err(fail(format!("{address}: {ONION_REFUSED}")));
+        }
         // The file that is checked is the file that is read: one handle for both.
         let file = std::fs::File::open(macaroon)
             .map_err(|e| fail(format!("{}: {e}", macaroon.display())))?;
@@ -832,7 +837,7 @@ pub(crate) fn parse_http(raw: &[u8], clean_end: bool) -> Result<(u16, Vec<u8>), 
             );
         } else if name.eq_ignore_ascii_case("transfer-encoding") {
             if !value.eq_ignore_ascii_case("chunked") {
-                return Err(format!("unsupported Transfer-Encoding {value}"));
+                return Err(format!("unsupported Transfer-Encoding {value:?}"));
             }
             chunked = true;
         }
@@ -926,6 +931,22 @@ mod tests {
         assert_eq!(info(&one, 2).unwrap(), known);
         assert!(info("", 1).is_err() && info("02", 1).is_err());
         assert!(fingerprint(&json!({"alias": "a"})).is_err());
+    }
+
+    #[test]
+    fn a_node_at_an_onion_address_is_not_looked_up() {
+        let none = Path::new("/nonexistent");
+        for (address, refused) in [
+            ("node.onion:8080", true),
+            ("NODE.ONION.:8080", true),
+            ("node.onion", true),
+            ("onion.example.org:8080", false),
+            ("127.0.0.1:8080", false),
+            ("[::1]:8080", false),
+        ] {
+            let why = Lnd::open(address, none, none).unwrap_err().to_string();
+            assert_eq!(why.contains(ONION_REFUSED), refused, "{why}");
+        }
     }
 
     #[test]

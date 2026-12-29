@@ -19,6 +19,7 @@ CASES=${CASES:-0}
 SEED=${SEED:-1}
 
 repo=$(cd "$(dirname "$0")/../.." && pwd)
+. "$repo/tools/download.sh"
 work=$(mktemp -d)
 cleanup() {
   if [ -d "$work/difffuzz" ]; then (cd "$work/difffuzz" && sh e2e/core.sh stop >/dev/null 2>&1) || true; fi
@@ -51,7 +52,7 @@ pip install -q --disable-pip-version-check embit -r targets/joinstr/cli/requirem
   -r targets/joinstr/gui/requirements.txt >"$work/pip.log" 2>&1 || { tail -20 "$work/pip.log"; exit 21; }
 
 tarball="bitcoin-${CORE_VERSION}-x86_64-linux-gnu.tar.gz"
-curl -fsSL -o "$work/$tarball" "https://bitcoincore.org/bin/bitcoin-core-${CORE_VERSION}/${tarball}"
+download "https://bitcoincore.org/bin/bitcoin-core-${CORE_VERSION}/${tarball}" "$work/$tarball"
 echo "${CORE_SHA256}  ${work}/${tarball}" | sha256sum -c - >/dev/null
 tar -xzf "$work/$tarball" -C "$work"
 PATH="$(dirname "$(find "$work/bitcoin-${CORE_VERSION}" -type f -name bitcoind | head -1)"):$PATH"

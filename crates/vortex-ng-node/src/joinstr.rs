@@ -28,6 +28,7 @@ use vortex_ng_joinstr::pool::{Pool, Transport, accept_credentials};
 use vortex_ng_joinstr::session::{Action, Coin, Finished, MAX_PEERS, Peer, SessionError};
 use vortex_ng_nostr::client::unix_now;
 use vortex_ng_nostr::is_local_relay;
+use vortex_ng_nostr::nostr::key::PublicKey;
 use vortex_ng_nostr::nostr::types::RelayUrl;
 use vortex_ng_nostr::pool::{
     OwnMessages, PoolAnswers, PoolClient, PoolIncoming, PoolPoster, keys_from_secret,
@@ -126,20 +127,58 @@ pub fn same_relay(one: &str, other: &str) -> bool {
     }
 }
 
-/// The pools announced on `relay` since `since` that we could join now: well-formed, signed by their own key, still
-/// open, for a day at the most, and over Tor; those with an aut-ct requirement only with `with_autct` (we have a
-/// server to prove with). A pool on a relay of our own machine or network counts only when that is `relay` itself:
-/// anybody can announce one, and joining it would make us knock there. Listens for `wait`.
+/// Which of the pools on a relay are looked for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Sought {
+    /// All of them, [`MAX_POOLS`] at the most.
+    All,
+    /// The one with this key. The relay is asked for that key's announcements and no others, so that it is found
+    /// however many there are.
+    Key(PublicKey),
+    /// Those with this id, as it is or as it is [`shown`].
+    Id(String),
+}
+
+impl Sought {
+    /// The pool that somebody calls `name`. What looks like a key is not looked for among the ids: anybody can give a
+    /// pool any id, the key of another one too.
+    pub fn named(name: &str) -> Sought {
+        // `from_hex` also takes a longer text, and reads the key in front.
+        match PublicKey::from_hex(name) {
+            Ok(key) if name.len() == 64 => Sought::Key(key),
+            _ => Sought::Id(name.into()),
+        }
+    }
+
+    /// Whether `pool` is one of them.
+    pub fn is(&self, pool: &Pool) -> bool {
+        match self {
+            Sought::All => true,
+            Sought::Key(key) => key.to_hex() == pool.public_key,
+            Sought::Id(id) => pool.id == *id || shown(&pool.id) == *id,
+        }
+    }
+}
+
+/// The pools announced on `relay` since `since` that are `sought` and that we could join now: well-formed, signed by
+/// their own key, still open, for a day at the most, and over Tor; those with an aut-ct requirement only with
+/// `with_autct` (we have a server to prove with). A pool on a relay of our own machine or network counts only when
+/// that is `relay` itself: anybody can announce one, and joining it would make us knock there. Listens for `wait`.
 pub async fn list_pools(
     relay: &str,
     outbound: &Outbound,
     since: u64,
     wait: Duration,
     with_autct: bool,
+    sought: &Sought,
 ) -> Result<Vec<Pool>, NodeError> {
     let keys = vortex_ng_nostr::nostr::key::Keys::generate();
     let mut client = PoolClient::connect(keys, relay, outbound, CONNECT_TIMEOUT).await?;
-    client.subscribe_pools(since).await?;
+    let of = match sought {
+        Sought::Key(key) => Some(*key),
+        Sought::All | Sought::Id(_) => None,
+    };
+    client.subscribe_pools(since, of).await?;
     let until = Instant::now() + wait;
     let mut pools: Vec<Pool> = Vec::new();
     while let Some(left) = until.checked_duration_since(Instant::now()) {
@@ -163,7 +202,8 @@ pub async fn list_pools(
             && pool.timeout <= now() + i64::from(LONGEST_OPEN) + CLOCKS_APART
             && pool.peers <= MAX_PEERS
             && pool.transport == Transport::Tor
-            && (with_autct || pool.autct.is_none());
+            && (with_autct || pool.autct.is_none())
+            && sought.is(&pool);
         if joinable
             && pools.len() < MAX_POOLS
             && !pools.iter().any(|p| p.public_key == pool.public_key)
@@ -1200,7 +1240,8 @@ mod tests {
     use futures::StreamExt;
     use nostr_sdk::prelude::{
         Client, Event, EventBuilder, EventId, FinalizeEvent, Kind, LocalRelay, LocalRelayBuilder,
-        MachineReadablePrefix, PublicKey, Tag, Timestamp, WritePolicy, WritePolicyResult,
+        MachineReadablePrefix, PublicKey, RateLimit, Tag, Timestamp, WritePolicy,
+        WritePolicyResult,
     };
     use tokio::net::{TcpListener, TcpStream};
     use vortex_ng_chain::Utxo;
@@ -1214,6 +1255,7 @@ mod tests {
     };
 
     use vortex_ng_nostr::nostr::nips::nip04;
+    use vortex_ng_nostr::pool::KIND_POOL;
     use vortex_ng_nostr::testing::{local_relay, mock_relay};
 
     use super::*;
@@ -1461,6 +1503,7 @@ mod tests {
             since,
             Duration::from_secs(2),
             false,
+            &Sought::All,
         )
         .await?;
         let pool = pools.first().expect("the pool is listed").clone();
@@ -1530,11 +1573,69 @@ mod tests {
             since,
             Duration::from_secs(2),
             false,
+            &Sought::All,
         )
         .await
         .unwrap();
         let ids: Vec<&str> = listed.iter().map(|p| p.id.as_str()).collect();
         assert_eq!(ids, ["most"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pool_that_is_named_is_found_behind_any_number_of_others() {
+        let secret = |n: usize| {
+            let mut secret = [1; 32];
+            secret[..2].copy_from_slice(&u16::try_from(n).unwrap().to_be_bytes());
+            SecretKey::from_slice(&secret).unwrap()
+        };
+        // How many announcements the relay returns at once, how many newer ones there are than ours, and whether ours
+        // is found by its id too.
+        for (returned, others, by_id) in [(5_000, MAX_POOLS, true), (10, 10, false)] {
+            let builder = || {
+                let limit = RateLimit {
+                    max_reqs: 100,
+                    notes_per_minute: 5_000,
+                };
+                let relay = LocalRelayBuilder::default().default_filter_limit(returned);
+                let relay = relay.max_filter_limit(returned).max_query_results(returned);
+                relay.rate_limit(limit).messages_per_minute(5_000)
+            };
+            let relay = local_relay(builder).await;
+            let url = relay.url().await.to_string();
+            let publisher = Client::builder().build();
+            publisher.add_relay(&url).await.unwrap();
+            publisher.connect().and_wait(CONNECT_TIMEOUT).await;
+            let at = unix_now();
+            for n in 0..=others {
+                let (id, at) = if n == 0 {
+                    ("ours", at - 60)
+                } else {
+                    ("another", at)
+                };
+                let pool = Pool::create(&secret(n), id, 0.001, 3, now() + 3600, &url, 2.5).unwrap();
+                let event = EventBuilder::new(Kind::Custom(KIND_POOL), pool.announcement())
+                    .custom_created_at(Timestamp::from_secs(at));
+                let keys = keys_from_secret(&secret(n).secret_bytes()).unwrap();
+                let event = event.finalize(&keys).unwrap();
+                publisher.send_event(&event).await.unwrap();
+            }
+            // How many are listed, and whether ours is among them.
+            let listed = async |sought: Sought| {
+                let (since, wait) = (at - 3600, Duration::from_secs(3));
+                let listed = list_pools(&url, &Outbound::Direct, since, wait, false, &sought)
+                    .await
+                    .unwrap();
+                (listed.len(), listed.iter().any(|pool| pool.id == "ours"))
+            };
+            assert_eq!(listed(Sought::All).await, (others, false));
+            let found = listed(Sought::named("ours")).await;
+            assert_eq!(found, (usize::from(by_id), by_id));
+            let key = keys_from_secret(&secret(0).secret_bytes()).unwrap();
+            let key = key.public_key().to_hex();
+            for key in [key.to_uppercase(), key] {
+                assert_eq!(listed(Sought::named(&key)).await, (1, true));
+            }
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1560,6 +1661,7 @@ mod tests {
             since,
             Duration::from_secs(2),
             false,
+            &Sought::All,
         )
         .await
         .unwrap();
@@ -4116,13 +4218,15 @@ mod tests {
                 &Outbound::Direct,
                 since,
                 Duration::from_secs(2),
-                false
+                false,
+                &Sought::All
             )
             .await
             .unwrap()
             .is_empty()
         );
-        let listed = list_pools(&url, &Outbound::Direct, since, Duration::from_secs(2), true)
+        let wait = Duration::from_secs(2);
+        let listed = list_pools(&url, &Outbound::Direct, since, wait, true, &Sought::All)
             .await
             .unwrap();
         assert_eq!(listed.len(), 1);

@@ -64,6 +64,7 @@ if [ "$TLS" = 1 ]; then
 fi
 
 here=$(cd "$(dirname "$0")" && pwd)
+. "$here/../download.sh"
 tree=$(cd "$here/../.." && pwd)
 [ -f "$tree/crates/vortex-ng-node/tests/jmng_interop.rs" ] || { echo "run from a vortex-ng checkout" >&2; exit 97; }
 work=$(mktemp -d)
@@ -80,7 +81,7 @@ cleanup() {
 trap cleanup EXIT
 show() { echo "-- $1 (last $2 lines)"; tail -n "$2" "$1" 2>/dev/null | cut -c1-400 || true; }
 fetch() {  # url, sha256, destination
-  curl -fsSL -o "$3" "$1"
+  download "$1" "$3"
   echo "$2  $3" | sha256sum -c - >/dev/null || { echo "$1: SHA256 differs from the pin" >&2; exit 98; }
 }
 

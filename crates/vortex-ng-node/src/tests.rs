@@ -1787,6 +1787,109 @@ async fn a_line_of_several_commands_gets_one_answer() {
     assert_eq!(answers, [one("a"), one("b"), one("c")]);
 }
 
+/// The maker has its channel keep a taker's connection once the taker's `!auth` has shown a coin, and again when its
+/// `!tx` is signed: the connection that line came on. A `!fill`, which costs nothing, does not do it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_taker_that_has_shown_a_coin_keeps_its_connection() {
+    use vortex_ng_channel::set::ChannelSet;
+    use vortex_ng_channel::testing::{MockRoute, Sent, mock_channel};
+    use vortex_ng_core::nick::NickIdentity;
+
+    let mut utxos = HashMap::new();
+    let wallet = funded(Pit::Sw0, "keep-maker", 500_000, None, 61, &mut utxos);
+    let mut taker_wallet = funded(Pit::Sw0, "keep-taker", 600_000, None, 62, &mut utxos);
+    let chain = SharedChain(Arc::new(utxos));
+    let until = Instant::now() + Duration::from_secs(60);
+    let (taker_nick, maker_nick) = (NickIdentity::generate(), NickIdentity::generate());
+    let (mut channel, on_taker) = mock_channel(taker_nick.nick(), true);
+    let (served, on_maker) = mock_channel(maker_nick.nick(), true);
+    let maker_chain = chain.clone();
+    let serving = tokio::spawn(async move {
+        let offer = Offer::parse("sw0absoffer", "0 10000 10000000 100 500").unwrap();
+        let mut maker = Maker::new(MakerConfig::new(vec![offer]), wallet).unwrap();
+        let mut set = ChannelSet::new(vec![Box::new(served)]).unwrap();
+        run_maker(&mut maker, &mut set, &maker_chain, "regtest", until).await
+    });
+    // Each line gets to the other side by a route named after its command.
+    let maker_log = on_maker.clone();
+    let carrying = tokio::spawn(async move {
+        let ways = [
+            (&on_taker, &taker_nick, &on_maker),
+            (&on_maker, &maker_nick, &on_taker),
+        ];
+        let mut carried = [0, 0];
+        loop {
+            for ((from, who, to), carried) in ways.iter().zip(&mut carried) {
+                for sent in from.sent().split_off(*carried) {
+                    *carried += 1;
+                    match sent {
+                        Sent::Private {
+                            to: nick,
+                            command,
+                            body,
+                            ..
+                        } => to.deliver_private(who, &nick, &command, &body, &command),
+                        Sent::AskOrderbook => to.deliver(Incoming::Public {
+                            nick: who.nick().to_string(),
+                            commands: vec![Command::Orderbook],
+                            route: MockRoute("orderbook".into()),
+                        }),
+                        _ => {}
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+
+    let utxo = taker_wallet.utxos(0).unwrap().remove(0);
+    let podle = podle_for(&taker_wallet, 0, &utxo, 0).unwrap();
+    let cfg = TakerConfig {
+        pit: Pit::Sw0,
+        makers: 1,
+        bondless_require_zero_fee: false,
+        ..pit_config()
+    };
+    let cj = taker_wallet
+        .next_receive_address(1)
+        .unwrap()
+        .script_pubkey();
+    let change = taker_wallet.next_change_address(0).unwrap().script_pubkey();
+    let mut taker = Taker::new(
+        cfg.clone(),
+        0,
+        vec![(utxo.outpoint, utxo.txout.clone())],
+        podle,
+        cj,
+        change,
+    )
+    .unwrap();
+    let gather = Duration::from_secs(1);
+    let tx = run_taker(
+        &mut taker,
+        &taker_wallet,
+        &mut channel,
+        &chain,
+        &cfg,
+        gather,
+        until,
+    )
+    .await
+    .unwrap();
+    assert_eq!(tx.input.len(), 2);
+    let kept: Vec<String> = maker_log
+        .sent()
+        .into_iter()
+        .filter_map(|sent| match sent {
+            Sent::Keep(route) => Some(route.0),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(kept, ["auth", "tx"]);
+    carrying.abort();
+    serving.abort();
+}
+
 #[test]
 fn past_the_cap_a_channel_keeps_a_sample_of_who_answered() {
     let mut book: ChannelAnswers<u8> = ChannelAnswers::new();

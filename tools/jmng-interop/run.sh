@@ -131,7 +131,9 @@ echo "vortex-ng $VORTEX_NG_COMMIT built"
 
 # Bitcoin Core on regtest, loopback only, with a wallet (joinmarket-ng's descriptor_wallet backend needs it).
 tarball="bitcoin-${CORE_VERSION}-x86_64-linux-gnu.tar.gz"
-curl -fsSL -o "$work/$tarball" "https://bitcoincore.org/bin/bitcoin-core-${CORE_VERSION}/${tarball}"
+# As tools/download.sh does it, which is not there when this directory is copied alone.
+curl -fsSL --proto '=https' --retry 5 --retry-all-errors --connect-timeout 20 --speed-limit 10000 --speed-time 30 \
+  -o "$work/$tarball" "https://bitcoincore.org/bin/bitcoin-core-${CORE_VERSION}/${tarball}"
 echo "${CORE_SHA256}  ${work}/${tarball}" | sha256sum -c - >/dev/null
 tar -xzf "$work/$tarball" -C "$work"
 bin=$(dirname "$(find "$work/bitcoin-${CORE_VERSION}" -type f -name bitcoind | head -1)")

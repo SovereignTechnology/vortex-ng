@@ -22,4 +22,5 @@ serde_json = { workspace = true }
 test-util = []
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 vortex-ng-channel = { workspace = true, features = ["test-util"] }
