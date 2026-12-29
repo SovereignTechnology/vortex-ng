@@ -342,7 +342,8 @@ impl Claims {
 
     /// Write down that the key at `index` of that chain of `pit` signs in the recovery round of a pool. It has to be
     /// on disk before the signature leaves. Returns whether it is the first time: a key that has signed in one must
-    /// not do so in another.
+    /// not do so in another. A place that no key of the wallet has is refused: with such a line the file could not be
+    /// read again.
     pub fn signs_in_ring(
         &self,
         pit: Pit,
@@ -350,6 +351,11 @@ impl Claims {
         internal: bool,
         index: u32,
     ) -> Result<bool, String> {
+        if mixdepth >= MIXDEPTHS || index > MAX_INDEX {
+            return Err(format!(
+                "the wallet has no key {index} in mixdepth {mixdepth}"
+            ));
+        }
         let key = ((pit.prefix().to_string(), mixdepth, internal), index);
         self.with_lock(true, |state, _| {
             let first = state.ring.insert(key);
@@ -690,6 +696,14 @@ mod tests {
             file,
             "address sw0 1 receive 0\nring sw0 1 receive 7\nring sw0 1 change 7\n"
         );
+        // The last key there is can be written down and read again. One past it, or past the last mixdepth, is not.
+        for (mixdepth, index) in [(MIXDEPTHS, 0), (0, MAX_INDEX + 1)] {
+            let refused = one.signs_in_ring(Pit::Sw0, mixdepth, false, index);
+            assert!(refused.unwrap_err().contains("has no key"));
+        }
+        let last = MIXDEPTHS - 1;
+        assert_eq!(one.signs_in_ring(Pit::Sw0, last, true, MAX_INDEX), Ok(true));
+        assert_eq!(signed(last, Pit::Sw0), HashSet::from([(true, MAX_INDEX)]));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

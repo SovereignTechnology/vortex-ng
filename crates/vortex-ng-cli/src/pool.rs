@@ -1734,11 +1734,15 @@ mod tests {
         assert!(why.contains("3 of that size") && why.contains("1 of that size"));
     }
 
+    /// The seed of the words of BIP 39's first test vector.
+    fn vector_seed() -> Seed {
+        let words = format!("{}about", "abandon ".repeat(11));
+        Seed::from_mnemonic(&words, "", Network::Regtest).unwrap()
+    }
+
     /// A wallet with a coin of each of `values` in mixdepth 0, all at its first address.
     fn one_address(values: &[u64]) -> PitWallet {
-        let words = format!("{}about", "abandon ".repeat(11));
-        let seed = Seed::from_mnemonic(&words, "", Network::Regtest).unwrap();
-        let mut wallet = PitWallet::new(&seed, Pit::Sw0).unwrap();
+        let mut wallet = PitWallet::new(&vector_seed(), Pit::Sw0).unwrap();
         let script = wallet.next_receive_address(0).unwrap().script_pubkey();
         let output = values.iter().map(|value| TxOut {
             value: Amount::from_sat(*value),
@@ -1842,9 +1846,7 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("wallet.json");
         let claims = Claims::open(&path).unwrap();
-        let words = format!("{}about", "abandon ".repeat(11));
-        let seed = Seed::from_mnemonic(&words, "", Network::Regtest).unwrap();
-        let mut wallet = PitWallet::new(&seed, Pit::Sw0).unwrap();
+        let mut wallet = PitWallet::new(&vector_seed(), Pit::Sw0).unwrap();
         let address = recovery_address(&claims, &mut wallet, 4, (true, 9)).unwrap();
         assert_eq!(address, wallet.peek_address(0, false, 0).unwrap());
         let signed = claims.signed_in_ring(Pit::Sw0, 4).unwrap();
