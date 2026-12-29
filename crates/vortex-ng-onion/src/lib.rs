@@ -690,7 +690,10 @@ async fn session(
         }
     };
     let (out_tx, mut out_rx) = mpsc::channel::<String>(OUTBOX);
-    if let Ok(mut slot) = shared.writers[index].lock() {
+    // A channel that stops says so first, then takes the writers away: one put here later would keep the stream open.
+    if let Ok(mut slot) = shared.writers[index].lock()
+        && !shared.stop.load(Ordering::SeqCst)
+    {
         *slot = Some(out_tx.clone());
     }
     if let Some(ready) = ready.take() {
@@ -754,7 +757,8 @@ async fn supervise(shared: Arc<Shared>, index: usize, ready: mpsc::Sender<Result
 impl OnionChannel {
     /// Connect `identity`'s nick to the directories in `config`, through its own way out from `outbound`.
     /// Returns once one directory has accepted it (the others keep trying in the background), or fails when
-    /// none has within `config.timeout` for each way a tunnel has to it.
+    /// none has within `config.timeout` for each way a tunnel has to it. A tunnel may take a few seconds more to end
+    /// ([`Tunnel::finish`]).
     pub async fn connect(
         identity: NickIdentity,
         config: OnionConfig,
