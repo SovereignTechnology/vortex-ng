@@ -8,6 +8,7 @@
 
 pub mod bond;
 pub mod command;
+pub mod host;
 pub mod line;
 pub mod lnclose;
 pub mod nacl;
