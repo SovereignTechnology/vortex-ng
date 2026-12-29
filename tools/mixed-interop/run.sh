@@ -48,6 +48,7 @@ JMNG_MAKER_MNEMONIC="avoid whisper mesh corn already blur sudden fine planet chi
 JMNG_TAKER_MNEMONIC="burden notable love elephant orbit couch message galaxy elevator exile drop toilet"
 
 here=$(cd "$(dirname "$0")" && pwd)
+. "$here/../download.sh"
 tree=$(cd "$here/../.." && pwd)
 [ -f "$tree/crates/vortex-ng-node/tests/jmng_interop.rs" ] || { echo "run from a vortex-ng checkout" >&2; exit 97; }
 ref_tools=$tree/tools/ref-interop
@@ -66,7 +67,7 @@ cleanup() {
 trap cleanup EXIT
 show() { echo "-- $1 (last $2 lines)"; tail -n "$2" "$1" 2>/dev/null | cut -c1-400 || true; }
 fetch() {  # url, sha256, destination
-  curl -fsSL -o "$3" "$1"
+  download "$1" "$3"
   echo "$2  $3" | sha256sum -c - >/dev/null || { echo "$1: SHA256 differs from the pin" >&2; exit 98; }
 }
 wait_for_line() {  # file, pattern, seconds: whether the pattern appeared in time
