@@ -216,6 +216,9 @@ pub struct OnionConfig {
 /// What [`Tunnel::open`] returns.
 pub type TunnelFuture<'a> = Pin<Box<dyn Future<Output = Result<BoxedStream, String>> + Send + 'a>>;
 
+/// What [`Tunnel::finish`] returns.
+pub type TunnelEnd<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+
 /// Another way to a directory than a connection of our own: a stream that carries the onion channel's lines
 /// unchanged, both ways, as a connection would.
 pub trait Tunnel: Send + Sync + std::fmt::Debug + 'static {
@@ -235,8 +238,17 @@ pub trait Tunnel: Send + Sync + std::fmt::Debug + 'static {
     fn routes(&self, _directory: &Directory) -> usize {
         1
     }
+
+    /// Wait until nothing is left to do for the streams opened so far. A channel that stops, or reaches no directory
+    /// when it starts, drops its streams and waits for this a few seconds: the tunnel may have to tell its other end,
+    /// and the program may end right after.
+    fn finish(&self) -> TunnelEnd<'_> {
+        Box::pin(std::future::ready(()))
+    }
 }
 
+/// How long a channel that stops, or reaches no directory when it starts, waits for its tunnel ([`Tunnel::finish`]).
+const TUNNEL_END: Duration = Duration::from_secs(5);
 /// Most tries one attempt to reach a directory makes through a tunnel, however many ways it has.
 const MAX_ROUTES: usize = 16;
 /// How often an unlinked line waiting for room looks again.
@@ -678,7 +690,10 @@ async fn session(
         }
     };
     let (out_tx, mut out_rx) = mpsc::channel::<String>(OUTBOX);
-    if let Ok(mut slot) = shared.writers[index].lock() {
+    // A channel that stops says so first, then takes the writers away: one put here later would keep the stream open.
+    if let Ok(mut slot) = shared.writers[index].lock()
+        && !shared.stop.load(Ordering::SeqCst)
+    {
         *slot = Some(out_tx.clone());
     }
     if let Some(ready) = ready.take() {
@@ -742,7 +757,8 @@ async fn supervise(shared: Arc<Shared>, index: usize, ready: mpsc::Sender<Result
 impl OnionChannel {
     /// Connect `identity`'s nick to the directories in `config`, through its own way out from `outbound`.
     /// Returns once one directory has accepted it (the others keep trying in the background), or fails when
-    /// none has within `config.timeout` for each way a tunnel has to it.
+    /// none has within `config.timeout` for each way a tunnel has to it. A tunnel may take a few seconds more to end
+    /// ([`Tunnel::finish`]).
     pub async fn connect(
         identity: NickIdentity,
         config: OnionConfig,
@@ -836,21 +852,21 @@ impl OnionChannel {
         };
         let deadline = tokio::time::Instant::now() + timeout + Duration::from_secs(1);
         let mut failures = Vec::new();
-        loop {
+        let why = loop {
             match tokio::time::timeout_at(deadline, ready_rx.recv()).await {
                 Ok(Some(Ok(()))) => return Ok(channel),
                 Ok(Some(Err(e))) => {
                     failures.push(e);
                     if failures.len() == count {
-                        return Err(transport(format!(
-                            "no directory accepted us: {}",
-                            failures.join("; ")
-                        )));
+                        break format!("no directory accepted us: {}", failures.join("; "));
                     }
                 }
-                Ok(None) | Err(_) => return Err(transport("no directory answered in time")),
+                Ok(None) | Err(_) => break "no directory answered in time".to_string(),
             }
-        }
+        };
+        // The tunnel may still have to tell its other end, and the program may end right after.
+        channel.shutdown().await;
+        Err(transport(why))
     }
 
     /// Send one line to directory `index`.
@@ -1267,10 +1283,12 @@ impl Channel for OnionChannel {
 
     async fn shutdown(&self) {
         self.shared.halt();
-        if let Ok(mut tasks) = self.tasks.lock() {
-            for task in tasks.drain(..) {
-                task.abort();
-            }
+        let tasks: Vec<JoinHandle<()>> = match self.tasks.lock() {
+            Ok(mut tasks) => tasks.drain(..).collect(),
+            Err(_) => Vec::new(),
+        };
+        for task in &tasks {
+            task.abort();
         }
         for slot in &self.shared.writers {
             if let Ok(mut writer) = slot.lock() {
@@ -1278,6 +1296,16 @@ impl Channel for OnionChannel {
             }
         }
         self.shared.close_links();
+        if let Some(tunnel) = &self.shared.config.tunnel {
+            // An aborted task goes on until it next waits for something, and can open one more stream before that.
+            let end = async {
+                for task in tasks {
+                    let _ = task.await;
+                }
+                tunnel.finish().await;
+            };
+            let _ = tokio::time::timeout(TUNNEL_END, end).await;
+        }
     }
 }
 

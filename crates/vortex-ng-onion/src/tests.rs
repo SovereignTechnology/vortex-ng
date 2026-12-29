@@ -1,5 +1,8 @@
 //! The onion channel against directory nodes in memory.
 
+use std::task::{Context, Poll};
+
+use tokio::io::{AsyncRead, ReadBuf};
 use vortex_ng_core::bitcoin::secp256k1::Secp256k1;
 use vortex_ng_core::line::sign_line;
 use vortex_ng_core::protocol::NOSTR_HOSTID;
@@ -224,7 +227,8 @@ async fn an_unlinked_line_comes_from_a_stranger() {
 }
 
 /// A tunnel to loopback directories whose task, once both ends are done, waits for `release` before it ends and
-/// closes the channel's stream, as a bridge session's task does while it still carries a line to the relays.
+/// closes the channel's stream, as a bridge session's task does while it still carries a line to the relays. It has
+/// finished once it is released, too.
 #[derive(Debug)]
 struct Stalling {
     release: tokio::sync::watch::Receiver<bool>,
@@ -261,6 +265,223 @@ impl Tunnel for Stalling {
             Ok(stream)
         })
     }
+
+    fn finish(&self) -> TunnelEnd<'_> {
+        let mut release = self.release.clone();
+        Box::pin(async move {
+            let _ = release.wait_for(|go| *go).await;
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_channel_that_stops_or_does_not_start_waits_for_its_tunnel_but_not_for_ever() {
+    let directory = TestDirectory::start("regtest", None).await;
+    for (starts, finishes) in [(true, true), (true, false), (false, true), (false, false)] {
+        let (release, stalled) = tokio::sync::watch::channel(false);
+        let mut cfg = config(&[&directory], "regtest");
+        cfg.tunnel = Some(Arc::new(Stalling { release: stalled }));
+        if !starts {
+            // Nobody listens there.
+            cfg.directories[0].port = 1;
+        }
+        let connect = OnionChannel::connect(NickIdentity::generate(), cfg, &Outbound::Direct);
+        let released = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if finishes {
+                release.send(true).unwrap();
+            }
+        };
+        let started = if starts {
+            let maker = connect.await.unwrap();
+            let started = Instant::now();
+            tokio::join!(maker.shutdown(), released);
+            started
+        } else {
+            let started = Instant::now();
+            let (connected, ()) = tokio::join!(connect, released);
+            assert!(connected.is_err());
+            started
+        };
+        let (least, most) = if finishes { (1, 4) } else { (5, 9) };
+        let took = started.elapsed();
+        assert!(took >= Duration::from_secs(least), "{took:?}");
+        assert!(took < Duration::from_secs(most), "{took:?}");
+    }
+}
+
+/// Something that a task does in one go, with no point at which it could be stopped, once `go` is set.
+#[derive(Debug, Default)]
+struct InOneGo {
+    /// The task has come to it.
+    opening: AtomicBool,
+    go: AtomicBool,
+    /// What a tunnel has open because of it, and whether that has come to its end.
+    running: tokio::sync::watch::Sender<usize>,
+    told: AtomicBool,
+}
+
+impl InOneGo {
+    fn hold(&self) {
+        self.opening.store(true, Ordering::SeqCst);
+        for _ in 0..1_000 {
+            if self.go.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn end(&self) {
+        self.told.store(true, Ordering::SeqCst);
+        self.running.send_modify(|n| *n -= 1);
+    }
+
+    /// The task has come to it.
+    async fn reached(&self) {
+        while !self.opening.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// `go`, a little later.
+    async fn goes(&self) {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        self.go.store(true, Ordering::SeqCst);
+    }
+}
+
+/// A stream that holds its reader up when the first bytes come, and that is running until it is dropped.
+struct Held {
+    conn: tokio::net::TcpStream,
+    state: Arc<InOneGo>,
+}
+
+impl AsyncRead for Held {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let read = Pin::new(&mut self.conn).poll_read(cx, buf);
+        if read.is_ready() {
+            self.state.hold();
+        }
+        read
+    }
+}
+
+impl AsyncWrite for Held {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.conn).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.conn).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.conn).poll_shutdown(cx)
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.state.end();
+    }
+}
+
+/// A tunnel that opens a stream to port 1 in one go: its task then has something to tell the other end. A stream to
+/// port `held` is a [`Held`] one.
+#[derive(Debug)]
+struct Late {
+    state: Arc<InOneGo>,
+    held: u16,
+}
+
+impl Tunnel for Late {
+    fn open<'a>(
+        &'a self,
+        directory: &'a Directory,
+        _identity: &'a NickIdentity,
+        _network: &'a str,
+        _route: usize,
+    ) -> TunnelFuture<'a> {
+        Box::pin(async move {
+            let state = Arc::clone(&self.state);
+            if directory.port != 1 {
+                let conn =
+                    tokio::net::TcpStream::connect((directory.host.as_str(), directory.port))
+                        .await
+                        .map_err(|e| e.to_string())?;
+                let stream: BoxedStream = if directory.port == self.held {
+                    state.running.send_modify(|n| *n += 1);
+                    Box::new(Held { conn, state })
+                } else {
+                    Box::new(conn)
+                };
+                return Ok(stream);
+            }
+            state.hold();
+            state.running.send_modify(|n| *n += 1);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                state.end();
+            });
+            Err("nobody is there".into())
+        })
+    }
+
+    fn finish(&self) -> TunnelEnd<'_> {
+        let mut running = self.state.running.subscribe();
+        Box::pin(async move {
+            let _ = running.wait_for(|n| *n == 0).await;
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_stream_that_opens_while_the_channel_stops_is_waited_for_too() {
+    let directory = TestDirectory::start("regtest", None).await;
+    let mut cfg = config(&[&directory, &directory], "regtest");
+    cfg.directories[1].port = 1;
+    let state = Arc::new(InOneGo::default());
+    cfg.tunnel = Some(Arc::new(Late {
+        state: Arc::clone(&state),
+        held: 0,
+    }));
+    let maker = OnionChannel::connect(NickIdentity::generate(), cfg, &Outbound::Direct)
+        .await
+        .unwrap();
+    state.reached().await;
+    tokio::join!(maker.shutdown(), state.goes());
+    assert!(state.told.load(Ordering::SeqCst));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_directory_that_accepts_us_while_the_channel_stops_keeps_no_stream_open() {
+    let first = TestDirectory::start("regtest", None).await;
+    let second = TestDirectory::start("regtest", None).await;
+    let mut cfg = config(&[&first, &second], "regtest");
+    let state = Arc::new(InOneGo::default());
+    cfg.tunnel = Some(Arc::new(Late {
+        state: Arc::clone(&state),
+        held: second.directory().port,
+    }));
+    let maker = OnionChannel::connect(NickIdentity::generate(), cfg, &Outbound::Direct)
+        .await
+        .unwrap();
+    // The second directory has answered, and we are about to read it.
+    state.reached().await;
+    let started = Instant::now();
+    tokio::join!(maker.shutdown(), state.goes());
+    let took = started.elapsed();
+    assert!(state.told.load(Ordering::SeqCst), "the stream is open");
+    assert!(took < Duration::from_secs(4), "{took:?}");
 }
 
 #[tokio::test]

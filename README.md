@@ -194,7 +194,7 @@ made in `--key-file` the first time, readable by its owner only, and kept there.
 work (default 24); vortex-ng's clients do up to 28 and leave out a bridge that asks for more. A bridge started
 again does not answer the `open`s its relays held for it when it subscribed, since it cannot tell which it
 answered before it stopped: a client whose `open` went out while the bridge was down gets no answer, and that
-try fails (vortex-ng's clients go on to their next bridge, if they have one, and a later attempt sends a fresh
+try fails after about 90 seconds (vortex-ng's clients go on to their next bridge; a later attempt sends a new
 `open`). For its first ten minutes it counts on each relay saying when it has sent all it held (EOSE, as relays
 do): it takes no `open` from one that does not until then (an open session's frames still come through), and none
 at all if its relays held more than 100,000 `open`s its terms admit (each counted once, however many wraps carry
@@ -222,13 +222,14 @@ writes whatever is put in that file later: with the bridge stopped, restore a co
 you can read and write, in the same directory, and rename it over the log (never copy over the log in place); or
 start a new tokens file.
 Only a session that opens costs one: a token's session is held while the bridge reaches the directory, given back
-if it cannot, and given back again (a `refund` line in the log) if every relay refused the bridge's `opened`. It
-stays spent if the bridge does not learn whether `opened` got out (the relays did not answer in time), or stops
-between writing the spend and sending `opened`, or stops while a refund it owes is not written yet (a log that
-did not take it then is written to at the next look that finds it fit): a crash costs at most the sessions opening
-at that moment and the refunds still owed, and the restarted bridge does not answer those `open`s again. A refusal
-costs nothing, though a token gets no answer past sixteen `open`s in a ten-minute window that starts with its
-first, and a token the bridge did not issue or that is spent gets no answer.
+if it cannot or the client gives up meanwhile, and given back again (a `refund` line in the log) if every relay
+refused the bridge's `opened` or stayed away. It stays spent if the bridge does not learn whether `opened` got out
+(a relay did not answer in time, or its connection went before it did), or stops between writing the spend and
+sending `opened`, or stops while a refund it owes is not written yet (a log that did not take it then is written
+to at the next look that finds it fit): a crash costs at most the sessions opening at that moment and the
+refunds still owed, and the restarted bridge does not answer those `open`s again. A refusal costs nothing,
+though a token gets no answer past sixteen `open`s in a ten-minute window that starts with its first, and a
+token the bridge did not issue or that is spent gets no answer.
 
 A maker's single nick, and the nick key its private lines carry, link its presence on all its channels, as in
 JoinMarket. A taker's nicks differ per channel, so they cannot be linked from one round to the next; within
