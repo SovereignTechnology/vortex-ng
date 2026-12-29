@@ -691,10 +691,19 @@ impl PoolClient {
         self.poster.relay.as_str()
     }
 
-    /// Subscribe to pool announcements made since `since`.
-    pub async fn subscribe_pools(&self, since: u64) -> Result<Subscription, ChannelError> {
+    /// Subscribe to pool announcements made since `since`: to those of the pool key `of`, or to everybody's. A relay
+    /// returns only so many events at once.
+    pub async fn subscribe_pools(
+        &self,
+        since: u64,
+        of: Option<PublicKey>,
+    ) -> Result<Subscription, ChannelError> {
         let filter = Filter::new().kind(Kind::Custom(KIND_POOL));
         let filter = filter.since(Timestamp::from_secs(since));
+        let filter = match of {
+            Some(key) => filter.author(key),
+            None => filter,
+        };
         let id = SubscriptionId::generate();
         self.subscribe(id, [filter], LISTING_PATIENCE).await
     }
@@ -1530,7 +1539,7 @@ mod tests {
 
         // A joiner with a fresh key finds the pool and asks to join.
         let mut joiner = connect(Keys::generate(), &url).await;
-        joiner.subscribe_pools(since).await.unwrap();
+        joiner.subscribe_pools(since, None).await.unwrap();
         joiner.subscribe_direct().await.unwrap();
         let Some(PoolIncoming::Announcement {
             author, content, ..

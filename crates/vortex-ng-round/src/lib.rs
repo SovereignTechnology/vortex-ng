@@ -33,6 +33,7 @@ use vortex_ng_chain::{Auth, CoreRpc};
 use vortex_ng_channel::set::ChannelSet;
 use vortex_ng_core::bitcoin::address::NetworkUnchecked;
 use vortex_ng_core::bitcoin::{Address, Network, OutPoint, Transaction};
+use vortex_ng_core::host::plain;
 use vortex_ng_core::offer::Pit;
 use vortex_ng_ln::funding::{ChannelKind, OpenRequest};
 use vortex_ng_ln::lnd::Lnd;
@@ -273,9 +274,10 @@ pub trait Host: Sync {
     }
 }
 
-/// Print a line on standard error, whether or not anybody can read it there: `eprintln!` panics when nobody can.
+/// Print a line on standard error, without control characters: it can carry the words of a server. And whether or not
+/// anybody can read it there: `eprintln!` panics when nobody can.
 pub fn warn(line: Arguments<'_>) {
-    let _ = writeln!(std::io::stderr(), "vortex-ng: {line}");
+    let _ = writeln!(std::io::stderr(), "vortex-ng: {}", plain(&line.to_string()));
 }
 
 #[cfg(test)]

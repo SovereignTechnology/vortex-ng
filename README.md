@@ -194,7 +194,7 @@ made in `--key-file` the first time, readable by its owner only, and kept there.
 work (default 24); vortex-ng's clients do up to 28 and leave out a bridge that asks for more. A bridge started
 again does not answer the `open`s its relays held for it when it subscribed, since it cannot tell which it
 answered before it stopped: a client whose `open` went out while the bridge was down gets no answer, and that
-try fails (vortex-ng's clients go on to their next bridge, if they have one, and a later attempt sends a fresh
+try fails after about 90 seconds (vortex-ng's clients go on to their next bridge; a later attempt sends a new
 `open`). For its first ten minutes it counts on each relay saying when it has sent all it held (EOSE, as relays
 do): it takes no `open` from one that does not until then (an open session's frames still come through), and none
 at all if its relays held more than 100,000 `open`s its terms admit (each counted once, however many wraps carry
@@ -222,13 +222,14 @@ writes whatever is put in that file later: with the bridge stopped, restore a co
 you can read and write, in the same directory, and rename it over the log (never copy over the log in place); or
 start a new tokens file.
 Only a session that opens costs one: a token's session is held while the bridge reaches the directory, given back
-if it cannot, and given back again (a `refund` line in the log) if every relay refused the bridge's `opened`. It
-stays spent if the bridge does not learn whether `opened` got out (the relays did not answer in time), or stops
-between writing the spend and sending `opened`, or stops while a refund it owes is not written yet (a log that
-did not take it then is written to at the next look that finds it fit): a crash costs at most the sessions opening
-at that moment and the refunds still owed, and the restarted bridge does not answer those `open`s again. A refusal
-costs nothing, though a token gets no answer past sixteen `open`s in a ten-minute window that starts with its
-first, and a token the bridge did not issue or that is spent gets no answer.
+if it cannot or the client gives up meanwhile, and given back again (a `refund` line in the log) if every relay
+refused the bridge's `opened` or stayed away. It stays spent if the bridge does not learn whether `opened` got out
+(a relay did not answer in time, or its connection went before it did), or stops between writing the spend and
+sending `opened`, or stops while a refund it owes is not written yet (a log that did not take it then is written
+to at the next look that finds it fit): a crash costs at most the sessions opening at that moment and the
+refunds still owed, and the restarted bridge does not answer those `open`s again. A refusal costs nothing,
+though a token gets no answer past sixteen `open`s in a ten-minute window that starts with its first, and a
+token the bridge did not issue or that is spent gets no answer.
 
 A maker's single nick, and the nick key its private lines carry, link its presence on all its channels, as in
 JoinMarket. A taker's nicks differ per channel, so they cannot be linked from one round to the next; within
@@ -237,7 +238,8 @@ one round the makers can link them, since every one of them sees the round's com
 `node` is `--rpc-url http://<host>:<port>` with `--rpc-cookie-file <file>` (or `--rpc-user <name>` and
 `--rpc-password-file <file>`): a Bitcoin Core compatible node on the wallet's network. It is asked over plain HTTP
 only, and its login does not go into the URL. A proxy in front of it has to say how long each answer is, to leave the
-connection open after it, and to pass every call on that connection to the same node.
+connection open after it, and to pass every call on that connection to the same node. An onion address is refused, here
+and for LND, because its name would go to the system's DNS: give the local end of a tunnel to it.
 
 - The wallet file holds the seed words encrypted under a password (Argon2id, AES-256-GCM-SIV; the format is
   in `crates/vortex-ng-wallet/src/file.rs`). It is created with mode 0600 and never overwritten.
@@ -363,38 +365,39 @@ connection open after it, and to pass every call on that connection to the same 
 - `orderbook` lists what the makers answer, with the channel each answered on, and verifies their fidelity
   bonds when given a node.
 - `pools` lists the open joinstr pools on the relays named (ADR 0006): reached over Tor, without an aut-ct
-  requirement. `pool join --pool <id>` joins one with a confirmed `sw0` coin of the wallet's `--mixdepth` (0 by
-  default) worth the pool's denomination plus 500 to 5000 sat; `pool create --denomination <sats> --peers <n>`
-  announces a pool on the first relay named, hosts it and joins it the same way. The output, the denomination
-  less a share of the mining fee, goes to the next mixdepth; nobody is paid, and there is no change, so the coin
-  must be the right size first (`coinjoin --amount <sats>` leaves one in the next mixdepth). The node must have
-  caught up with the network, because it decides which of the other peers' coins count. When inputs are still
-  missing 30 minutes after the last output, or when the pool closes, the peers who are left can finish without
-  the others, if all of them answer: your output is then at another new address. Relays see when somebody writes
-  to a pool's key; every peer holds the pool's key and can read every pool message; a pool without aut-ct has no
-  defence against one party taking many places. Whoever runs the pool's relay can join the pool too. So each
-  message goes out over a Tor circuit of its own, and the relay cannot tell by the connection that an output and
-  an input come from the same peer. With `--direct` it can: both come from your address. Over Tor, too, it
-  learns something by timing. It can tell one program's messages from another's, which is enough when nobody
-  else in the pool uses vortex-ng. And it can keep the others' inputs from you, until those who are left are you
-  and its own places (ADR 0006). A pool that closes more than a day from now is not listed yet: your coin
-  would be held until then. One that was announced more than a week before its last day is not listed at all.
+  requirement. `pool join --pool <id|key>` joins one (by its key it is found however many others a relay has)
+  with a confirmed `sw0` coin of the wallet's `--mixdepth` (0 by default) worth the pool's denomination plus 500
+  to 5000 sat; `pool create --denomination <sats> --peers <n>` announces a pool on the first relay named, hosts
+  it and joins it the same way. The output, the denomination less a share of the mining fee, goes to the next
+  mixdepth; nobody is paid, and there is no change, so the coin must be the right size first (`coinjoin --amount
+  <sats>` leaves one in the next mixdepth). The node must have caught up with the network, because it decides
+  which of the other peers' coins count. When inputs are still missing 30 minutes after the last output, or when
+  the pool closes, the peers who are left can finish without the others, if all of them answer: your output is
+  then at another new address. Relays see when somebody writes to a pool's key; every peer holds the pool's key
+  and can read every pool message; a pool without aut-ct has no defence against one party taking many places.
+  Whoever runs the pool's relay can join the pool too. So each message goes out over a Tor circuit of its own,
+  and the relay cannot tell by the connection that an output and an input come from the same peer. With
+  `--direct` it can: both come from your address. Over Tor, too, it learns something by timing. It can tell one
+  program's messages from another's, which is enough when nobody else in the pool uses vortex-ng. And it can
+  keep the others' inputs from you, until those who are left are you and its own places (ADR 0006). A pool that
+  closes more than a day from now is not listed yet: your coin would be held until then. One that was announced
+  more than a week before its last day is not listed at all.
 - `coinjoin --sweep` spends every spendable confirmed coin of the pit (`--pit`, `sw0` unless given) in the
   mixdepth, with no change output, as JoinMarket's sweep does; coins of the other pits stay where they are, and
   so does a coinbase output under 100 confirmations (consensus lets it be spent only then). The amount is what
-  is left once the chosen makers' fees and the mining fee are paid, worked out when the makers are known. `mix
-  --rounds <n>` does `<n>` sweeps in a row, mixdepth to mixdepth, each (the first included) waiting for the
-  five confirmations makers ask of a commitment, and the later ones a random gap (`--gap`, minutes) too. A
-  round spends no coin shallower than that (`coinjoin --min-confirmations 5`), so a payment that reaches the
-  mixdepth during the mix stays behind until it is five deep. Each round leaves out the makers, and the
-  fidelity bonds, of the rounds before it, however long the mix runs: they are kept in `<wallet>.avoid` for a
-  week past the mix's last round, which `coinjoin --avoid-used` reads and adds to too. A maker is known by its
-  nick and its bond, so somebody who runs several makers can be met again, as can a maker without a bond once it
-  takes a new nick, and two rounds that run at once on one wallet may use the same maker. A node that goes away
-  between rounds (a restart, say) is waited for, up to a day; one that goes away during a round can end it, and
-  the mix with it. Every round spends the coin the one before it paid, and a mix whose coin something else spent
-  stops. Makers see ordinary rounds (issue #63; phase 1 of
-  bipnip's CoinJoin channel cycle).
+  is left once the chosen makers' fees and the mining fee are paid, worked out when the makers are known.
+  Without `--fee-rate` that is the node's estimate, up to 100 sat/vB: above it the command stops and wants the
+  rate. `mix --rounds <n>` does `<n>` sweeps in a row, mixdepth to mixdepth, each (the first included) waiting
+  for the five confirmations makers ask of a commitment, and the later ones a random gap (`--gap`, minutes) too.
+  A round spends no coin shallower than that (`coinjoin --min-confirmations 5`), so a payment that reaches the
+  mixdepth during the mix stays behind until it is five deep. Each round leaves out the makers, and the fidelity
+  bonds, of the rounds before it, however long the mix runs: they are kept in `<wallet>.avoid` for a week past
+  the mix's last round, which `coinjoin --avoid-used` reads and adds to too. A maker is known by its nick and
+  its bond, so somebody who runs several makers can be met again, as can a maker without a bond once it takes a
+  new nick, and two rounds that run at once on one wallet may use the same maker. A node that goes away between
+  rounds (a restart, say) is waited for, up to a day; one that goes away during a round can end it, and the mix
+  with it. Every round spends the coin the one before it paid, and a mix whose coin something else spent stops.
+  Makers see ordinary rounds (issue #63; phase 1 of bipnip's CoinJoin channel cycle).
 - The commands that spend coins share `<wallet>.claims` beside the wallet file: every coin a maker's round, a
   `coinjoin`, a pool or `vortexd` holds, until when, and the highest address index handed out on each chain,
   read and written under a file lock. A coin one of them holds is never put into another's transaction and no

@@ -28,6 +28,7 @@ mod wallet;
 
 use std::process::ExitCode;
 
+use vortex_ng_core::host::plain;
 pub(crate) use vortex_ng_round::Failure;
 
 const USAGE: &str = "\
@@ -271,11 +272,11 @@ pub fn main_with(args: impl Iterator<Item = std::ffi::OsString>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(Failure::Usage(why)) => {
-            eprintln!("vortex-ng: {why}\n\n{USAGE}");
+            eprintln!("vortex-ng: {}\n\n{USAGE}", plain(&why));
             ExitCode::from(2)
         }
         Err(Failure::Failed(why)) => {
-            eprintln!("vortex-ng: {why}");
+            eprintln!("vortex-ng: {}", plain(&why));
             ExitCode::FAILURE
         }
     }

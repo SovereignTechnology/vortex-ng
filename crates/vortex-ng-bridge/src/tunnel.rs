@@ -1,12 +1,14 @@
 //! The client's end: a [`Tunnel`] for the onion channel that reaches a directory through a bridge.
 //!
 //! Each [`Tunnel::open`] is one session: a fresh tunnel key and session id, its own path to the bridge's
-//! relays, `open` with the nick proof and the work or token the bridge asks, then `opened`. From there a task
-//! carries the onion channel's lines both ways until either end closes; the onion channel reads the end of the
-//! session as a dropped connection and opens a new one.
+//! relays, `open` with the nick proof and the work or token the bridge asks, then `opened`. A task of its own does
+//! that, and sends the bridge a `close` when the session does not come about, also when nobody waits for it any more.
+//! It then carries the onion channel's lines both ways until either end closes; the onion channel reads the end of
+//! the session as a dropped connection and opens a new one.
 
 use std::collections::{HashSet, VecDeque};
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures::{Stream, StreamExt};
@@ -14,21 +16,21 @@ use nostr::nips::nip13::SingleThreadPow;
 use nostr::prelude::{EventId, Filter, Keys, Kind, RelayUrl, Timestamp};
 use nostr_sdk::prelude::{Client, ClientNotification};
 use tokio::io::{AsyncWriteExt, BufReader, DuplexStream};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot, watch};
 use vortex_ng_channel::socks::{BoxedStream, Outbound};
 use vortex_ng_core::nick::NickIdentity;
 use vortex_ng_nostr::client::{relay_client, unix_now};
-use vortex_ng_onion::{Directory, Tunnel, TunnelFuture};
+use vortex_ng_onion::{Directory, Tunnel, TunnelEnd, TunnelFuture};
 
 use crate::admit::{OpenTerms, prove};
 use crate::announce::{Announcement, BridgeAddress, read_announcement};
 use crate::frame::{Admission, Body, Close, Frame, KIND_ANNOUNCE, pieces};
 use crate::link::{
-    Joiner, Reorder, frame_rumor, open_frame, random_hex, read_wire_line, wrap_frame,
-    write_wire_line,
+    Joiner, Reorder, Unsent, frame_rumor, offer, open_frame, random_hex, read_wire_line,
+    wrap_frame, write_wire_line,
 };
 use crate::token::Token;
-use crate::{GAP_WAIT, KEEPALIVE, MAX_SESSION};
+use crate::{CONNECT_WAIT, GAP_WAIT, KEEPALIVE, MAX_SESSION};
 use vortex_ng_onion::wire;
 
 /// The stream between the onion channel and the session task, bytes buffered each way.
@@ -38,6 +40,8 @@ const SEEN_CAP: usize = 10_000;
 /// How long a line may take to go into the onion channel before the session ends: a channel that stops reading
 /// must not hold the session past its limits.
 const WRITE_WAIT: Duration = Duration::from_secs(30);
+/// How long whoever waits for a session that did not come about waits for its `close` to be sent.
+const CLOSE_FIRST: Duration = Duration::from_secs(2);
 
 /// How a client reaches one bridge.
 #[derive(Clone, Debug)]
@@ -49,13 +53,35 @@ pub struct BridgeTunnel {
     /// The token for this bridge, if it was given one: it pays every session, and links them at the bridge.
     token: Option<Token>,
     outbound: Outbound,
+    /// How long the bridge's relays may take.
     step: Duration,
+    /// How long `opened` may take.
+    pub(crate) opened_within: Duration,
+    /// How many sessions have a task running.
+    running: Arc<watch::Sender<usize>>,
+}
+
+/// One of the sessions counted in [`BridgeTunnel::running`], until it is dropped.
+struct Counted(Arc<watch::Sender<usize>>);
+
+impl Counted {
+    fn among(running: &Arc<watch::Sender<usize>>) -> Counted {
+        running.send_modify(|n| *n += 1);
+        Counted(Arc::clone(running))
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.0.send_modify(|n| *n -= 1);
+    }
 }
 
 impl BridgeTunnel {
     /// Through the bridge that made `announcement`, on its relays, at the price it announced, reached by
     /// `outbound` (each session by a connector of its own). The bridge may ask for up to `max_pow` bits of work per
-    /// session; each answer may take up to `step`.
+    /// session. Its relays may take up to `step`, and its answer that much longer than it may take to reach the
+    /// directory ([`CONNECT_WAIT`]).
     pub fn new(
         announcement: &Announcement,
         outbound: Outbound,
@@ -70,6 +96,8 @@ impl BridgeTunnel {
             token: None,
             outbound,
             step,
+            opened_within: CONNECT_WAIT + step,
+            running: Arc::default(),
         }
     }
 
@@ -86,10 +114,21 @@ impl BridgeTunnel {
         identity: &NickIdentity,
         network: &str,
     ) -> Result<BoxedStream, String> {
-        // Nothing goes out for a bridge that asks for a token not given.
-        if self.admission == Admission::Token && self.token.is_none() {
-            return Err("the bridge asks for a token, and none was given for it".into());
-        }
+        // Nothing goes out for a bridge that asks for a token not given, or for more work than allowed.
+        let (bits, paid) = match self.admission {
+            Admission::Pow(bits) if bits <= self.max_pow => (bits, "pow"),
+            Admission::Pow(bits) => {
+                return Err(format!(
+                    "the bridge asks for {bits} bits of work, more than the {} allowed",
+                    self.max_pow
+                ));
+            }
+            Admission::Token => match &self.token {
+                Some(token) => (0, token.as_str()),
+                None => return Err("the bridge asks for a token, and none was given for it".into()),
+            },
+            Admission::None => (0, "none"),
+        };
         let location = format!("{}:{}", directory.host, directory.port);
         let tunnel = Keys::generate();
         // AUTH with the tunnel key, which the subscription names anyway.
@@ -110,98 +149,63 @@ impl BridgeTunnel {
             ])
             .await
             .map_err(|e| e.to_string())?;
-        let mut link = Link {
+        let session = random_hex(16);
+        let dated = unix_now();
+        let public = tunnel.public_key();
+        let terms = OpenTerms {
+            tunnel: &public,
+            session: &session,
+            dated,
+            bridge: &self.bridge,
+            directory: &location,
+            network,
+        };
+        let (pubkey, proof) = prove(identity, &terms);
+        let asking = Asking {
+            open: Body::Open {
+                relays: self.relays.clone(),
+                directory: location,
+                network: network.to_string(),
+                nick: identity.nick().to_string(),
+                pubkey,
+                proof,
+                admission: paid.to_string(),
+            },
+            bits,
+            dated,
+            within: self.opened_within,
+            by_token: self.admission == Admission::Token,
+        };
+        let link = Link {
             out: Out {
                 client,
+                relays: self.relays.clone(),
                 tunnel: tunnel.clone(),
                 bridge: self.bridge,
-                session: random_hex(16),
+                session: session.clone(),
                 n: 0,
             },
             inbox: Inbox {
                 notifications,
                 tunnel,
                 bridge: self.bridge,
-                session: String::new(),
+                session,
                 reorder: Reorder::new(0),
                 seen: HashSet::new(),
                 ready: VecDeque::new(),
             },
+            closed: false,
         };
-        link.inbox.session = link.out.session.clone();
-        let result = self
-            .handshake(&mut link, &location, identity, network)
-            .await;
-        match result {
-            Ok(()) => {
-                let (ours, theirs) = tokio::io::duplex(DUPLEX);
-                tokio::spawn(link.carry(theirs));
-                Ok(Box::new(ours))
-            }
-            Err(e) => {
-                link.out.client.shutdown().await;
-                Err(e)
-            }
-        }
-    }
-
-    async fn handshake(
-        &self,
-        link: &mut Link,
-        location: &str,
-        identity: &NickIdentity,
-        network: &str,
-    ) -> Result<(), String> {
-        let (bits, paid) = match self.admission {
-            Admission::Pow(bits) if bits <= self.max_pow => (bits, "pow"),
-            Admission::Pow(bits) => {
-                return Err(format!(
-                    "the bridge asks for {bits} bits of work, more than the {} allowed",
-                    self.max_pow
-                ));
-            }
-            Admission::Token => match &self.token {
-                Some(token) => (0, token.as_str()),
-                None => return Err("the bridge asks for a token, and none was given for it".into()),
-            },
-            Admission::None => (0, "none"),
-        };
-        let dated = unix_now();
-        let tunnel = link.out.tunnel.public_key();
-        let terms = OpenTerms {
-            tunnel: &tunnel,
-            session: &link.out.session,
-            dated,
-            bridge: &self.bridge,
-            directory: location,
-            network,
-        };
-        let (pubkey, proof) = prove(identity, &terms);
-        let open = Body::Open {
-            relays: self.relays.clone(),
-            directory: location.to_string(),
-            network: network.to_string(),
-            nick: identity.nick().to_string(),
-            pubkey,
-            proof,
-            admission: paid.to_string(),
-        };
-        link.out.send_dated(open, bits, dated).await?;
-        let answer = link
-            .inbox
-            .expect(self.step)
+        // In a task of its own: whoever stops waiting for this leaves the bridge a `close`.
+        let (answer, opened) = oneshot::channel();
+        let counted = Counted::among(&self.running);
+        tokio::spawn(async move {
+            let _counted = counted;
+            link.run(asking, answer).await;
+        });
+        opened
             .await
-            .map_err(|e| match self.admission {
-                Admission::Token => {
-                    format!("{e} (a bridge does not answer a token it did not issue or has spent)")
-                }
-                _ => e,
-            })?;
-        match answer.body {
-            Body::Opened => Ok(()),
-            Body::Close(close) => Err(format!("the bridge closed the session: {}", close.code())),
-            _ => Err("the bridge did not open the session".into()),
-        }
+            .unwrap_or_else(|_| Err("the session's task ended".into()))
     }
 }
 
@@ -214,6 +218,14 @@ impl Tunnel for BridgeTunnel {
         _route: usize,
     ) -> TunnelFuture<'a> {
         Box::pin(self.session(directory, identity, network))
+    }
+
+    /// Every session has told the bridge that it is over, or could not.
+    fn finish(&self) -> TunnelEnd<'_> {
+        let mut running = self.running.subscribe();
+        Box::pin(async move {
+            let _ = running.wait_for(|n| *n == 0).await;
+        })
     }
 }
 
@@ -283,7 +295,7 @@ pub async fn find_announcement(
 #[derive(Debug)]
 pub struct Bridges {
     /// Each bridge, and the locations it is used for.
-    ways: Vec<(BridgeTunnel, Vec<String>)>,
+    pub(crate) ways: Vec<(BridgeTunnel, Vec<String>)>,
     directories: Vec<Directory>,
     conflicts: Vec<Conflict>,
 }
@@ -455,14 +467,37 @@ impl Tunnel for Bridges {
         self.reaching(&format!("{}:{}", directory.host, directory.port))
             .len()
     }
+
+    fn finish(&self) -> TunnelEnd<'_> {
+        let all = self.ways.iter().map(|(tunnel, _)| tunnel.finish());
+        let all = futures::future::join_all(all);
+        Box::pin(async move {
+            all.await;
+        })
+    }
+}
+
+/// What a client asks for, and how long the answer may take.
+struct Asking {
+    /// The `open`.
+    open: Body,
+    /// The work it needs.
+    bits: u8,
+    /// Its date, which the nick proof names.
+    dated: u64,
+    within: Duration,
+    /// It pays with a token.
+    by_token: bool,
 }
 
 /// The sending half of a session.
 struct Out {
     client: Client,
+    relays: Vec<String>,
     tunnel: Keys,
     bridge: nostr::key::PublicKey,
     session: String,
+    /// The next frame's number: how many the bridge may have.
     n: u64,
 }
 
@@ -476,7 +511,6 @@ impl Out {
     /// future is dropped (the onion channel gives up on a session that takes too long).
     async fn send_dated(&mut self, body: Body, bits: u8, now: u64) -> Result<(), String> {
         let frame = Frame::new(&self.session, self.n, body);
-        self.n += 1;
         let mut rumor = frame_rumor(&self.tunnel, &self.bridge, &frame, now);
         if let Some(bits) = std::num::NonZeroU8::new(bits) {
             rumor = match rumor.mine_async(&SingleThreadPow, bits).await {
@@ -485,15 +519,16 @@ impl Out {
             };
         }
         let wrap = wrap_frame(&self.tunnel, &self.bridge, &rumor, now)?;
-        let out = self
-            .client
-            .send_event(&wrap)
+        // Counted before it goes: this future may be dropped while the relays have it.
+        self.n += 1;
+        offer(&self.client, &self.relays, wrap)
             .await
-            .map_err(|e| e.to_string())?;
-        if out.success.is_empty() {
-            return Err("no relay took the frame".into());
-        }
-        Ok(())
+            .map_err(|unsent| {
+                if unsent == Unsent::Nowhere {
+                    self.n -= 1;
+                }
+                "no relay took the frame".to_string()
+            })
     }
 }
 
@@ -551,13 +586,72 @@ impl Inbox {
     }
 }
 
-/// An open session.
+/// A session, asked for or open.
 struct Link {
     out: Out,
     inbox: Inbox,
+    /// The bridge has closed it.
+    closed: bool,
 }
 
 impl Link {
+    /// Ask the bridge for the session, say in `answer` how that went, and carry its lines. When it does not come about,
+    /// the bridge hears a `close`: it may still be connecting, for a session that would cost a token and hold the
+    /// nick's place on the directory.
+    async fn run(
+        mut self,
+        asking: Asking,
+        mut answer: oneshot::Sender<Result<BoxedStream, String>>,
+    ) {
+        let asked = tokio::select! {
+            biased;
+            asked = self.ask(asking) => asked,
+            // The onion channel gave up.
+            () = answer.closed() => Err("nobody waits for the session".into()),
+        };
+        let Err(why) = asked else {
+            let (ours, theirs) = tokio::io::duplex(DUPLEX);
+            // One that nobody takes is dropped here, and `carry` closes the session.
+            let _ = answer.send(Ok(Box::new(ours)));
+            return self.carry(theirs).await;
+        };
+        if self.out.n > 0 && !self.closed {
+            // The next try may be at this bridge again, with the same nick, and goes better once it has the `close`.
+            // But a relay that is away holds nobody up.
+            let close = self.out.send(Body::Close(Close::Done));
+            tokio::pin!(close);
+            let sent = tokio::time::timeout(CLOSE_FIRST, &mut close).await.is_ok();
+            let _ = answer.send(Err(why));
+            if !sent {
+                let _ = close.await;
+            }
+        } else {
+            let _ = answer.send(Err(why));
+        }
+        self.out.client.shutdown().await;
+    }
+
+    async fn ask(&mut self, asking: Asking) -> Result<(), String> {
+        self.out
+            .send_dated(asking.open, asking.bits, asking.dated)
+            .await?;
+        let answer = self.inbox.expect(asking.within).await.map_err(|e| {
+            if asking.by_token {
+                format!("{e} (a bridge does not answer a token it did not issue or has spent)")
+            } else {
+                e
+            }
+        })?;
+        match answer.body {
+            Body::Opened => Ok(()),
+            Body::Close(close) => {
+                self.closed = true;
+                Err(format!("the bridge closed the session: {}", close.code()))
+            }
+            _ => Err("the bridge did not open the session".into()),
+        }
+    }
+
     /// Carry lines between the onion channel (`stream`) and the bridge until either ends.
     async fn carry(mut self, stream: DuplexStream) {
         let (read, mut write) = tokio::io::split(stream);
