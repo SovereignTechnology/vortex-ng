@@ -129,7 +129,7 @@ the trust model and the signatures differ. There is nothing to bridge.
 - A key of vortex-ng signs in the recovery round of one pool only. `<wallet>.claims` keeps which keys have done so, for
   good, and a pool command takes no coin of such a key, nor one whose key belongs to a coin that another command is
   using. The record is made before the signature, and a key that is in it already does not sign. A wallet restored from
-  its words does not have it.
+  its words has it only if its lines are put back.
 - The ring of the recovery round is made of the coins each peer's own node shows, and the round completes only among
   peers with the same ring. So the pool commands refuse a node whose best block is more than three hours old, and every
   coin is judged again just before that round starts. The relay is asked something first, because a connection can be
@@ -170,7 +170,7 @@ run while `vortex-ng maker` serves the same wallet. Two processes on one wallet 
 transactions, and must not hand out one address twice: each process derives the wallet afresh from the chain,
 so both would start at the same next address.
 
-- They share `<wallet>.claims`, read and written under an exclusive file lock: each coin a process holds, with
+- They share `<wallet>.claims`, read and written under a file lock: each coin a process holds, with
   a random token naming the process and a time the hold runs out, and the highest address index handed out on
   each chain (pit, mixdepth, receiving or change), which a wallet is moved past before it hands out the next,
   however many were handed out before. A maker holds the coins it shows a taker for a session's lifetime, and
@@ -186,10 +186,10 @@ so both would start at the same next address.
   nothing keeps the coin that long from other commands on the wallet, up to three times with each coin of its own: from
   a `mix` that goes on with it, and from a maker that was started again, which cannot tell its earlier run's holds from
   another command's.
-- The file is replaced whole, by a new one renamed into its place, so a failed write or a crash loses no claim. The
-  new one belongs to the user the old one did, so a command run as root does not lock the others out of a file
-  that is there already. The directory must be writable, not only the file: a maker checks that before it offers
-  anything.
+- The file is replaced whole, by a new one renamed into its place, so a failed write or a crash loses no claim. The new
+  one belongs to the user the old one did, and the first one, like that of `<wallet>.podle`, `.commitments` and
+  `.avoid`, to the wallet file's user, so a command run as root does not lock the others out. The directory must be
+  writable, not only the file: a maker checks that before it offers anything.
 - The maker crate still does no I/O: it reaches the file through a `WalletClaims` trait.
 - No mixdepth is reserved for pools: a pool takes a coin of the right size from the mixdepth it is told, and
   pays the next one, as a JoinMarket round does. A coin of the right size comes from a `coinjoin` of that

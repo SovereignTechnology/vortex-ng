@@ -227,6 +227,37 @@ fn a_new_wallet_is_written_once_and_read_back() {
 }
 
 #[test]
+fn a_new_wallet_takes_over_no_claims_of_another() {
+    let scratch = Scratch::new("claims");
+    let (wallet, password) = (scratch.path("wallet.json"), scratch.secret("pw", "pw"));
+    let claims = format!("{wallet}.claims");
+    let make = || {
+        vortex(&[
+            "wallet",
+            "new",
+            "--wallet",
+            &wallet,
+            "--network",
+            "regtest",
+            "--password-file",
+            &password,
+        ])
+    };
+    // Left behind by a wallet that is gone.
+    std::fs::write(&claims, "address sw0 0 receive 1500\n").unwrap();
+    let refused = make();
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(
+        err(&refused).contains("another wallet's"),
+        "{}",
+        err(&refused)
+    );
+    assert!(!std::path::Path::new(&wallet).exists());
+    std::fs::remove_file(&claims).unwrap();
+    assert!(make().status.success());
+}
+
+#[test]
 fn restoring_gives_the_same_wallet() {
     let scratch = Scratch::new("restore");
     let password = scratch.secret("pw", "a password");
@@ -251,6 +282,7 @@ fn restoring_gives_the_same_wallet() {
     assert!(made.status.success(), "{}", err(&made));
     let expected = derived(WORDS, "", Pit::Sw0, 0, false, 2);
     assert!(out(&made).contains(&expected[0]), "{}", out(&made));
+    assert!(out(&made).contains("vortex-ng balance"));
     assert!(!out(&made).contains("abandon"));
     let listing = vortex(&[
         "wallet",
@@ -265,8 +297,9 @@ fn restoring_gives_the_same_wallet() {
     assert_eq!(listed(&listing), expected);
     assert!(out(&vortex(&["wallet", "info", "--wallet", &plain])).contains("birthday: block 150"));
 
-    // With a BIP39 passphrase it is another wallet.
+    // With a BIP39 passphrase it is another wallet. Some lines of its claims file are back already, maybe not the last.
     let extended = scratch.path("extended.json");
+    std::fs::write(format!("{extended}.claims"), "address sw0 0 receive 0\n").unwrap();
     let made = vortex(&[
         "wallet",
         "restore",
@@ -282,6 +315,7 @@ fn restoring_gives_the_same_wallet() {
         &password,
     ]);
     assert!(made.status.success(), "{}", err(&made));
+    assert!(out(&made).contains("vortex-ng balance"));
     let listing = vortex(&[
         "wallet",
         "addresses",
@@ -315,6 +349,74 @@ fn restoring_gives_the_same_wallet() {
     ]);
     assert_eq!(made.status.code(), Some(1));
     assert!(!std::path::Path::new(&none).exists());
+}
+
+#[test]
+fn an_address_that_was_shown_is_marked_and_new_ones_can_be_had() {
+    let scratch = Scratch::new("shown");
+    let wallet = scratch.path("wallet.json");
+    let password = scratch.secret("password", "a wallet password");
+    let mnemonic = scratch.secret("words", WORDS);
+    let made = vortex(&[
+        "wallet",
+        "restore",
+        "--wallet",
+        &wallet,
+        "--network",
+        "regtest",
+        "--mnemonic-file",
+        &mnemonic,
+        "--password-file",
+        &password,
+    ]);
+    assert!(made.status.success(), "{}", err(&made));
+    let show = |more: &[&str]| {
+        let mut args = vec!["wallet", "addresses", "--wallet", &wallet];
+        args.extend(["--password-file", &password]);
+        args.extend(more);
+        vortex(&args)
+    };
+    let expected = derived(WORDS, "", Pit::Sw0, 0, false, 7);
+    let marked = |output: &Output| {
+        let lines = out(output);
+        lines.matches("handed out before").count()
+    };
+    // `restore` has shown the first one, and knows of no other: they may have been used before.
+    for (more, which, before, hint) in [
+        (&["--count", "1"][..], 0..1, 1, true),
+        (&["--count", "3"], 0..3, 1, true),
+        (&["--count", "5"], 0..5, 3, false),
+        (&["--new"], 5..6, 0, false),
+        (&["--new", "--count", "1"], 6..7, 0, false),
+        (&["--count", "7"], 0..7, 7, false),
+    ] {
+        let listing = show(more);
+        let all = before == which.len();
+        assert_eq!(listed(&listing), expected[which], "{more:?}");
+        assert_eq!(marked(&listing), before, "{more:?}");
+        assert_eq!(err(&listing).contains("--new"), all, "{more:?}");
+        let hinted = err(&listing).contains("balance --pit sw0");
+        assert_eq!(hinted, hint, "{more:?}");
+    }
+    // Nor is anything known of the other chains.
+    for (more, pit) in [("--change", "sw0"), ("--pit=tr0", "tr0")] {
+        let more: Vec<&str> = more.split('=').chain(["--count", "1"]).collect();
+        let listing = show(&more);
+        assert_eq!(marked(&listing), 0, "{more:?}");
+        let hint = format!("balance --pit {pit}");
+        assert!(err(&listing).contains(&hint), "{more:?}");
+    }
+    let too_many = show(&["--count", "200"]);
+    assert_eq!(too_many.status.code(), Some(1));
+    assert_eq!(out(&too_many), "");
+
+    // One that cannot be written down is not shown.
+    let claims = format!("{wallet}.claims");
+    std::fs::remove_file(&claims).unwrap();
+    std::fs::create_dir(&claims).unwrap();
+    let refused = show(&[]);
+    assert_eq!(refused.status.code(), Some(1));
+    assert_eq!(out(&refused), "");
 }
 
 #[test]

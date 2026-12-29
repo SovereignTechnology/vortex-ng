@@ -129,8 +129,8 @@ one in another way. A transaction that went out after bipnip was told "not yet" 
   command: the journal has the place of each one in the wallet, and the daemon counts that file up to the last of them at
   its start, before it makes another one and before a round starts. A new one is not given out while the Bitcoin node is
   still reading blocks, which may pay it.
-- **There are at most 20 new addresses in any 24 hours**: a wallet restored from its words alone looks 25 unpaid ones
-  ahead, so one day of a program that asks for one after another by mistake hides no coin from it. One that was made but
+- **There are at most 20 new addresses in any 24 hours**: a wallet restored from its words alone looks 1,000 unpaid ones
+  ahead, so a program that asks for one after another by mistake needs weeks to hide a coin from it. One that was made but
   could not be written down is told to nobody. It stays the one for its `intent_id` for as long as the daemon runs, and
   counts like the others, once more if it is told a day later. No round gets that `intent_id`, nor one whose address is
   being made. The limit is for a program that asks too often, not for a disk that fails: an address is not counted if

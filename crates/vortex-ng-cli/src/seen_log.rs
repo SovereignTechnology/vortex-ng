@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 
 use vortex_ng_core::bitcoin::hex::{DisplayHex, FromHex};
 use vortex_ng_maker::{CommitmentKeeper, MAX_COMMITMENTS, Seen};
+use vortex_ng_round::files::beside;
 
 /// Lines at which the file is rewritten: what the maker remembers is at most twice [`MAX_COMMITMENTS`].
 const REWRITE_AT: usize = 3 * MAX_COMMITMENTS;
@@ -92,9 +93,7 @@ fn sync_dir(path: &Path) -> std::io::Result<()> {
 impl SeenLog {
     /// The log of the wallet file `wallet`, and what it holds, oldest first: nothing when there is no file yet.
     pub(crate) fn open(wallet: &Path) -> Result<(SeenLog, Remembered), String> {
-        let mut path = wallet.as_os_str().to_owned();
-        path.push(".commitments");
-        let path = PathBuf::from(path);
+        let path = beside(wallet, ".commitments")?;
         let shown = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
         // A symbolic link is not followed: it is not a file this program wrote.
         let existed = match std::fs::symlink_metadata(&path) {
@@ -131,9 +130,11 @@ impl SeenLog {
                 .ok_or_else(|| shown(&format!("line {} is not a commitment", number + 1)))?;
             remembered.push(entry);
         }
-        let file =
-            vortex_ng_round::files::open_plain(&path, OpenOptions::new().append(true).create(true))
-                .map_err(|e| shown(&e))?;
+        if !existed {
+            vortex_ng_round::files::make_beside(wallet, &path).map_err(|e| shown(&e))?;
+        }
+        let file = vortex_ng_round::files::open_plain(&path, OpenOptions::new().append(true))
+            .map_err(|e| shown(&e))?;
         if !existed {
             sync_dir(&path).map_err(|e| shown(&e))?;
         }
@@ -237,7 +238,14 @@ impl CommitmentKeeper for SeenLog {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::time::{Duration, Instant};
+
+    use vortex_ng_core::offer::Pit;
+    use vortex_ng_node::UsedMaker;
+    use vortex_ng_round::avoid::AvoidLog;
+    use vortex_ng_round::claims::Claims;
+    use vortex_ng_round::podle_log::PodleLog;
 
     use super::*;
 
@@ -250,6 +258,65 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         let wallet = dir.join("wallet.json");
         (dir, wallet)
+    }
+
+    fn a_maker() -> UsedMaker {
+        UsedMaker {
+            nick: "J5maker".to_string(),
+            bond: None,
+        }
+    }
+
+    #[test]
+    fn whatever_root_keeps_beside_a_wallet_belongs_to_the_wallets_user() {
+        let (dir, wallet) = wallet_in_new_dir("owner");
+        std::fs::write(&wallet, "").unwrap();
+        // Only root can give a file away, and only root's commands need this.
+        if std::os::unix::fs::chown(&wallet, Some(4_321), Some(4_322)).is_err() {
+            eprintln!("not checked: this needs root");
+            return;
+        }
+        SeenLog::open(&wallet).unwrap();
+        let soon = Instant::now() + Duration::from_secs(60);
+        let mut podle = PodleLog::open(&wallet).unwrap();
+        assert!(podle.record(&[1; 32], soon).unwrap());
+        let avoid = AvoidLog::open(&wallet).unwrap();
+        avoid.record(&[a_maker()], u64::MAX).unwrap();
+        Claims::open(&wallet).unwrap().check_writable().unwrap();
+        for name in ["commitments", "podle", "avoid", "claims"] {
+            let file = std::fs::metadata(dir.join(format!("wallet.json.{name}"))).unwrap();
+            assert_eq!((file.uid(), file.gid()), (4_321, 4_322), "{name}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_wallet_has_the_same_files_beside_it_by_whatever_name_it_is_opened() {
+        let (dir, wallet) = wallet_in_new_dir("names");
+        std::fs::write(&wallet, "").unwrap();
+        let link = dir.join("link.json");
+        std::os::unix::fs::symlink(&wallet, &link).unwrap();
+        let soon = Instant::now() + Duration::from_secs(60);
+        for (named, first) in [(&link, true), (&wallet, false)] {
+            let (mut log, remembered) = SeenLog::open(named).unwrap();
+            assert_eq!(remembered.is_empty(), first);
+            log.keep(Seen::Verified, &[1; 32]).unwrap();
+            let mut podle = PodleLog::open(named).unwrap();
+            assert_eq!(podle.record(&[1; 32], soon).unwrap(), first);
+            let avoid = AvoidLog::open(named).unwrap();
+            assert_eq!(avoid.current().unwrap().nicks.is_empty(), first);
+            avoid.record(&[a_maker()], u64::MAX).unwrap();
+            let claims = Claims::open(named).unwrap();
+            assert_eq!(claims.signs_in_ring(Pit::Sw0, 0, false, 7), Ok(first));
+            // An address that was shown under one name is not a new one under the other.
+            let shown = claims.show(Pit::Sw0, (0, false), 1, true).unwrap();
+            assert_eq!(shown.0, if first { 0 } else { 1 });
+        }
+        for name in ["commitments", "podle", "avoid", "claims"] {
+            assert!(dir.join(format!("wallet.json.{name}")).exists(), "{name}");
+            assert!(!dir.join(format!("link.json.{name}")).exists(), "{name}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

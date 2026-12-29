@@ -5,6 +5,8 @@ use std::path::Path;
 use vortex_ng_core::bitcoin::Network;
 use vortex_ng_core::bond::{timenumber_locktime, timenumber_of};
 use vortex_ng_core::offer::Pit;
+use vortex_ng_round::claims::Claims;
+use vortex_ng_round::files::beside;
 pub(crate) use vortex_ng_round::{failed, network_name};
 use vortex_ng_wallet::file::{self, WalletFile};
 use vortex_ng_wallet::{MIXDEPTHS, PitWallet};
@@ -97,6 +99,14 @@ fn new(rest: &[String]) -> Result<(), Failure> {
         &[],
     )?;
     let path = new_path(&args)?;
+    // The addresses in it would count as handed out by the new wallet, which nobody has ever had one of.
+    let claims = beside(path, ".claims").map_err(failed)?;
+    if std::fs::symlink_metadata(&claims).is_ok() {
+        return Err(failed(format!(
+            "{} is another wallet's: move it away first, together with that wallet",
+            claims.display()
+        )));
+    }
     let network = network(&args)?;
     let words = args.number("words", 12, 12..=24).map_err(Failure::Usage)?;
     if words != 12 && words != 24 {
@@ -165,7 +175,14 @@ fn restore(rest: &[String]) -> Result<(), Failure> {
         path.display(),
         network_name(network)
     );
+    take_down(path, Pit::Sw0, (0, false), 1, false)?;
     println!("Its first sw0 address is {first}: check it against your records.");
+    println!(
+        "If it was used before, add the lines of the old wallet's claims file to {}.claims, all but the `coin` ones. \
+         Until that is done, or `vortex-ng balance` has found the addresses that were paid (with each `--pit` that \
+         was used, and again until the total stays the same), `vortex-ng wallet addresses` takes used ones for new.",
+        path.display()
+    );
     Ok(())
 }
 
@@ -197,30 +214,64 @@ pub(crate) fn pit(args: &Args) -> Result<(Pit, &'static str), Failure> {
     }
 }
 
+/// [`Claims::show`], for addresses of the wallet file `path`.
+fn take_down(
+    path: &Path,
+    pit: Pit,
+    chain: (u32, bool),
+    count: u32,
+    new: bool,
+) -> Result<(u32, u32), Failure> {
+    Claims::open(path)
+        .and_then(|claims| claims.show(pit, chain, count, new))
+        .map_err(|e| failed(format!("no address is shown: {e}")))
+}
+
 fn addresses(rest: &[String]) -> Result<(), Failure> {
     let args = parse(
         rest,
         &["wallet", "pit", "mixdepth", "count", "password-file"],
-        &["change"],
+        &["change", "new"],
     )?;
     let (pit, pit_name) = pit(&args)?;
     let mixdepth = args
         .number("mixdepth", 0, 0..=MIXDEPTHS - 1)
         .map_err(Failure::Usage)?;
-    let count = args.number("count", 5, 1..=1000).map_err(Failure::Usage)?;
+    let new = args.flag("new");
+    let count = args
+        .number("count", if new { 1 } else { 5 }, 1..=1000)
+        .map_err(Failure::Usage)?;
     let change = args.flag("change");
     let wallet = open(&args)?;
     let pit_wallet = PitWallet::new(&wallet.seed().map_err(failed)?, pit).map_err(failed)?;
+    let path = Path::new(args.required("wallet").map_err(Failure::Usage)?);
+    let chain = (mixdepth, change);
+    let (first, unused) = take_down(path, pit, chain, count, new)?;
     println!(
-        "{pit_name} mixdepth {mixdepth}, {} addresses from index 0 ({})",
+        "{pit_name} mixdepth {mixdepth}, {} addresses from index {first} ({})",
         if change { "change" } else { "receive" },
         network_name(wallet.network())
     );
-    for index in 0..count {
+    for index in first..first + count {
         let address = pit_wallet
             .peek_address(mixdepth, change, index)
             .map_err(failed)?;
-        println!("{index:>4}  {address}");
+        let before = if index < unused {
+            "  handed out before"
+        } else {
+            ""
+        };
+        println!("{index:>4}  {address}{before}");
+    }
+    // `restore` has taken down the first one of its default chain.
+    if unused <= 1 {
+        eprintln!(
+            "No address of this chain past the first is known here. If the wallet was used before, run `vortex-ng \
+             balance --pit {pit_name}` first: it finds the ones that were paid."
+        );
+    }
+    if first + count <= unused {
+        eprintln!("All of these were handed out before: `--new` shows one that was not.");
     }
     Ok(())
 }

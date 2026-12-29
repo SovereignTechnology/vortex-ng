@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use vortex_ng_core::bitcoin::hex::DisplayHex;
 
-use crate::files::open_plain;
+use crate::files::{beside, make_beside, open_plain};
 
 /// A log is never this large (each coin has three commitments).
 const MAX_BYTES: u64 = 4 * 1024 * 1024;
@@ -27,6 +27,8 @@ const MAX_BYTES: u64 = 4 * 1024 * 1024;
 /// The commitments used so far, and where they are kept.
 pub struct PodleLog {
     path: PathBuf,
+    /// The wallet file it lies beside.
+    wallet: PathBuf,
     used: HashSet<String>,
 }
 
@@ -34,9 +36,7 @@ impl PodleLog {
     /// The log of the wallet file `wallet`: empty when there is none yet. A file that is not a log is an
     /// error, never an empty log.
     pub fn open(wallet: &Path) -> Result<PodleLog, String> {
-        let mut path = wallet.as_os_str().to_owned();
-        path.push(".podle");
-        let path = PathBuf::from(path);
+        let path = beside(wallet, ".podle")?;
         let shown = |e: std::io::Error| format!("{}: {e}", path.display());
         let mut text = String::new();
         match open_plain(&path, OpenOptions::new().read(true)) {
@@ -53,7 +53,8 @@ impl PodleLog {
             }
         }
         let used = parse(&path, &text)?;
-        Ok(PodleLog { path, used })
+        let wallet = wallet.to_owned();
+        Ok(PodleLog { path, wallet, used })
     }
 
     /// Whether `commitment` was used before.
@@ -69,11 +70,9 @@ impl PodleLog {
     pub fn record(&mut self, commitment: &[u8; 32], by: Instant) -> Result<bool, String> {
         let shown = |e: std::io::Error| format!("{}: {e}", self.path.display());
         let line = commitment.to_lower_hex_string();
-        let mut file = open_plain(
-            &self.path,
-            OpenOptions::new().read(true).append(true).create(true),
-        )
-        .map_err(shown)?;
+        let mut file = make_beside(&self.wallet, &self.path)
+            .and_then(|()| open_plain(&self.path, OpenOptions::new().read(true).append(true)))
+            .map_err(shown)?;
         // The lock goes with the file.
         loop {
             match file.try_lock() {

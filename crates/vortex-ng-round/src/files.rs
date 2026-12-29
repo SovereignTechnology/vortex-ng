@@ -32,13 +32,18 @@ pub fn open_plain(path: &Path, options: &mut OpenOptions) -> io::Result<File> {
     Ok(file)
 }
 
-/// [`open_plain`], and lock the file for this process alone. For a file that [`replace`] rewrites: whoever held
-/// the lock may have put a new file at `path` meanwhile, so the lock counts only when it is on the file `path`
-/// names; otherwise the new one is opened and locked in turn.
-pub fn lock_plain(path: &Path, options: &mut OpenOptions) -> io::Result<File> {
+/// [`open_plain`], and lock the file: with `write` for this process alone, and without for reading only, together
+/// with others that read it. (On NFS a file must be open for writing to be locked for one process alone.) For a file
+/// that [`replace`] rewrites: whoever held the lock may have put a new file at `path` meanwhile, so the lock counts
+/// only when it is on the file `path` names; otherwise the new one is opened and locked in turn.
+pub fn lock_plain(path: &Path, write: bool) -> io::Result<File> {
     for _ in 0..LOCK_TRIES {
-        let file = open_nofollow(path, options)?;
-        file.lock()?;
+        let file = open_nofollow(path, OpenOptions::new().read(true).write(write))?;
+        if write {
+            file.lock()?;
+        } else {
+            file.lock_shared()?;
+        }
         if same_file(&file.metadata()?, &named_plain(path)?) {
             return Ok(file);
         }
@@ -83,6 +88,65 @@ fn keep_owner(file: &File, path: &Path) -> io::Result<()> {
         return Ok(());
     }
     fchown(file, Some(old.uid()), Some(old.gid()))
+}
+
+/// Where the file beside the wallet file `wallet` whose name ends in `suffix` is: beside the wallet itself, also when
+/// `wallet` is a link to it. All commands on one wallet have to find the same files, by whatever name each was given
+/// it: what one of them wrote where the others do not look would be lost on them. So one that lies beside the link,
+/// where earlier versions made it, is an error.
+pub fn beside(wallet: &Path, suffix: &str) -> Result<PathBuf, String> {
+    let named = |wallet: &Path| {
+        let mut path = wallet.as_os_str().to_owned();
+        path.push(suffix);
+        PathBuf::from(path)
+    };
+    let given = named(wallet);
+    if !std::fs::symlink_metadata(wallet).is_ok_and(|meta| meta.is_symlink()) {
+        return Ok(given);
+    }
+    let itself = std::fs::canonicalize(wallet).map_err(|e| format!("{}: {e}", wallet.display()))?;
+    let path = named(&itself);
+    match std::fs::symlink_metadata(&given) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(path),
+        Err(e) => Err(format!("{}: {e}", given.display())),
+        Ok(_) => Err(format!(
+            "{} lies beside a link to the wallet, and is only read beside the wallet itself: move it to {}, or add its \
+             lines to that file if there is one",
+            given.display(),
+            path.display()
+        )),
+    }
+}
+
+/// Make `path`, one of the files beside the wallet file `wallet`, unless it is there: empty, and for its owner alone.
+/// What root makes here is given to the user `wallet` belongs to, who could not open it otherwise. That is only ever
+/// the file made here, not one that somebody has put in its place.
+pub fn make_beside(wallet: &Path, path: &Path) -> io::Result<()> {
+    let made = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path);
+    let file = match made {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
+        made => made?,
+    };
+    hand_over(&file, wallet).inspect_err(|_| {
+        // It would lock that user out of every command.
+        let _ = std::fs::remove_file(path);
+    })
+}
+
+/// Give `file`, if root has made it, to the user `wallet` belongs to: the file itself, also when `wallet` is a link.
+fn hand_over(file: &File, wallet: &Path) -> io::Result<()> {
+    if file.metadata()?.uid() != 0 {
+        return Ok(());
+    }
+    match std::fs::metadata(wallet) {
+        Ok(wallet) => fchown(file, Some(wallet.uid()), Some(wallet.gid())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 /// Put a file holding `text` in `path`'s place: written and synced beside it as `<path>.new`, then renamed over
@@ -202,6 +266,69 @@ mod tests {
     }
 
     #[test]
+    fn a_link_to_a_wallet_leads_to_the_files_beside_the_wallet() {
+        let dir = std::fs::canonicalize(new_dir("link")).unwrap();
+        let (wallet, link) = (dir.join("w"), dir.join("link"));
+        // Of a wallet that is not there yet too.
+        assert_eq!(beside(&wallet, ".claims").unwrap(), dir.join("w.claims"));
+        std::fs::write(&wallet, "").unwrap();
+        assert_eq!(beside(&wallet, ".claims").unwrap(), dir.join("w.claims"));
+        let between = dir.join("between");
+        std::os::unix::fs::symlink(&wallet, &between).unwrap();
+        std::os::unix::fs::symlink("between", &link).unwrap();
+        assert_eq!(beside(&link, ".claims").unwrap(), dir.join("w.claims"));
+        // One that was made beside the link is not passed over in silence.
+        std::fs::write(dir.join("link.claims"), "coin\n").unwrap();
+        let why = beside(&link, ".claims").unwrap_err();
+        assert!(
+            why.contains(dir.join("w.claims").to_str().unwrap()),
+            "{why}"
+        );
+        assert_eq!(beside(&link, ".avoid").unwrap(), dir.join("w.avoid"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_beside_a_wallet_belongs_to_the_wallets_user() {
+        let dir = new_dir("beside");
+        let (wallet, path) = (dir.join("w"), dir.join("w.claims"));
+        let owner = |path: &Path| {
+            let file = std::fs::metadata(path).unwrap();
+            (file.uid(), file.gid())
+        };
+        // Without a wallet there it stays its maker's, and it is made once.
+        make_beside(&wallet, &path).unwrap();
+        std::fs::write(&path, "one").unwrap();
+        make_beside(&wallet, &path).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "one");
+        // A link is neither followed nor replaced.
+        let (link, target) = (dir.join("w.avoid"), dir.join("elsewhere"));
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        make_beside(&wallet, &link).unwrap();
+        assert!(!target.exists());
+
+        std::fs::write(&wallet, "").unwrap();
+        // Only root can give a file away, and only root's commands need this.
+        if std::os::unix::fs::chown(&wallet, Some(4_321), Some(4_322)).is_ok() {
+            // One that was there is not given away, whoever put it there.
+            let before = owner(&path);
+            make_beside(&wallet, &path).unwrap();
+            assert_eq!(owner(&path), before);
+            // The wallet may be named by a link of root's own.
+            let named = dir.join("named");
+            std::os::unix::fs::symlink(&wallet, &named).unwrap();
+            for (n, wallet) in [&wallet, &named].into_iter().enumerate() {
+                let path = dir.join(format!("new-{n}"));
+                make_beside(wallet, &path).unwrap();
+                assert_eq!(owner(&path), (4_321, 4_322));
+            }
+        } else {
+            eprintln!("not checked: this needs root");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_lock_waits_for_the_file_the_name_ends_up_at() {
         let dir = new_dir("lock");
         let path = dir.join("w.avoid");
@@ -212,7 +339,7 @@ mod tests {
             for _ in 0..8 {
                 scope.spawn(|| {
                     for _ in 0..20 {
-                        let mut file = lock_plain(&path, OpenOptions::new().read(true)).unwrap();
+                        let mut file = lock_plain(&path, true).unwrap();
                         let mut text = String::new();
                         file.read_to_string(&mut text).unwrap();
                         let next = text.parse::<u32>().unwrap() + 1;
@@ -222,6 +349,24 @@ mod tests {
             }
         });
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "160");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn those_who_only_read_share_the_lock() {
+        let dir = new_dir("shared");
+        let path = dir.join("w.claims");
+        std::fs::write(&path, "0").unwrap();
+        let other = File::open(&path).unwrap();
+        let reading = lock_plain(&path, false).unwrap();
+        other.try_lock_shared().unwrap();
+        other.unlock().unwrap();
+        assert!(other.try_lock().is_err());
+        drop(reading);
+        let writing = lock_plain(&path, true).unwrap();
+        assert!(other.try_lock_shared().is_err());
+        drop(writing);
+        other.try_lock().unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

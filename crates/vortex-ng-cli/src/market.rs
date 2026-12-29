@@ -36,7 +36,8 @@ use vortex_ng_round::mix::{self, MAX_GAP, MixNode, MixPlan};
 use vortex_ng_round::round::{self, MAX_CHANNEL_WAIT, channel_kind_name, runtime};
 use vortex_ng_round::{Host, MAX_MAKERS, Pays, Plan, Source, funding_pit, log_in, warn};
 use vortex_ng_taker::{BondError, PODLE_MIN_CONFIRMATIONS, verify_bond};
-use vortex_ng_wallet::MIXDEPTHS;
+use vortex_ng_wallet::file::WalletFile;
+use vortex_ng_wallet::{MIXDEPTHS, PitWallet};
 
 use crate::args::Args;
 use crate::bridge::{Route, route};
@@ -755,6 +756,21 @@ pub(crate) fn maker(rest: &[String]) -> Result<(), Failure> {
     })
 }
 
+/// The pit's wallet from `file` as the chain has it now, and the height of that. Which of its addresses were paid is
+/// taken down for `wallet addresses`, which does not look at the chain.
+fn synced(args: &Args, file: &WalletFile, pit: Pit) -> Result<(PitWallet, u32), Failure> {
+    let chain = node(args, file.network())?;
+    let (mut wallet, claims) = open_pit_wallet(wallet_path(args)?, file, pit)?;
+    let height = wallet.sync(&chain, file.birthday()).map_err(failed)?;
+    if let Err(why) = claims.learn(&wallet) {
+        eprintln!(
+            "vortex-ng: which addresses were paid could not be written down ({why}): `wallet addresses` may show some \
+             of them as new ones."
+        );
+    }
+    Ok((wallet, height))
+}
+
 /// `vortex-ng coins`: the wallet's coins by mixdepth, with the ones a channel close paid it marked.
 pub(crate) fn coins(rest: &[String]) -> Result<(), Failure> {
     let mut valued = vec!["wallet", "password-file", "pit", "mixdepth"];
@@ -772,9 +788,7 @@ pub(crate) fn coins(rest: &[String]) -> Result<(), Failure> {
         None => None,
     };
     let file = wallet::open(&args)?;
-    let chain = node(&args, file.network())?;
-    let (mut pit_wallet, _) = open_pit_wallet(wallet_path(&args)?, &file, pit)?;
-    let height = pit_wallet.sync(&chain, file.birthday()).map_err(failed)?;
+    let (pit_wallet, height) = synced(&args, &file, pit)?;
     println!(
         "{pit_name} wallet at height {height} ({})",
         network_name(file.network())
@@ -827,9 +841,7 @@ pub(crate) fn balance(rest: &[String]) -> Result<(), Failure> {
         return Err(usage("`--rpc-url` is required: balances come from a node"));
     }
     let file = wallet::open(&args)?;
-    let chain = node(&args, file.network())?;
-    let (mut pit_wallet, _) = open_pit_wallet(wallet_path(&args)?, &file, pit)?;
-    let height = pit_wallet.sync(&chain, file.birthday()).map_err(failed)?;
+    let (pit_wallet, height) = synced(&args, &file, pit)?;
     println!(
         "{pit_name} wallet at height {height} ({})",
         network_name(file.network())

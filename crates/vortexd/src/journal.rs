@@ -25,8 +25,8 @@ use crate::warn;
 /// Requests of one kind that may wait or run at once: mixes, which can wait for days, take no channel's place.
 pub(crate) const MAX_OPEN: usize = 16;
 const DAY: u64 = 24 * 3600;
-/// Addresses handed out in a day: fewer than the 25 unpaid ones that a wallet restored from its words alone looks past,
-/// so that a program which asks for one after another by mistake does not push a coin out of its sight in a day.
+/// Addresses handed out in a day. A wallet restored from its words alone looks past 1,000 unpaid ones, so a program which
+/// asks for one after another by mistake takes weeks to push a coin out of its sight.
 const ADDRESSES_PER_DAY: usize = 20;
 /// The last place an address can have.
 const MAX_INDEX: u32 = i32::MAX as u32;
