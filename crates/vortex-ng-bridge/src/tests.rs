@@ -2176,20 +2176,40 @@ async fn a_client_that_gives_up_while_its_relay_is_away_says_so_once_it_is_back(
     let mut config = token_config(&url, &directory, &path);
     config.directory_outbound = Outbound::IsolatingProxy(nowhere.address);
     let bridge = Bridge::start(config).await.unwrap();
-    let tunnel =
+    let mut tunnel =
         BridgeTunnel::new(bridge.announcement(), Outbound::Direct, 8, WAIT).with_token(token);
     let (identity, place) = (NickIdentity::generate(), directory.directory());
+    let connecting = || until("the bridge connects", || bridge.sessions() == 1);
+    let ended = async |tunnel: &BridgeTunnel| {
+        let told = tokio::time::timeout(2 * WAIT, tunnel.finish()).await;
+        assert!(told.is_ok(), "the session's task goes on");
+        until("the session ended", || bridge.sessions() == 0).await;
+        assert_eq!(spent(&path), 0);
+    };
     let mut opening = tunnel.open(&place, &identity, NETWORK, 0);
     tokio::select! {
         _ = &mut opening => panic!("there is no way to the directory"),
-        () = until("the bridge connects", || bridge.sessions() == 1) => {}
+        () = connecting() => {}
     }
     relays.drop_all().await;
     drop(opening);
-    let told = tokio::time::timeout(2 * WAIT, tunnel.finish()).await;
-    assert!(told.is_ok(), "the session's task goes on");
-    until("the session ended", || bridge.sessions() == 0).await;
-    assert_eq!(spent(&path), 0);
+    ended(&tunnel).await;
+
+    // Whoever does wait for the session hears that it did not come about before the relay is back.
+    tunnel.opened_within = Duration::from_secs(2);
+    let opening = async {
+        let opened = tunnel.open(&place, &identity, NETWORK, 0).await;
+        (opened.is_ok(), Instant::now())
+    };
+    let ((opened, answered), away) = tokio::join!(opening, async {
+        connecting().await;
+        let away = Instant::now();
+        relays.drop_all().await;
+        away
+    });
+    let waited = answered.duration_since(away);
+    assert!(!opened && waited < Duration::from_secs(6), "{waited:?}");
+    ended(&tunnel).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

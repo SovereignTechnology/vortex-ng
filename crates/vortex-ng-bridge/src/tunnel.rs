@@ -40,6 +40,8 @@ const SEEN_CAP: usize = 10_000;
 /// How long a line may take to go into the onion channel before the session ends: a channel that stops reading
 /// must not hold the session past its limits.
 const WRITE_WAIT: Duration = Duration::from_secs(30);
+/// How long whoever waits for a session that did not come about waits for its `close` to be sent.
+const CLOSE_FIRST: Duration = Duration::from_secs(2);
 
 /// How a client reaches one bridge.
 #[derive(Clone, Debug)]
@@ -614,9 +616,18 @@ impl Link {
             return self.carry(theirs).await;
         };
         if self.out.n > 0 && !self.closed {
-            let _ = self.out.send(Body::Close(Close::Done)).await;
+            // The next try may be at this bridge again, with the same nick, and goes better once it has the `close`.
+            // But a relay that is away holds nobody up.
+            let close = self.out.send(Body::Close(Close::Done));
+            tokio::pin!(close);
+            let sent = tokio::time::timeout(CLOSE_FIRST, &mut close).await.is_ok();
+            let _ = answer.send(Err(why));
+            if !sent {
+                let _ = close.await;
+            }
+        } else {
+            let _ = answer.send(Err(why));
         }
-        let _ = answer.send(Err(why));
         self.out.client.shutdown().await;
     }
 
