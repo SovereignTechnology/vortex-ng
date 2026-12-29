@@ -307,6 +307,83 @@ async fn a_channel_that_stops_or_does_not_start_waits_for_its_tunnel_but_not_for
     }
 }
 
+/// A tunnel that opens a stream to port 1 in one go, with no point at which it could be stopped, once `go` is set. Its
+/// task then has something to tell the other end, and says in `told` when it has.
+#[derive(Debug, Default)]
+struct InOneGo {
+    opening: AtomicBool,
+    go: AtomicBool,
+    running: tokio::sync::watch::Sender<usize>,
+    told: AtomicBool,
+}
+
+#[derive(Debug, Default)]
+struct Late(Arc<InOneGo>);
+
+impl Tunnel for Late {
+    fn open<'a>(
+        &'a self,
+        directory: &'a Directory,
+        _identity: &'a NickIdentity,
+        _network: &'a str,
+        _route: usize,
+    ) -> TunnelFuture<'a> {
+        Box::pin(async move {
+            if directory.port != 1 {
+                let conn =
+                    tokio::net::TcpStream::connect((directory.host.as_str(), directory.port))
+                        .await
+                        .map_err(|e| e.to_string())?;
+                let stream: BoxedStream = Box::new(conn);
+                return Ok(stream);
+            }
+            let state = Arc::clone(&self.0);
+            state.opening.store(true, Ordering::SeqCst);
+            for _ in 0..1_000 {
+                if state.go.load(Ordering::SeqCst) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            state.running.send_modify(|n| *n += 1);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                state.told.store(true, Ordering::SeqCst);
+                state.running.send_modify(|n| *n -= 1);
+            });
+            Err("nobody is there".into())
+        })
+    }
+
+    fn finish(&self) -> TunnelEnd<'_> {
+        let mut running = self.0.running.subscribe();
+        Box::pin(async move {
+            let _ = running.wait_for(|n| *n == 0).await;
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_stream_that_opens_while_the_channel_stops_is_waited_for_too() {
+    let directory = TestDirectory::start("regtest", None).await;
+    let mut cfg = config(&[&directory, &directory], "regtest");
+    cfg.directories[1].port = 1;
+    let state = Arc::new(InOneGo::default());
+    cfg.tunnel = Some(Arc::new(Late(Arc::clone(&state))));
+    let maker = OnionChannel::connect(NickIdentity::generate(), cfg, &Outbound::Direct)
+        .await
+        .unwrap();
+    while !state.opening.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let opens = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        state.go.store(true, Ordering::SeqCst);
+    };
+    tokio::join!(maker.shutdown(), opens);
+    assert!(state.told.load(Ordering::SeqCst));
+}
+
 #[tokio::test]
 async fn a_tunneled_publication_keeps_its_place_until_the_tunnel_is_done() {
     let directory = TestDirectory::start("regtest", None).await;

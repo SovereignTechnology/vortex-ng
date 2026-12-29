@@ -194,7 +194,7 @@ made in `--key-file` the first time, readable by its owner only, and kept there.
 work (default 24); vortex-ng's clients do up to 28 and leave out a bridge that asks for more. A bridge started
 again does not answer the `open`s its relays held for it when it subscribed, since it cannot tell which it
 answered before it stopped: a client whose `open` went out while the bridge was down gets no answer, and that
-try fails after 90 seconds (vortex-ng's clients go on to the next bridge they have; a later attempt sends a new
+try fails after about 90 seconds (vortex-ng's clients go on to their next bridge; a later attempt sends a new
 `open`). For its first ten minutes it counts on each relay saying when it has sent all it held (EOSE, as relays
 do): it takes no `open` from one that does not until then (an open session's frames still come through), and none
 at all if its relays held more than 100,000 `open`s its terms admit (each counted once, however many wraps carry

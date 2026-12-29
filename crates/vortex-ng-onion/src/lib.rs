@@ -1279,10 +1279,12 @@ impl Channel for OnionChannel {
 
     async fn shutdown(&self) {
         self.shared.halt();
-        if let Ok(mut tasks) = self.tasks.lock() {
-            for task in tasks.drain(..) {
-                task.abort();
-            }
+        let tasks: Vec<JoinHandle<()>> = match self.tasks.lock() {
+            Ok(mut tasks) => tasks.drain(..).collect(),
+            Err(_) => Vec::new(),
+        };
+        for task in &tasks {
+            task.abort();
         }
         for slot in &self.shared.writers {
             if let Ok(mut writer) = slot.lock() {
@@ -1291,7 +1293,14 @@ impl Channel for OnionChannel {
         }
         self.shared.close_links();
         if let Some(tunnel) = &self.shared.config.tunnel {
-            let _ = tokio::time::timeout(TUNNEL_END, tunnel.finish()).await;
+            // An aborted task goes on until it next waits for something, and can open one more stream before that.
+            let end = async {
+                for task in tasks {
+                    let _ = task.await;
+                }
+                tunnel.finish().await;
+            };
+            let _ = tokio::time::timeout(TUNNEL_END, end).await;
         }
     }
 }
