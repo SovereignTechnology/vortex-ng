@@ -901,6 +901,50 @@ async fn strangers_cannot_hold_all_the_places_of_a_makers_onion() {
     assert!(eventually(|| maker.direct() == MAX_LINKS).await);
 }
 
+#[tokio::test]
+async fn a_connection_that_lost_its_place_is_gone_soon_however_slowly_it_is_read() {
+    let directory = TestDirectory::start("regtest", None).await;
+    let maker = join(&[&directory]).await;
+    let (ours, mut theirs) = tokio::io::duplex(16);
+    let stream: BoxedStream = Box::new(ours);
+    let (read, writer) = tokio::io::split(stream);
+    let place = maker.shared.room.enter().unwrap();
+    let number = place.number;
+    let via = Via::Inbound(number, NickIdentity::generate().nick().to_string());
+    let shared = Arc::clone(&maker.shared);
+    start_link(shared, via, BufReader::new(read), writer, None, Some(place));
+    let queue = maker.shared.inbound.lock().unwrap()[&number].1.clone();
+    for _ in 0..100 {
+        queue.try_send("sixteen letters\n".to_string()).unwrap();
+    }
+    drop(queue);
+
+    // The peer takes a line every twenty seconds. That is in time for each, for as long as it has its place.
+    tokio::time::pause();
+    let mut line = [0; 16];
+    for _ in 0..5 {
+        theirs.read_exact(&mut line).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(20)).await;
+    }
+    maker
+        .shared
+        .room
+        .places
+        .lock()
+        .unwrap()
+        .taken
+        .remove(&number);
+    let lost = tokio::time::Instant::now();
+    while theirs.read_exact(&mut line).await.is_ok() {
+        tokio::time::sleep(Duration::from_secs(20)).await;
+    }
+    assert!(
+        lost.elapsed() < Duration::from_secs(90),
+        "{:?}",
+        lost.elapsed()
+    );
+}
+
 /// So much time goes by for the places of `room`.
 fn time_passes(room: &Room, time: Duration) {
     for taken in room.places.lock().unwrap().taken.values_mut() {

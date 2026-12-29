@@ -128,7 +128,8 @@ const LINK_IDLE: Duration = Duration::from_secs(300);
 /// ([`Channel::keep`]). As long as a maker lets a taker wait with its `!auth`, which is longer than with any later
 /// step.
 const LINK_KEPT: Duration = Duration::from_secs(300);
-/// How long one line may take to go out on a direct connection.
+/// How long one line may take to go out on a direct connection, and everything still queued once nobody reads from it
+/// any more.
 const LINK_WRITE: Duration = Duration::from_secs(30);
 
 fn transport(e: impl std::fmt::Display) -> ChannelError {
@@ -1496,21 +1497,34 @@ fn start_link(
         }
         Via::Directory(_) => return,
     }
+    // Dropped when the read task ends.
+    let (reading, read) = oneshot::channel::<()>();
     let write_task = tokio::spawn(async move {
-        while let Some(line) = out_rx.recv().await {
-            // A peer that does not read must not hold the connection open once its place is gone.
-            let written = tokio::time::timeout(LINK_WRITE, async {
-                writer.write_all(line.as_bytes()).await?;
-                writer.flush().await
-            });
-            if !matches!(written.await, Ok(Ok(()))) {
-                break;
+        let write = async {
+            while let Some(line) = out_rx.recv().await {
+                let written = tokio::time::timeout(LINK_WRITE, async {
+                    writer.write_all(line.as_bytes()).await?;
+                    writer.flush().await
+                });
+                if !matches!(written.await, Ok(Ok(()))) {
+                    break;
+                }
             }
+            let _ = tokio::time::timeout(LINK_WRITE, writer.shutdown()).await;
+        };
+        // A peer that takes one line after the other slowly must not hold the connection open once its place is gone.
+        let cut_off = async {
+            let _ = read.await;
+            tokio::time::sleep(LINK_WRITE).await;
+        };
+        tokio::select! {
+            () = write => {}
+            () = cut_off => {}
         }
-        let _ = tokio::time::timeout(LINK_WRITE, writer.shutdown()).await;
     });
     let task_shared = Arc::clone(&shared);
     let read_task = tokio::spawn(async move {
+        let _reading = reading;
         let shared = task_shared;
         let hand_on = async {
             let mut next = first;
