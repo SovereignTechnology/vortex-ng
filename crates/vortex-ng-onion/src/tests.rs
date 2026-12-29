@@ -934,12 +934,13 @@ async fn a_connection_that_lost_its_place_is_gone_soon_however_slowly_it_is_read
         .unwrap()
         .taken
         .remove(&number);
+    // Cut after 30 seconds, it still finds a line at 40 and the end at 60. A cut at 60 would show at 80.
     let lost = tokio::time::Instant::now();
     while theirs.read_exact(&mut line).await.is_ok() {
         tokio::time::sleep(Duration::from_secs(20)).await;
     }
     assert!(
-        lost.elapsed() < Duration::from_secs(90),
+        lost.elapsed() < Duration::from_secs(70),
         "{:?}",
         lost.elapsed()
     );
