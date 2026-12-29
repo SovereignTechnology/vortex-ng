@@ -262,6 +262,13 @@ pub trait Channel: Send + Sync {
         async {}
     }
 
+    /// A maker's round with the peer reached by `route` goes on, and that peer has shown a coin for it. A channel that
+    /// lets anybody connect to it, and runs short of places, keeps this peer's connection for a while. Most have
+    /// nothing to keep.
+    fn keep(&self, route: &Self::Route) {
+        let _ = route;
+    }
+
     /// Wait up to `wait` for the next message.
     fn receive(&mut self, wait: Duration) -> impl Future<Output = Next<Self::Route>> + Send;
 

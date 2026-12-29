@@ -249,6 +249,8 @@ pub enum Sent {
     Withdraw(Pit),
     /// `publish_unlinked`.
     Unlinked(String),
+    /// `keep`.
+    Keep(MockRoute),
 }
 
 /// A channel in memory: a test delivers messages to it through its [`MockHandle`] and reads back what it
@@ -366,6 +368,10 @@ impl Channel for MockChannel {
     // authenticated, as on the onion channel.
     fn first_hand(&self, route: &MockRoute) -> bool {
         self.authenticated || route.0.starts_with("direct")
+    }
+
+    fn keep(&self, route: &MockRoute) {
+        let _ = self.record(Sent::Keep(route.clone()));
     }
 
     async fn listen(&self, offers: bool, public: bool) -> Result<(), ChannelError> {

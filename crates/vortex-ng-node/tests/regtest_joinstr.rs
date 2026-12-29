@@ -23,7 +23,9 @@ use vortex_ng_joinstr::message::PoolMessage;
 use vortex_ng_joinstr::pool::Pool;
 use vortex_ng_joinstr::rules;
 use vortex_ng_joinstr::session::Peer;
-use vortex_ng_node::joinstr::{Hosting, RoundTimes, join_pool, list_pools, pool_client, run_pool};
+use vortex_ng_node::joinstr::{
+    Hosting, RoundTimes, Sought, join_pool, list_pools, pool_client, run_pool,
+};
 use vortex_ng_nostr::client::unix_now;
 use vortex_ng_nostr::socks::Outbound;
 use vortex_ng_nostr::testing::mock_relay;
@@ -176,6 +178,7 @@ async fn pool_round(node: &Node, label: &str, pits: &[Pit], ghost: bool) {
                     since,
                     Duration::from_secs(3),
                     false,
+                    &Sought::named(&pool.public_key),
                 )
                 .await
                 .unwrap();

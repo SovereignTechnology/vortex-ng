@@ -8,7 +8,9 @@ use vortex_ng_chain::{ChainError, CoreRpc};
 use vortex_ng_channel::Channel;
 use vortex_ng_channel::set::ChannelSet;
 use vortex_ng_core::bitcoin::consensus::encode::serialize_hex;
-use vortex_ng_core::bitcoin::{Network, OutPoint, Script, ScriptBuf, Transaction, TxOut, Txid};
+use vortex_ng_core::bitcoin::{
+    FeeRate, Network, OutPoint, Script, ScriptBuf, Transaction, TxOut, Txid,
+};
 use vortex_ng_core::bond::BondValueParams;
 use vortex_ng_core::offer::Pit;
 use vortex_ng_core::sig::InputSigner;
@@ -45,6 +47,34 @@ const BEFORE_ROUND: Duration = Duration::from_secs(60);
 /// The least time a round keeps for filling its makers and signing. With less left before its deadline (the node was
 /// slow over the makers' bonds, or another command held the commitment log), no maker is filled.
 const LEFT_TO_FILL: Duration = Duration::from_secs(180);
+
+/// The most a round pays for mining on the word of the node alone, in sat/vB. A node can be wrong and fees can shoot
+/// up, and neither a mix nor `--yes` asks anybody: above this, the rate has to be given.
+const MOST_ESTIMATED: u64 = 100;
+
+/// The rate of a round's mining fee, in sat per 1,000 weight units: the one `given` in sat/vB, or the node's estimate.
+fn mining_fee_rate(
+    given: Option<u32>,
+    estimate: impl FnOnce() -> Result<Option<FeeRate>, ChainError>,
+) -> Result<u64, Failure> {
+    if let Some(sat_per_vb) = given {
+        return Ok(u64::from(sat_per_vb) * 250);
+    }
+    let Some(rate) = estimate().map_err(failed)? else {
+        return Err(failed(
+            "the node has no fee estimate: give `--fee-rate <sat/vB>`",
+        ));
+    };
+    let rate = rate.to_sat_per_kwu();
+    if rate > MOST_ESTIMATED * 250 {
+        return Err(failed(format!(
+            "the node estimates a mining fee of {} sat/vB, and more than {MOST_ESTIMATED} is not paid on its word \
+             alone: give `--fee-rate <sat/vB>`",
+            rate.div_ceil(250)
+        )));
+    }
+    Ok(rate.max(250))
+}
 
 /// How long a round that gathers offers for `wait` seconds may take: the gathering, and five minutes for the rest.
 fn round_time(wait: u32) -> Duration {
@@ -587,17 +617,7 @@ pub fn coinjoin(
         None => claims,
     };
     let height = pit_wallet.sync(&chain, file.birthday()).map_err(failed)?;
-    let fee_rate_sat_per_kwu = match plan.fee_rate {
-        Some(sat_per_vb) => u64::from(sat_per_vb) * 250,
-        None => match chain.estimate_fee_rate(3).map_err(failed)? {
-            Some(rate) => rate.to_sat_per_kwu().max(250),
-            None => {
-                return Err(failed(
-                    "the node has no fee estimate: give `--fee-rate <sat/vB>`",
-                ));
-            }
-        },
-    };
+    let fee_rate_sat_per_kwu = mining_fee_rate(plan.fee_rate, || chain.estimate_fee_rate(3))?;
     // A coin that a transaction in no block yet spends goes in there too, once it is chosen (`choose_unspent`): it would
     // only end the round further down.
     let mut held = not_to_spend(&claims, plan).map_err(failed)?;
@@ -1142,6 +1162,28 @@ mod tests {
     use super::*;
     use crate::mix::MixNode;
     use crate::testing::{CLOSES, RestartingNode, silent};
+
+    #[test]
+    fn a_mining_fee_out_of_proportion_is_not_paid_on_the_nodes_word() {
+        let rate = |given, estimated: Option<u64>| {
+            let estimate = estimated.map(FeeRate::from_sat_per_kwu);
+            mining_fee_rate(given, || Ok(estimate)).map_err(|e| match e {
+                Failure::Failed(why) | Failure::Usage(why) => why,
+            })
+        };
+        assert_eq!(rate(None, Some(1_300)), Ok(1_300));
+        assert_eq!(rate(None, Some(10)), Ok(250));
+        assert_eq!(rate(None, Some(25_000)), Ok(25_000));
+        let much = rate(None, Some(25_001)).unwrap_err();
+        assert!(
+            much.contains("101 sat/vB") && much.contains("--fee-rate"),
+            "{much}"
+        );
+        assert!(rate(None, None).unwrap_err().contains("--fee-rate"));
+        // What the user gives counts, and the node is not asked.
+        let given = mining_fee_rate(Some(400), || panic!("asked the node"));
+        assert!(matches!(given, Ok(100_000)));
+    }
 
     #[test]
     fn a_round_leaves_regtest_only_on_channels_that_may() {

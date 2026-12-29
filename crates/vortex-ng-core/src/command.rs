@@ -85,7 +85,8 @@ impl Command {
         } else {
             args.split(' ').collect()
         };
-        if fields.iter().any(|f| f.is_empty()) {
+        // An error's text is for people: any number of spaces may be in it.
+        if name != "error" && fields.iter().any(|f| f.is_empty()) {
             return None;
         }
         Some(match (name, fields.as_slice()) {
@@ -288,6 +289,12 @@ mod tests {
             parse_plaintext("!auth Zm9v").unwrap()[0],
             Command::Encrypted { .. }
         ));
+        for text in ["no such offer", "no such offer:  try again", " ", ""] {
+            assert_eq!(
+                parse_plaintext(&format!("!error {text}")).unwrap(),
+                vec![Command::Error(text.into())]
+            );
+        }
     }
 
     #[test]
@@ -306,6 +313,7 @@ mod tests {
             "!auth a!tx b",
             "!sw0reloffer 0 50000 10000000 0 0.00025!auth x",
             "!cancel  3",
+            "!sw0reloffer 0 50000  10000000 0 0.00025",
         ] {
             assert!(parse_plaintext(bad).is_none(), "{bad}");
         }

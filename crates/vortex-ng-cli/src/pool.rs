@@ -24,13 +24,14 @@ use vortex_ng_joinstr::session::{Finished, MAX_PEERS, Peer, SessionError, can_be
 use vortex_ng_maker::SIGNED_HOLD;
 use vortex_ng_node::NodeError;
 use vortex_ng_node::joinstr::{
-    Hosting, LONGEST_OPEN, RoundTimes, join_pool, list_pools, pool_client, run_pool, same_relay,
-    shown,
+    Hosting, LONGEST_OPEN, RoundTimes, Sought, join_pool, list_pools, pool_client, run_pool,
+    same_relay, shown,
 };
 use vortex_ng_nostr::client::unix_now;
 use vortex_ng_nostr::socks::Outbound;
 use vortex_ng_round::claims::Claims;
 use vortex_ng_round::round::{ask_through_restart, runtime};
+use vortex_ng_round::warn;
 use vortex_ng_taker::COINBASE_MATURITY;
 use vortex_ng_wallet::bdk_wallet::LocalOutput;
 use vortex_ng_wallet::{MIXDEPTHS, PitWallet};
@@ -71,19 +72,20 @@ fn usage(why: &str) -> Failure {
     Failure::Usage(why.into())
 }
 
-/// The open pools on `relays`, one per pool key. All the relays are looked at at once, for `wait`.
+/// The open pools on `relays` that are `sought`, one per pool key. All the relays are looked at at once, for `wait`.
 fn gather_pools(
     relays: &[String],
     outbound: &Outbound,
     wait: Duration,
+    sought: &Sought,
 ) -> Result<Vec<Pool>, Failure> {
     let since = unix_now().saturating_sub(LOOKBACK);
     let mut answers = runtime()?.block_on(async {
         let mut looking = JoinSet::new();
         for (n, relay) in relays.iter().cloned().enumerate() {
-            let outbound = outbound.clone();
+            let (outbound, sought) = (outbound.clone(), sought.clone());
             looking.spawn(async move {
-                let pools = list_pools(&relay, &outbound, since, wait, false).await;
+                let pools = list_pools(&relay, &outbound, since, wait, false, &sought).await;
                 (n, relay, pools)
             });
         }
@@ -110,7 +112,7 @@ fn merged(
                     }
                 }
             }
-            Err(e) => eprintln!("vortex-ng: no pools from {relay}: {e}"),
+            Err(e) => warn(format_args!("no pools from {relay}: {e}")),
         }
     }
     if answered {
@@ -123,9 +125,9 @@ fn merged(
 /// `pool` in one line. Its id and its relay are a stranger's text.
 fn describe(pool: &Pool, now: i64) -> String {
     format!(
-        "pool {} ({}): {} sat, {} peers, {} sat/vB, closes in {} min, on {}",
+        "pool {} (key {}): {} sat, {} peers, {} sat/vB, closes in {} min, on {}",
         shown(&pool.id),
-        &pool.public_key[..16],
+        pool.public_key,
         pool.denom_sats(),
         pool.peers,
         pool.fee_rate,
@@ -149,7 +151,8 @@ pub(crate) fn pools(rest: &[String]) -> Result<(), Failure> {
     }
     let wait = args.number("wait", 10, 1..=600).map_err(Failure::Usage)?;
     let outbound = Way::of(&args, None)?.outbound()?;
-    let pools = gather_pools(&relays, &outbound, Duration::from_secs(wait.into()))?;
+    let wait = Duration::from_secs(wait.into());
+    let pools = gather_pools(&relays, &outbound, wait, &Sought::All)?;
     let now = now();
     for pool in &pools {
         println!("{}", describe(pool, now));
@@ -657,23 +660,21 @@ const WALLET_OPTIONS: [&str; 10] = [
     "rpc-password-file",
 ];
 
-/// The one of `pools` that `wanted` names: by its key, or by its id, as it is or as it is shown ([`describe`]). What looks
-/// like a key is not looked for among the ids, because anybody can give a pool any id, the key of another one too.
-fn chosen(pools: &[Pool], wanted: &str) -> Result<Pool, Failure> {
-    let is_key = wanted.len() == 64 && wanted.bytes().all(|b| b.is_ascii_hexdigit());
-    let named = |p: &&Pool| {
-        if is_key {
-            p.public_key.eq_ignore_ascii_case(wanted)
-        } else {
-            p.id == wanted || shown(&p.id) == wanted
-        }
-    };
-    let matching: Vec<&Pool> = pools.iter().filter(named).collect();
+/// The one of `pools` that is `sought`, which the user calls `wanted`.
+fn chosen(pools: &[Pool], wanted: &str, sought: &Sought) -> Result<Pool, Failure> {
+    let matching: Vec<&Pool> = pools.iter().filter(|pool| sought.is(pool)).collect();
     match matching.as_slice() {
         [one] => Ok((*one).clone()),
         [] => Err(failed(format!(
             "no open pool {wanted} on those relays, or none that this command joins: it has to close within a day, \
-             be reached over Tor, take {MAX_PEERS} peers at most and ask for no aut-ct proof"
+             be reached over Tor, take {MAX_PEERS} peers at most and ask for no aut-ct proof{}",
+            match sought {
+                Sought::Id(_) => {
+                    ". A relay with many pools may leave some of them out: with its key in place of its id, it is \
+                     found all the same"
+                }
+                Sought::Key(_) | Sought::All => "",
+            }
         ))),
         several => {
             let keys: Vec<&str> = several.iter().map(|p| p.public_key.as_str()).collect();
@@ -708,8 +709,10 @@ pub(crate) fn join(rest: &[String]) -> Result<(), Failure> {
     }
     let wait = args.number("wait", 10, 1..=600).map_err(Failure::Usage)?;
     let mut setup = setup(&args)?;
-    let pools = gather_pools(&relays, &setup.outbound, Duration::from_secs(wait.into()))?;
-    let pool = chosen(&pools, &wanted)?;
+    let wait = Duration::from_secs(wait.into());
+    let sought = Sought::named(&wanted);
+    let pools = gather_pools(&relays, &setup.outbound, wait, &sought)?;
+    let pool = chosen(&pools, &wanted, &sought)?;
     setup.outbound = way_to(&pool, &relays, &setup.outbound);
     let coin = coin_for(&setup, pool.denom_sats())?;
     let admitted = || {
@@ -860,6 +863,7 @@ mod tests {
 
     #[test]
     fn a_pool_is_named_by_what_is_shown_of_it() {
+        let chosen = |pools: &[Pool], wanted: &str| chosen(pools, wanted, &Sought::named(wanted));
         let long = "y".repeat(500);
         let pools = [
             pool(1, "plain", "wss://a"),
@@ -880,7 +884,12 @@ mod tests {
         // What is shown of two is the same: their keys tell them apart.
         let several = why(chosen(&pools, &shown(&pools[2].id)));
         assert!(several.contains(&key) && several.contains(&pools[3].public_key));
-        assert!(why(chosen(&pools, "other")).starts_with("no open pool other"));
+        // An id may be longer than a key and look like one.
+        let long = "ab".repeat(40);
+        let long_one = [pool(3, &long, "wss://relay.example")];
+        assert_eq!(chosen(&long_one, &long).ok(), Some(long_one[0].clone()));
+        let other = why(chosen(&pools, "other"));
+        assert!(other.starts_with("no open pool other") && other.contains("with its key"));
         // Somebody announces a pool under the id of another, and one more whose id is that one's key.
         let honest = pool(1, "plain", "wss://a");
         let imitated = [
@@ -892,7 +901,8 @@ mod tests {
         for key in [honest.public_key.clone(), honest.public_key.to_uppercase()] {
             assert_eq!(chosen(&imitated, &key).ok(), Some(honest.clone()));
             // The same when that pool is not there.
-            assert!(why(chosen(&imitated[..2], &key)).starts_with("no open pool"));
+            let gone = why(chosen(&imitated[..2], &key));
+            assert!(gone.starts_with("no open pool") && !gone.contains("with its key"));
         }
     }
 

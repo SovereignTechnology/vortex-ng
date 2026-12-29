@@ -113,6 +113,8 @@ pub trait DynChannel: Send + Sync {
     ) -> BoxFuture<'a, Result<(), ChannelError>>;
     /// [`Channel::prepare`], for the peers whose routes are this channel's.
     fn erased_prepare<'a>(&'a self, peers: &'a [(String, AnyRoute)]) -> BoxFuture<'a, ()>;
+    /// [`Channel::keep`]; nothing for a route of another channel.
+    fn erased_keep(&self, route: &AnyRoute);
     /// [`Channel::receive`].
     fn erased_receive(&mut self, wait: Duration) -> BoxFuture<'_, Next<AnyRoute>>;
     /// [`Channel::shutdown`].
@@ -134,6 +136,12 @@ impl<C: Channel> DynChannel for C {
             .0
             .downcast_ref::<C::Route>()
             .is_some_and(|route| Channel::authenticates(self, route))
+    }
+
+    fn erased_keep(&self, route: &AnyRoute) {
+        if let Some(route) = route.0.downcast_ref::<C::Route>() {
+            Channel::keep(self, route);
+        }
     }
 
     fn erased_beyond_regtest(&self) -> bool {
@@ -354,6 +362,12 @@ impl Channel for ChannelSet {
     /// Only when every channel of the set may.
     fn beyond_regtest(&self) -> bool {
         self.channels.iter().all(|c| c.erased_beyond_regtest())
+    }
+
+    fn keep(&self, route: &SetRoute) {
+        if let Some(channel) = self.channels.get(route.channel) {
+            channel.erased_keep(&route.route);
+        }
     }
 
     fn first_hand(&self, route: &SetRoute) -> bool {

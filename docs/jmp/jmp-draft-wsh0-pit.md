@@ -105,6 +105,10 @@ the UTXO binding, that the UTXO's scriptPubKey equals P2WSH of the `wsh0` script
 format, `!fill` and `!hp2` are unchanged. A maker in a `wsh0` round MUST accept both revelation forms and MUST
 apply JMP-0001's age and amount requirements to either.
 
+Either of the two keys may be `P`, so a `wsh0` UTXO has twice the commitments of a P2WPKH one: with three tries for
+each secret, six. Nothing shows that two of them belong to one UTXO before they are opened, so whoever works out how
+many rounds a UTXO lets a taker start has to count six for these.
+
 ### Authentication (`!ioauth`)
 
 The `!ioauth` fields are unchanged except `auth_pubkey`, which in a `wsh0` round is the 132-character lowercase
