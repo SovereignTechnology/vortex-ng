@@ -17,6 +17,7 @@ CORE_SHA256=61545c17c3120fb7412f896d248b11993af04ec8817aad3649c55b2afb044963
 PORT=${VORTEX_NG_REGTEST_PORT:-18443}
 
 repo=$(cd "$(dirname "$0")/../.." && pwd)
+. "$repo/tools/download.sh"
 work=$(mktemp -d)
 pid=
 cleanup() {
@@ -39,7 +40,7 @@ python3 -m venv "$work/venv"
 echo "joinstr ${JOINSTR_COMMIT:0:12}, $("$work/venv/bin/python" --version)"
 
 tarball="bitcoin-${CORE_VERSION}-x86_64-linux-gnu.tar.gz"
-curl -fsSL -o "$work/$tarball" "https://bitcoincore.org/bin/bitcoin-core-${CORE_VERSION}/${tarball}"
+download "https://bitcoincore.org/bin/bitcoin-core-${CORE_VERSION}/${tarball}" "$work/$tarball"
 echo "${CORE_SHA256}  ${work}/${tarball}" | sha256sum -c - >/dev/null
 tar -xzf "$work/$tarball" -C "$work"
 bin=$(dirname "$(find "$work/bitcoin-${CORE_VERSION}" -type f -name bitcoind | head -1)")
