@@ -20,6 +20,7 @@ TARBALL="bitcoin-${VERSION}-x86_64-linux-gnu.tar.gz"
 PORT=${VORTEX_NG_REGTEST_PORT:-18443}
 
 repo=$(cd "$(dirname "$0")/../.." && pwd)
+. "$repo/tools/download.sh"
 work=$(mktemp -d)
 pid=
 cleanup() {
@@ -28,7 +29,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-curl -fsSL -o "$work/$TARBALL" "https://bitcoincore.org/bin/bitcoin-core-${VERSION}/${TARBALL}"
+download "https://bitcoincore.org/bin/bitcoin-core-${VERSION}/${TARBALL}" "$work/$TARBALL"
 echo "${SHA256}  ${work}/${TARBALL}" | sha256sum -c - >/dev/null
 tar -xzf "$work/$TARBALL" -C "$work"
 bitcoind=$(find "$work/bitcoin-${VERSION}" -type f -name bitcoind | head -1)
