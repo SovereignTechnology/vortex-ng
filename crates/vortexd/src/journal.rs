@@ -1134,6 +1134,8 @@ pub(crate) fn owner_only(dir: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::time::Instant;
+
     use vortex_ng_core::bitcoin::secp256k1::{Secp256k1, SecretKey};
     use vortex_ng_core::bitcoin::{CompressedPublicKey, Network};
 
@@ -1153,7 +1155,15 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn done(wallet: &Path) {
-        std::fs::remove_dir_all(wallet.parent().unwrap()).unwrap();
+        let dir = wallet.parent().unwrap();
+        // A thread of the test may still write a file there.
+        let by = Instant::now() + Duration::from_secs(10);
+        while let Err(e) = std::fs::remove_dir_all(dir)
+            && dir.exists()
+        {
+            assert!(Instant::now() < by, "{}: {e}", dir.display());
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// While this is there, the file of `id` in the journal of `wallet` cannot be written.
