@@ -2196,13 +2196,15 @@ async fn a_client_that_gives_up_while_its_relay_is_away_says_so_once_it_is_back(
     ended(&tunnel).await;
 
     // Whoever does wait for the session hears that it did not come about before the relay is back.
-    tunnel.opened_within = Duration::from_secs(2);
+    tunnel.opened_within = Duration::from_secs(3);
     let opening = async {
         let opened = tunnel.open(&place, &identity, NETWORK, 0).await;
         (opened.is_ok(), Instant::now())
     };
     let ((opened, answered), away) = tokio::join!(opening, async {
         connecting().await;
+        // The relay's answer to the `open` has to reach the client first: without it, the client offers it again.
+        tokio::time::sleep(Duration::from_secs(1)).await;
         let away = Instant::now();
         relays.drop_all().await;
         away

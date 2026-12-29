@@ -239,14 +239,15 @@ pub trait Tunnel: Send + Sync + std::fmt::Debug + 'static {
         1
     }
 
-    /// Wait until nothing is left to do for the streams opened so far. A channel that stops drops its streams and
-    /// waits for this a few seconds: the tunnel may have to tell its other end, and the program may end right after.
+    /// Wait until nothing is left to do for the streams opened so far. A channel that stops, or reaches no directory
+    /// when it starts, drops its streams and waits for this a few seconds: the tunnel may have to tell its other end,
+    /// and the program may end right after.
     fn finish(&self) -> TunnelEnd<'_> {
         Box::pin(std::future::ready(()))
     }
 }
 
-/// How long a channel that stops waits for its tunnel ([`Tunnel::finish`]).
+/// How long a channel that stops, or reaches no directory when it starts, waits for its tunnel ([`Tunnel::finish`]).
 const TUNNEL_END: Duration = Duration::from_secs(5);
 /// Most tries one attempt to reach a directory makes through a tunnel, however many ways it has.
 const MAX_ROUTES: usize = 16;
@@ -847,21 +848,21 @@ impl OnionChannel {
         };
         let deadline = tokio::time::Instant::now() + timeout + Duration::from_secs(1);
         let mut failures = Vec::new();
-        loop {
+        let why = loop {
             match tokio::time::timeout_at(deadline, ready_rx.recv()).await {
                 Ok(Some(Ok(()))) => return Ok(channel),
                 Ok(Some(Err(e))) => {
                     failures.push(e);
                     if failures.len() == count {
-                        return Err(transport(format!(
-                            "no directory accepted us: {}",
-                            failures.join("; ")
-                        )));
+                        break format!("no directory accepted us: {}", failures.join("; "));
                     }
                 }
-                Ok(None) | Err(_) => return Err(transport("no directory answered in time")),
+                Ok(None) | Err(_) => break "no directory answered in time".to_string(),
             }
-        }
+        };
+        // The tunnel may still have to tell its other end, and the program may end right after.
+        channel.shutdown().await;
+        Err(transport(why))
     }
 
     /// Send one line to directory `index`.

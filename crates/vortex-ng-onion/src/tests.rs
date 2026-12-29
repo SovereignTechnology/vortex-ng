@@ -272,23 +272,34 @@ impl Tunnel for Stalling {
 }
 
 #[tokio::test]
-async fn a_channel_that_stops_waits_for_its_tunnel_but_not_for_ever() {
+async fn a_channel_that_stops_or_does_not_start_waits_for_its_tunnel_but_not_for_ever() {
     let directory = TestDirectory::start("regtest", None).await;
-    for finishes in [true, false] {
+    for (starts, finishes) in [(true, true), (true, false), (false, true), (false, false)] {
         let (release, stalled) = tokio::sync::watch::channel(false);
         let mut cfg = config(&[&directory], "regtest");
         cfg.tunnel = Some(Arc::new(Stalling { release: stalled }));
-        let maker = OnionChannel::connect(NickIdentity::generate(), cfg, &Outbound::Direct)
-            .await
-            .unwrap();
-        let started = Instant::now();
+        if !starts {
+            // Nobody listens there.
+            cfg.directories[0].port = 1;
+        }
+        let connect = OnionChannel::connect(NickIdentity::generate(), cfg, &Outbound::Direct);
         let released = async {
             tokio::time::sleep(Duration::from_secs(1)).await;
             if finishes {
                 release.send(true).unwrap();
             }
         };
-        tokio::join!(maker.shutdown(), released);
+        let started = if starts {
+            let maker = connect.await.unwrap();
+            let started = Instant::now();
+            tokio::join!(maker.shutdown(), released);
+            started
+        } else {
+            let started = Instant::now();
+            let (connected, ()) = tokio::join!(connect, released);
+            assert!(connected.is_err());
+            started
+        };
         let (least, most) = if finishes { (1, 4) } else { (5, 9) };
         let took = started.elapsed();
         assert!(took >= Duration::from_secs(least), "{took:?}");
