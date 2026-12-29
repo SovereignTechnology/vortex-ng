@@ -16,6 +16,7 @@ use jsonrpc::{Request, Response};
 use vortex_ng_core::bitcoin::Network;
 use vortex_ng_core::bitcoin::base64::Engine;
 use vortex_ng_core::bitcoin::base64::engine::general_purpose::STANDARD;
+use vortex_ng_core::host::{ONION_REFUSED, is_onion};
 
 use crate::{ChainError, chain_error, network_of};
 
@@ -372,6 +373,9 @@ fn url_parts(url: &str) -> Result<((&str, u16), &str, &str), &'static str> {
     };
     if name.is_empty() {
         return Err("a node's URL names a host");
+    }
+    if is_onion(name) {
+        return Err(ONION_REFUSED);
     }
     let port: u16 = match port {
         Some(port) => port
@@ -1068,6 +1072,13 @@ mod tests {
             "",
         ] {
             assert!(url_parts(wrong).is_err(), "{wrong:?}");
+        }
+        for onion in [
+            "http://node.onion:8332",
+            "NODE.Onion.",
+            "node.onion:1/wallet",
+        ] {
+            assert_eq!(url_parts(onion), Err(ONION_REFUSED), "{onion}");
         }
     }
 }

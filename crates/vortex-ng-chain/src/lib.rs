@@ -18,6 +18,7 @@ use vortex_ng_core::bitcoin::hex::FromHex;
 use vortex_ng_core::bitcoin::{
     Amount, Block, BlockHash, FeeRate, Network, OutPoint, ScriptBuf, Transaction, Txid,
 };
+use vortex_ng_core::host::plain;
 
 use crate::http::{Http, Terms, locked};
 
@@ -37,7 +38,7 @@ pub enum ChainError {
     Rpc {
         /// Core's error code.
         code: i32,
-        /// Core's message.
+        /// Core's message, without control characters.
         message: String,
     },
     /// The answer did not have the expected shape.
@@ -129,7 +130,7 @@ fn chain_error(e: jsonrpc::Error) -> ChainError {
     match e {
         jsonrpc::Error::Rpc(e) => ChainError::Rpc {
             code: e.code,
-            message: e.message,
+            message: plain(&e.message),
         },
         // The HTTP side has said what it is.
         jsonrpc::Error::Transport(e) => match e.downcast::<ChainError>() {
@@ -467,6 +468,13 @@ mod tests {
 
     fn rpc(entries: &[(&'static str, Canned)]) -> CoreRpc {
         CoreRpc::with_transport(Fake(entries.iter().cloned().collect()))
+    }
+
+    #[test]
+    fn an_errors_text_cannot_steer_the_terminal() {
+        let node = rpc(&[("getblockchaininfo", Err((-1, "\u{1b}[2Jall\ris well")))]);
+        let why = node.require(Network::Regtest).unwrap_err().to_string();
+        assert!(why.ends_with("-1: ?[2Jall?is well"), "{why:?}");
     }
 
     #[test]

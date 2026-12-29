@@ -58,7 +58,9 @@ crypto_box = "0.9.1"
 nostr = { version = "=0.45.9", default-features = false, features = ["std", "os-rng", "nip04", "nip44", "nip59"] }
 # rust-bitcoin's minimal JSON-RPC client (HTTP over TCP, basic auth) for Core-compatible nodes.
 jsonrpc = "0.21.0"
-serde_json = { version = "1", features = ["raw_value"] }
+# float_roundtrip: a number with 16 or 17 digits is read as every other language reads it. The peers of a joinstr pool
+# have to work out the same amounts from its fee rate.
+serde_json = { version = "1", features = ["raw_value", "float_roundtrip"] }
 # rust-nostr's relay client. 0.45.7 (2026-11-28) is the only unyanked 0.45.x: it fixes a NIP-42 auth bypass in
 # LocalRelay (tests only here), on top of 0.45.6's verification-cache fix. The 7-day rule is met from 2026-12-05.
 nostr-sdk = { version = "=0.45.7" }

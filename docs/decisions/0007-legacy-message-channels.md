@@ -157,15 +157,16 @@ can do to a round, none of which changes what a peer sends.
   because it would leave out every maker that answers through a relay whatever route the `!fill` took
   (JoinMarket-NG's makers), and joinmarket-clientserver's on IRC.
 
-**A maker believes an announced commitment only after a delay** (`MakerConfig::announced_grace`, 300 seconds).
-A `!fill` shows its commitment in plain text to whoever carries it, an `!hp2` announcement is unsigned and free
-to send, and a maker refuses a `!fill` whose commitment it has heard announced. So whoever sees a round's
-`!fill` can announce its commitment before the other makers have read theirs, and they refuse it. A round's
-`!fill`s go out together and its honest announcements follow the first `!ioauth`, so a commitment announced
-moments before a `!fill` is, in practice, that `!fill`'s own. What the refusal is for is a taker using a
-commitment again: it limits how many probing rounds one coin buys, since each coin has three commitments and
-each probe uses one. That is untouched in the case that matters: a maker still refuses a commitment it verified
-itself at once, one loaded from an earlier run, and any announcement older than the window.
+**A maker believes an announced commitment only after a delay** (`MakerConfig::announced_grace`, 300 seconds). A
+`!fill` shows its commitment in plain text to whoever carries it, an `!hp2` announcement is unsigned and free to
+send, and a maker refuses a `!fill` whose commitment it has heard announced. So whoever sees a round's `!fill`
+can announce its commitment before the other makers have read theirs, and they refuse it. A round's `!fill`s go
+out together and its honest announcements follow the first `!ioauth`, so a commitment announced moments before a
+`!fill` is, in practice, that `!fill`'s own. What the refusal is for is a taker using a commitment again: it
+limits how many probing rounds one coin buys, since each coin has three commitments (a `wsh0` coin six: three
+for each of its two keys) and each probe uses one. That is untouched in the case that matters: a maker still
+refuses a commitment it verified itself at once, one loaded from an earlier run, and any announcement older than
+the window.
 
 What the window costs: a commitment can be used against makers, one after another, for up to the window after
 its first announcement. It could already be used against every maker at once, within seconds, by sending all the
