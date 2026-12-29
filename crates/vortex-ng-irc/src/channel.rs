@@ -18,9 +18,9 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, BufReader};
-use tokio::sync::{mpsc, watch};
-use tokio::task::JoinHandle;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, BufReader};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::{JoinHandle, JoinSet};
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 use vortex_ng_channel::socks::{NickConnector, Outbound, send_now};
 use vortex_ng_channel::{Channel, ChannelError, Incoming, MAX_UNLINKED, Next, SideTasks};
@@ -49,6 +49,12 @@ const MAX_BACKOFF: Duration = Duration::from_secs(600);
 /// Silence after which we ping the server, and after which a connection counts as dead.
 const IDLE_PING: Duration = Duration::from_secs(120);
 const DEAD: Duration = Duration::from_secs(300);
+/// How long what is queued may still go out once the channel has stopped: the longest message takes a little over two
+/// minutes at the line rate.
+const LAST_LINES: Duration = Duration::from_secs(150);
+/// How long the connection stays after the last line. The server closes it when it reads our `QUIT`. If we close it
+/// before, with lines from the server that we have not read, what is still on the way can be lost.
+const LINGER: Duration = Duration::from_secs(5);
 
 fn transport(e: impl std::fmt::Display) -> ChannelError {
     ChannelError::Transport(format!("IRC: {e}"))
@@ -290,6 +296,44 @@ async fn register(shared: &Shared) -> Result<(Reader, Writer), String> {
     Ok((reader, write))
 }
 
+/// Write what is queued, at the line rate and a round's lines before `!orderbook` answers, until nobody can queue
+/// anything more; then say goodbye and close the connection. `session` tells when nobody reads from it any more.
+async fn write_lines(
+    mut writer: impl AsyncWrite + Unpin,
+    mut round: mpsc::Receiver<String>,
+    mut bulk: mpsc::Receiver<String>,
+    session: oneshot::Receiver<()>,
+) {
+    let write = async {
+        let mut pacer = Pacer::default();
+        let mut goodbye = build("QUIT", &["bye"]);
+        loop {
+            let queued = tokio::select! {
+                biased;
+                Some(line) = round.recv() => Some(line),
+                Some(line) = bulk.recv() => Some(line),
+                else => None,
+            };
+            let Some(line) = queued.or_else(|| goodbye.take()) else {
+                break;
+            };
+            tokio::time::sleep_until(pacer.slot(Instant::now()).into()).await;
+            if send_now(&mut writer, line.as_bytes()).await.is_err() {
+                return;
+            }
+        }
+        tokio::time::sleep(LINGER).await;
+    };
+    let cut_off = async {
+        let _ = session.await;
+        tokio::time::sleep(LAST_LINES).await;
+    };
+    tokio::select! {
+        () = write => {}
+        () = cut_off => {}
+    }
+}
+
 /// One connection's life. `ready` hears of the first registration's outcome.
 async fn session(
     shared: &Shared,
@@ -299,7 +343,7 @@ async fn session(
         .await
         .map_err(|_| "registration timed out".to_string())
         .and_then(|r| r);
-    let (mut reader, mut writer) = match registered {
+    let (mut reader, writer) = match registered {
         Ok(io) => io,
         Err(e) => {
             if let Some(ready) = ready.take() {
@@ -308,9 +352,13 @@ async fn session(
             return Err(e);
         }
     };
-    let (out_tx, mut out_rx) = mpsc::channel::<String>(OUTBOX);
-    let (bulk_tx, mut bulk_rx) = mpsc::channel::<String>(BULK_QUEUE);
+    let (out_tx, out_rx) = mpsc::channel::<String>(OUTBOX);
+    let (bulk_tx, bulk_rx) = mpsc::channel::<String>(BULK_QUEUE);
     if let Ok(mut slot) = shared.writer.lock() {
+        // A channel that stops says so first, then takes the queues away: put here later, they would stay.
+        if shared.stop.load(Ordering::SeqCst) {
+            return Err("stopped".into());
+        }
         *slot = Some(Writers {
             round: out_tx.clone(),
             bulk: bulk_tx,
@@ -319,38 +367,25 @@ async fn session(
     if let Some(ready) = ready.take() {
         let _ = ready.send(Ok(())).await;
     }
-    // The writer keeps to the line rate, and a round's lines go before `!orderbook` answers.
-    let write_task = tokio::spawn(async move {
-        let mut pacer = Pacer::default();
+    // These two go with this session, also when the channel stops in the middle of it. The writer ends once nobody can
+    // queue anything more, and the pinger can.
+    let (_reading, read) = oneshot::channel::<()>();
+    let mut pinger = JoinSet::new();
+    let write_task = tokio::spawn(write_lines(writer, out_rx, bulk_rx, read));
+    let nick = shared.identity.nick();
+    let (idle_tx, idle_rx) = watch::channel(Instant::now());
+    let out = out_tx.clone();
+    pinger.spawn(async move {
         loop {
-            let line = tokio::select! {
-                biased;
-                Some(line) = out_rx.recv() => line,
-                Some(line) = bulk_rx.recv() => line,
-                else => break,
-            };
-            tokio::time::sleep_until(pacer.slot(Instant::now()).into()).await;
-            if send_now(&mut writer, line.as_bytes()).await.is_err() {
+            tokio::time::sleep(IDLE_PING).await;
+            if idle_rx.borrow().elapsed() >= IDLE_PING
+                && let Some(ping) = build("PING", &["vortex-ng"])
+                && out.send(ping).await.is_err()
+            {
                 break;
             }
         }
     });
-    let nick = shared.identity.nick();
-    let (idle_tx, idle_rx) = watch::channel(Instant::now());
-    let pinger = {
-        let out = out_tx.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(IDLE_PING).await;
-                if idle_rx.borrow().elapsed() >= IDLE_PING
-                    && let Some(ping) = build("PING", &["vortex-ng"])
-                    && out.send(ping).await.is_err()
-                {
-                    break;
-                }
-            }
-        })
-    };
     let result = loop {
         let line = match tokio::time::timeout(DEAD, read_line(&mut reader)).await {
             Ok(Ok(line)) => line,
@@ -395,7 +430,6 @@ async fn session(
         *slot = None;
     }
     write_task.abort();
-    pinger.abort();
     result
 }
 
@@ -730,15 +764,103 @@ impl Channel for IrcChannel {
 
     async fn shutdown(&self) {
         self.shared.stop.store(true, Ordering::SeqCst);
-        if let Ok(mut writer) = self.shared.writer.lock()
-            && let Some(quit) = build("QUIT", &["bye"])
-            && let Some(w) = writer.take()
-        {
-            let _ = w.round.try_send(quit);
+        // The writer sends what is queued, then our goodbye.
+        if let Ok(mut writer) = self.shared.writer.lock() {
+            *writer = None;
         }
         if let Ok(mut tasks) = self.tasks.lock() {
             for task in tasks.drain(..) {
                 task.abort();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::AsyncReadExt;
+
+    use super::*;
+    use crate::testing::TestIrc;
+
+    async fn join(irc: &TestIrc) -> IrcChannel {
+        let config = IrcConfig {
+            server: irc.server(),
+            network: "regtest".into(),
+            timeout: Duration::from_secs(5),
+        };
+        IrcChannel::connect(NickIdentity::generate(), config, &Outbound::Direct)
+            .await
+            .unwrap()
+    }
+
+    /// Whether `irc` has `count` connections within so many seconds.
+    async fn comes_to(irc: &TestIrc, count: usize, seconds: u64) -> bool {
+        for _ in 0..seconds * 20 {
+            if irc.connections() == count {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn a_channel_that_stops_or_is_dropped_says_goodbye_and_closes_its_connection() {
+        let irc = TestIrc::start(None).await;
+        let (stopped, dropped) = (join(&irc).await, join(&irc).await);
+        let nicks = [stopped.nick().to_string(), dropped.nick().to_string()];
+        assert_eq!(irc.connections(), 2);
+        stopped.shutdown().await;
+        drop(dropped);
+        // The server has the goodbye soon, and our side is closed a little after it.
+        assert!(comes_to(&irc, 0, LINGER.as_secs() + 10).await);
+        for nick in nicks {
+            assert!(irc.received().contains(&(nick, "QUIT bye".to_string())));
+        }
+        drop(stopped);
+    }
+
+    #[tokio::test]
+    async fn a_connection_made_while_the_channel_stops_is_not_kept() {
+        let irc = TestIrc::start(None).await;
+        let channel = join(&irc).await;
+        channel.shutdown().await;
+        assert!(comes_to(&irc, 0, LINGER.as_secs() + 10).await);
+        // One more registration was under way.
+        let late = async { session(&channel.shared, &mut None).await };
+        let ended = tokio::time::timeout(Duration::from_secs(10), late).await;
+        assert_eq!(ended.unwrap(), Err("stopped".to_string()));
+        assert!(channel.shared.writer.lock().unwrap().is_none());
+        assert!(comes_to(&irc, 0, 5).await);
+    }
+
+    /// A server reads what is queued at the line rate, and one that takes nothing more is left in the end.
+    #[tokio::test(start_paused = true)]
+    async fn the_last_lines_go_out_but_not_for_ever() {
+        for takes in [true, false] {
+            let (ours, mut theirs) = tokio::io::duplex(8);
+            let (round, rounds) = mpsc::channel(OUTBOX);
+            let (bulk, bulks) = mpsc::channel(BULK_QUEUE);
+            let (reading, read) = oneshot::channel::<()>();
+            bulk.try_send("an answer\r\n".to_string()).unwrap();
+            for line in ["one\r\n", "two\r\n"] {
+                round.try_send(line.to_string()).unwrap();
+            }
+            drop((round, bulk, reading));
+            let started = tokio::time::Instant::now();
+            let write = write_lines(ours, rounds, bulks, read);
+            let took = async {
+                tokio::time::timeout(2 * LAST_LINES, write).await.unwrap();
+                started.elapsed()
+            };
+            let mut heard = String::new();
+            if takes {
+                let (took, _) = tokio::join!(took, theirs.read_to_string(&mut heard));
+                assert!(took >= LINGER && took < LINGER + Duration::from_secs(5));
+                assert_eq!(heard, "one\r\ntwo\r\nan answer\r\nQUIT bye\r\n");
+            } else {
+                assert_eq!(took.await.as_secs(), LAST_LINES.as_secs());
             }
         }
     }

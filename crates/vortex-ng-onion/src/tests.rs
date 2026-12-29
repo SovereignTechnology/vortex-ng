@@ -1043,6 +1043,204 @@ async fn inbound_peers_are_held_to_their_handshake() {
     ));
 }
 
+/// Whether the other side closes `conn` in time, with nothing said before.
+async fn closed(conn: &mut (impl AsyncRead + Unpin), limit: Duration) -> bool {
+    let read = tokio::time::timeout(limit, conn.read(&mut [0; 1])).await;
+    matches!(read, Ok(Ok(0) | Err(_)))
+}
+
+/// The channel is just about to stop: whoever wants to start something waits for it, and finds it stopped. The thread
+/// needs nothing of the runtime, whose own may be among those that wait.
+fn about_to_stop<T: Send + 'static>(
+    shared: &Arc<Shared>,
+    meanwhile: impl FnOnce() -> T + Send + 'static,
+) -> std::thread::JoinHandle<T> {
+    let shared = Arc::clone(shared);
+    let (hold, held) = std::sync::mpsc::channel();
+    let stopping = std::thread::spawn(move || {
+        let _starting = shared.starting.lock();
+        hold.send(()).unwrap();
+        let done = meanwhile();
+        std::thread::sleep(Duration::from_millis(300));
+        shared.stop.store(true, Ordering::SeqCst);
+        done
+    });
+    held.recv().unwrap();
+    stopping
+}
+
+fn no_link_task(channel: &OnionChannel) -> bool {
+    channel.shared.link_tasks.lock().unwrap().is_empty()
+}
+
+/// A handshake may end while the channel stops: the connection does not start any more.
+#[tokio::test]
+async fn no_direct_connection_starts_while_the_channel_stops() {
+    let directory = TestDirectory::start("regtest", None).await;
+    let maker = serving_maker(&directory, NickIdentity::generate()).await;
+    let stopping = about_to_stop(&maker.shared, || ());
+    let peer = || NickIdentity::generate().nick().to_string();
+    let mut starts = Vec::new();
+    for via in [Via::Peer(peer()), Via::Inbound(0, peer())] {
+        let (ours, theirs) = tokio::io::duplex(1024);
+        let ours: BoxedStream = Box::new(ours);
+        let (read, writer) = tokio::io::split(ours);
+        let shared = Arc::clone(&maker.shared);
+        let start = move || start_link(shared, via, BufReader::new(read), writer, None, None);
+        starts.push((tokio::task::spawn_blocking(start), theirs));
+    }
+    for (start, mut theirs) in starts {
+        start.await.unwrap();
+        assert!(closed(&mut theirs, WAIT).await);
+    }
+    stopping.join().unwrap();
+    assert_eq!(maker.shared.link_count(), 0);
+    assert!(no_link_task(&maker));
+}
+
+/// A peer may connect while the channel stops: it is not taken any more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_peer_that_connects_while_the_channel_stops_is_not_taken() {
+    let directory = TestDirectory::start("regtest", None).await;
+    let maker = serving_maker(&directory, NickIdentity::generate()).await;
+    let location = maker.location().unwrap().to_string();
+    let connect = move || std::net::TcpStream::connect(location).unwrap();
+    let conn = about_to_stop(&maker.shared, connect).join().unwrap();
+    conn.set_nonblocking(true).unwrap();
+    let mut conn = TcpStream::from_std(conn).unwrap();
+    assert!(closed(&mut conn, WAIT).await);
+    assert!(no_link_task(&maker));
+}
+
+/// Nor do we connect to a peer once the channel stops, and an attempt that is under way ends with the channel.
+#[tokio::test]
+async fn a_channel_that_stops_connects_to_no_peer() {
+    let directory = TestDirectory::start("regtest", None).await;
+    let maker = NickIdentity::generate();
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let location = listener.local_addr().unwrap().to_string();
+    let (taker, route) = taker_with_route(&directory, &maker, Some(location)).await;
+    let peers = [(maker.nick().to_string(), route)];
+    // The peer hears our handshake and says nothing. The attempt would wait two seconds for its answer.
+    let hears = async {
+        let mut conn = BufReader::new(listener.accept().await.unwrap().0);
+        assert_eq!(read_line(&mut conn).await.unwrap().0, HANDSHAKE);
+        conn
+    };
+    let mut conn = tokio::select! {
+        conn = hears => conn,
+        () = taker.prepare(&peers) => panic!("it did not wait for the answer"),
+    };
+    let stopping = about_to_stop(&taker.shared, || ());
+    let before = taker.shared.link_tasks.lock().unwrap().len();
+    taker.prepare(&peers).await;
+    assert_eq!(
+        (before, taker.shared.link_tasks.lock().unwrap().len()),
+        (1, 1)
+    );
+    stopping.join().unwrap();
+    drop(taker);
+    assert!(closed(&mut conn, Duration::from_secs(1)).await);
+}
+
+/// A stream whose other end takes nothing more once it is told so.
+struct Jammed {
+    conn: TcpStream,
+    jam: Arc<Jam>,
+}
+
+#[derive(Debug, Default)]
+struct Jam {
+    takes_nothing: AtomicBool,
+    closed: AtomicBool,
+}
+
+impl AsyncRead for Jammed {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.conn).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Jammed {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        if self.jam.takes_nothing.load(Ordering::SeqCst) {
+            return Poll::Pending;
+        }
+        Pin::new(&mut self.conn).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.conn).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.conn).poll_shutdown(cx)
+    }
+}
+
+impl Drop for Jammed {
+    fn drop(&mut self) {
+        self.jam.closed.store(true, Ordering::SeqCst);
+    }
+}
+
+/// A tunnel of [`Jammed`] streams.
+#[derive(Debug)]
+struct Jams(Arc<Jam>);
+
+impl Tunnel for Jams {
+    fn open<'a>(
+        &'a self,
+        directory: &'a Directory,
+        _identity: &'a NickIdentity,
+        _network: &'a str,
+        _route: usize,
+    ) -> TunnelFuture<'a> {
+        Box::pin(async move {
+            let conn = TcpStream::connect((directory.host.as_str(), directory.port))
+                .await
+                .map_err(|e| e.to_string())?;
+            let jam = Arc::clone(&self.0);
+            let stream: BoxedStream = Box::new(Jammed { conn, jam });
+            Ok(stream)
+        })
+    }
+
+    fn finish(&self) -> TunnelEnd<'_> {
+        Box::pin(async {})
+    }
+}
+
+#[tokio::test]
+async fn a_directory_that_takes_nothing_more_is_left_once_the_channel_has_stopped() {
+    let directory = TestDirectory::start("regtest", None).await;
+    let jam = Arc::new(Jam::default());
+    let mut cfg = config(&[&directory], "regtest");
+    cfg.tunnel = Some(Arc::new(Jams(Arc::clone(&jam))));
+    let maker = OnionChannel::connect(NickIdentity::generate(), cfg, &Outbound::Direct)
+        .await
+        .unwrap();
+    jam.takes_nothing.store(true, Ordering::SeqCst);
+    maker.ask_orderbook().await.unwrap();
+    // Long enough for the line to be under way when the channel stops.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    maker.shutdown().await;
+    assert!(!jam.closed.load(Ordering::SeqCst));
+    tokio::time::pause();
+    tokio::time::sleep(LINK_WRITE + Duration::from_secs(1)).await;
+    assert!(jam.closed.load(Ordering::SeqCst));
+}
+
 /// A connection to the maker at `location` that has said `who`'s handshake and heard the maker's.
 async fn greeted(location: &str, who: &NickIdentity) -> BufReader<TcpStream> {
     let mut conn = BufReader::new(TcpStream::connect(location).await.unwrap());
