@@ -34,6 +34,11 @@ impl Scratch {
         self.0.join(name).to_str().unwrap().to_string()
     }
 
+    /// A password file, with a password made up for this test.
+    fn password(&self) -> String {
+        self.secret("password", &format!("{:016x}", random_u64()))
+    }
+
     /// A file only we can read, as secrets must be.
     fn secret(&self, name: &str, contents: &str) -> String {
         let path = self.path(name);
@@ -229,7 +234,7 @@ fn a_new_wallet_is_written_once_and_read_back() {
 #[test]
 fn a_new_wallet_takes_over_no_claims_of_another() {
     let scratch = Scratch::new("claims");
-    let (wallet, password) = (scratch.path("wallet.json"), scratch.secret("pw", "pw"));
+    let (wallet, password) = (scratch.path("wallet.json"), scratch.password());
     let claims = format!("{wallet}.claims");
     let make = || {
         vortex(&[
@@ -355,7 +360,7 @@ fn restoring_gives_the_same_wallet() {
 fn an_address_that_was_shown_is_marked_and_new_ones_can_be_had() {
     let scratch = Scratch::new("shown");
     let wallet = scratch.path("wallet.json");
-    let password = scratch.secret("password", "a wallet password");
+    let password = scratch.password();
     let mnemonic = scratch.secret("words", WORDS);
     let made = vortex(&[
         "wallet",

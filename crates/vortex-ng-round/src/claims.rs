@@ -468,18 +468,25 @@ impl Claims {
             Ok(((first, unused), (fresh > 0).then(|| end - 1)))
         };
         // Whoever may not write to the file can still see those that are in it.
-        if let (shown, None) = self.with_lock(false, |state, _| (wanted(state), false))?? {
-            return Ok(shown);
-        }
-        self.with_lock(true, |state, _| match wanted(state) {
-            Ok((shown, last)) => {
-                if let Some(last) = last {
-                    state.issued.insert(key.clone(), last);
+        let (mut shown, last) = self.with_lock(false, |state, _| (wanted(state), false))??;
+        if last.is_some() {
+            let (now, written) = self.with_lock(true, |state, _| match wanted(state) {
+                Ok((shown, last)) => {
+                    if let Some(last) = last {
+                        state.issued.insert(key.clone(), last);
+                    }
+                    (Ok((shown, last.is_some())), last.is_some())
                 }
-                (Ok(shown), last.is_some())
+                Err(why) => (Err(why), false),
+            })??;
+            if written {
+                return Ok(now);
             }
-            Err(why) => (Err(why), false),
-        })?
+            shown = now;
+        }
+        // Another command took them all down. Its last step may have failed: the disk may not have the file for good.
+        crate::files::settle(&self.path).map_err(|e| format!("{}: {e}", self.path.display()))?;
+        Ok(shown)
     }
 
     /// The next address of `mixdepth`'s receiving or change chain that no command has handed out, written
@@ -878,6 +885,27 @@ mod tests {
         assert_eq!(show(5, false), Ok((0, MAX_INDEX + 1)));
         assert!(show(1, true).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_address_is_shown_again_only_when_the_disk_has_it() {
+        let (dir, wallet) = wallet_in_new_dir("settled");
+        let claims = Claims::open(&wallet).unwrap();
+        let mode = |mode| std::fs::Permissions::from_mode(mode);
+        claims.show(Pit::Sw0, (0, false), 3, false).unwrap();
+        // A directory that takes files and cannot be opened: the last step of writing one fails, each time.
+        std::fs::set_permissions(&dir, mode(0o300)).unwrap();
+        if std::fs::read_dir(&dir).is_err() {
+            assert!(claims.show(Pit::Sw0, (0, false), 5, false).is_err());
+            assert!(claims.show(Pit::Sw0, (0, false), 5, false).is_err());
+        } else {
+            eprintln!("not checked: root opens every directory");
+        }
+        // Whoever may not write there sees what was taken down.
+        std::fs::set_permissions(&dir, mode(0o100)).unwrap();
+        assert!(claims.show(Pit::Sw0, (0, false), 3, false).is_ok());
+        std::fs::set_permissions(&dir, mode(0o700)).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

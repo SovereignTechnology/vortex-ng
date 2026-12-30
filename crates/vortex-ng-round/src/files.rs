@@ -6,10 +6,12 @@ use std::io::{self, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, fchown};
 use std::path::{Path, PathBuf};
 
-use rustix::fs::OFlags;
+use rustix::fs::{Access, OFlags, access};
 
 /// Times [`lock_plain`] opens a file that others keep replacing.
 const LOCK_TRIES: usize = 1000;
+/// Links that are followed to a wallet file. Linux itself follows no more.
+const MOST_LINKS: usize = 40;
 
 fn refused() -> io::Error {
     io::Error::other("not a plain file (a symbolic link is not followed)")
@@ -92,8 +94,8 @@ fn keep_owner(file: &File, path: &Path) -> io::Result<()> {
 
 /// Where the file beside the wallet file `wallet` whose name ends in `suffix` is: beside the wallet itself, also when
 /// `wallet` is a link to it. All commands on one wallet have to find the same files, by whatever name each was given
-/// it: what one of them wrote where the others do not look would be lost on them. So one that lies beside the link,
-/// where earlier versions made it, is an error.
+/// it: what one of them wrote where the others do not look would be lost on them. So one that lies beside the link, or
+/// beside another one that it leads through, is an error: earlier versions made it there.
 pub fn beside(wallet: &Path, suffix: &str) -> Result<PathBuf, String> {
     let named = |wallet: &Path| {
         let mut path = wallet.as_os_str().to_owned();
@@ -106,15 +108,60 @@ pub fn beside(wallet: &Path, suffix: &str) -> Result<PathBuf, String> {
     }
     let itself = std::fs::canonicalize(wallet).map_err(|e| format!("{}: {e}", wallet.display()))?;
     let path = named(&itself);
-    match std::fs::symlink_metadata(&given) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(path),
-        Err(e) => Err(format!("{}: {e}", given.display())),
-        Ok(_) => Err(format!(
-            "{} lies beside a link to the wallet, and is only read beside the wallet itself: move it to {}, or add its \
-             lines to that file if there is one",
-            given.display(),
-            path.display()
-        )),
+    let mut link = wallet.to_owned();
+    for _ in 0..=MOST_LINKS {
+        let next = match std::fs::read_link(&link) {
+            // Not a link: this is the wallet.
+            Err(e) if e.kind() == io::ErrorKind::InvalidInput => return Ok(path),
+            next => next.map_err(|e| format!("{}: {e}", link.display()))?,
+        };
+        let made = named(&link);
+        match std::fs::symlink_metadata(&made) {
+            // No file has a name that is too long, either.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::InvalidFilename
+                ) => {}
+            Err(e) => return Err(format!("{}: {e}", made.display())),
+            Ok(_) => {
+                return Err(format!(
+                    "{} lies beside a link to the wallet, and is only read beside the wallet itself: move it to {}, or \
+                     add its lines to that file if there is one",
+                    made.display(),
+                    path.display()
+                ));
+            }
+        }
+        link = directory(&link).join(next);
+    }
+    Err(format!("{}: too many links", wallet.display()))
+}
+
+/// The directory `path` is in.
+fn directory(path: &Path) -> &Path {
+    match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    }
+}
+
+/// Have the disk keep the name of `path`, a file that [`replace`] has written. Its last step can fail, and a crash can
+/// then bring the file back as it was before, though everybody reads the new one until then. Whoever can neither do
+/// this nor write to the directory is told of nothing: another user has put the file there, or nobody can change it.
+pub fn settle(path: &Path) -> io::Result<()> {
+    let dir = directory(path);
+    let done = File::open(dir).and_then(|dir| dir.sync_all());
+    match done {
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::PermissionDenied | io::ErrorKind::InvalidInput
+            ) && access(dir, Access::WRITE_OK).is_err() =>
+        {
+            Ok(())
+        }
+        done => done,
     }
 }
 
@@ -176,10 +223,7 @@ pub fn replace(path: &Path, text: &str) -> io::Result<()> {
     }
     put?;
     // The new name reaches the disk with the directory.
-    match path.parent() {
-        Some(dir) if !dir.as_os_str().is_empty() => File::open(dir)?.sync_all(),
-        _ => File::open(".")?.sync_all(),
-    }
+    File::open(directory(path))?.sync_all()
 }
 
 #[cfg(test)]
@@ -285,6 +329,33 @@ mod tests {
             "{why}"
         );
         assert_eq!(beside(&link, ".avoid").unwrap(), dir.join("w.avoid"));
+        // Nor one beside a link on the way, which may be in another directory.
+        let far = dir.join("far");
+        std::fs::create_dir(&far).unwrap();
+        std::os::unix::fs::symlink("../link", far.join("w")).unwrap();
+        for (made, by) in [("between.podle", &link), ("link.podle", &far.join("w"))] {
+            assert_eq!(beside(by, ".podle").unwrap(), dir.join("w.podle"));
+            std::fs::write(dir.join(made), "").unwrap();
+            let why = beside(by, ".podle").unwrap_err();
+            assert!(why.contains(made), "{why}");
+            std::fs::remove_file(dir.join(made)).unwrap();
+        }
+        // As many links as the system follows, and one whose name leaves no room for the file's.
+        let mut last = wallet.clone();
+        for n in 0..MOST_LINKS {
+            let next = dir.join(if n == 7 {
+                "n".repeat(255)
+            } else {
+                format!("chain-{n}")
+            });
+            std::os::unix::fs::symlink(&last, &next).unwrap();
+            last = next;
+        }
+        assert!(File::open(&last).is_ok());
+        assert_eq!(beside(&last, ".podle").unwrap(), dir.join("w.podle"));
+        // The one beside the wallet itself is where it belongs.
+        std::fs::write(dir.join("w.podle"), "").unwrap();
+        assert_eq!(beside(&link, ".podle").unwrap(), dir.join("w.podle"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
