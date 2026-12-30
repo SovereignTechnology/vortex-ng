@@ -1500,16 +1500,46 @@ async fn a_maker_answers_others_while_one_askers_relay_is_silent() {
 /// A third maker announces an offer and then never answers its `!fill`: a taker allowed to go on with two does.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_round_goes_on_without_a_maker_that_never_answers() {
-    round_without_the_third_maker(true).await;
+    round_without_the_third_maker(true, 2).await.finished();
+}
+
+/// The same, and the taker needs all three. The two that answered do not keep their coins for it for as long as it has.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_round_that_needs_a_silent_maker_ends_before_the_others_let_go() {
+    let ended = round_without_the_third_maker(true, 3).await;
+    match ended.round {
+        Err(NodeError::Taker(TakerError::Maker(nick, _))) => assert_eq!(nick, ended.third),
+        other => panic!("{other:?}"),
+    }
+    assert!(ended.left > Duration::from_secs(25), "{:?}", ended.left);
 }
 
 /// The same with a third maker whose offer names only a relay that nobody can reach, so that no `!fill` gets there.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_round_goes_on_without_a_maker_its_fill_cannot_reach() {
-    round_without_the_third_maker(false).await;
+    round_without_the_third_maker(false, 2).await.finished();
 }
 
-async fn round_without_the_third_maker(reachable: bool) {
+/// How a round of three makers ended whose third one gives no answer.
+struct WithoutTheThird {
+    round: Result<Transaction, NodeError>,
+    makers: usize,
+    third: String,
+    /// The time the round had left.
+    left: Duration,
+}
+
+impl WithoutTheThird {
+    /// The other two and the taker have finished it.
+    fn finished(self) {
+        let tx = self.round.unwrap();
+        assert_eq!(self.makers, 2);
+        assert_eq!(tx.input.len(), 3);
+        assert!(tx.input.iter().all(|i| !i.witness.is_empty()));
+    }
+}
+
+async fn round_without_the_third_maker(reachable: bool, min_makers: usize) -> WithoutTheThird {
     let relay = mock_relay().await;
     let url = relay.url().await.to_string();
     let pit = Pit::Sw0;
@@ -1520,7 +1550,12 @@ async fn round_without_the_third_maker(reachable: bool) {
     let mut taker_wallet = funded(pit, "left-taker", 600_000, None, 110, &mut utxos);
     let chain = SharedChain(Arc::new(utxos));
     // Half a minute goes by before a `!fill` that cannot go is given up.
-    let until = Instant::now() + Duration::from_secs(if reachable { 24 } else { 75 });
+    let time = match (reachable, min_makers) {
+        (false, _) => 75,
+        (true, 3) => 75,
+        (true, _) => 24,
+    };
+    let until = Instant::now() + Duration::from_secs(time);
     let mut handles = Vec::new();
     for (i, wallet) in maker_wallets.into_iter().enumerate() {
         let (chain, url) = (chain.clone(), url.clone());
@@ -1552,6 +1587,7 @@ async fn round_without_the_third_maker(reachable: bool) {
     .await
     .unwrap();
     silent.listen(false, true).await.unwrap();
+    let third = silent.nick().to_string();
     let quiet = tokio::spawn(async move {
         while Instant::now() < until {
             let next = silent.receive(Duration::from_millis(200)).await;
@@ -1604,7 +1640,7 @@ async fn round_without_the_third_maker(reachable: bool) {
         change,
     )
     .unwrap()
-    .allow_fewer_makers(2)
+    .allow_fewer_makers(min_makers)
     .unwrap();
     let mut client = NickClient::connect(
         taker_keys,
@@ -1615,7 +1651,7 @@ async fn round_without_the_third_maker(reachable: bool) {
     )
     .await
     .unwrap();
-    let tx = run_taker(
+    let round = run_taker(
         &mut taker,
         &taker_wallet,
         &mut client,
@@ -1624,14 +1660,17 @@ async fn round_without_the_third_maker(reachable: bool) {
         Duration::from_secs(3),
         until,
     )
-    .await
-    .unwrap();
-    assert_eq!(taker.makers_in_round(), 2);
-    assert_eq!(tx.input.len(), 3);
-    assert!(tx.input.iter().all(|i| !i.witness.is_empty()));
+    .await;
+    let left = until.saturating_duration_since(Instant::now());
     quiet.abort();
     for handle in handles {
         handle.abort();
+    }
+    WithoutTheThird {
+        round,
+        makers: taker.makers_in_round(),
+        third,
+        left,
     }
 }
 
@@ -2333,10 +2372,11 @@ async fn one_bond_shown_by_many_nicks_does_not_keep_out_another() {
     assert_eq!(asked, 2, "once per bond, not per nick");
 }
 
-/// A mock channel whose `!fill`s all wait until `parties` of them have been asked for: sent one after
-/// another, the first would wait for ever.
+/// A mock channel whose lines with `command` all wait until as many of them as `gate` has places have been asked
+/// for: sent one after another, the first would wait for ever.
 struct Together {
     channel: vortex_ng_channel::testing::MockChannel,
+    command: &'static str,
     gate: Arc<tokio::sync::Barrier>,
 }
 
@@ -2362,7 +2402,7 @@ impl Channel for Together {
         command: &str,
         body: &str,
     ) -> Result<(), ChannelError> {
-        if command == "fill" {
+        if command == self.command {
             self.gate.wait().await;
         }
         self.channel.send_private(route, to, command, body).await
@@ -2400,6 +2440,7 @@ async fn the_fills_of_a_round_go_out_together() {
     let (channel, handle) = mock_channel("J5taker", false);
     let client = Together {
         channel,
+        command: "fill",
         gate: Arc::new(tokio::sync::Barrier::new(3)),
     };
     let nicks = ["J5makerA", "J5makerB", "J5makerC"];
@@ -2419,7 +2460,7 @@ async fn the_fills_of_a_round_go_out_together() {
     // Sent one at a time, the first waits for the other two, which never start.
     let unreached = tokio::time::timeout(
         Duration::from_secs(10),
-        send_fills(&client, &peers, &chain, fills),
+        send_at_once(&client, &peers, &chain, fills),
     )
     .await
     .expect("every fill is asked for before any has gone");
@@ -2430,6 +2471,103 @@ async fn the_fills_of_a_round_go_out_together() {
         .filter(|s| matches!(s, Sent::Private { command, .. } if command == "fill"))
         .count();
     assert_eq!(filled, 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_transaction_of_a_round_goes_to_its_makers_together() {
+    use vortex_ng_channel::testing::{Sent, mock_channel};
+    use vortex_ng_core::nick::NickIdentity;
+
+    let pit = Pit::Sw0;
+    let mut utxos = HashMap::new();
+    let (channel, handle) = mock_channel("J5taker", false);
+    let mut makers = Vec::new();
+    for i in 0..2u8 {
+        let wallet = funded(
+            pit,
+            &format!("together{i}"),
+            500_000,
+            None,
+            150 + i,
+            &mut utxos,
+        );
+        let line = format!("{i} 10000 10000000 100 500");
+        let offer = Offer::parse("sw0absoffer", &line).unwrap();
+        let maker = Maker::new(MakerConfig::new(vec![offer]), wallet).unwrap();
+        let identity = NickIdentity::generate();
+        handle.deliver_private(&identity, "J5taker", "sw0absoffer", &line, "a");
+        makers.push((identity, maker));
+    }
+    let mut taker_wallet = funded(pit, "together-taker", 600_000, None, 152, &mut utxos);
+    let chain = SharedChain(Arc::new(utxos));
+    let utxo = taker_wallet.utxos(0).unwrap().remove(0);
+    let podle = podle_for(&taker_wallet, 0, &utxo, 0).unwrap();
+    let cfg = TakerConfig {
+        pit,
+        makers: 2,
+        bondless_require_zero_fee: false,
+        ..pit_config()
+    };
+    let cj = taker_wallet
+        .next_receive_address(1)
+        .unwrap()
+        .script_pubkey();
+    let change = taker_wallet.next_change_address(0).unwrap().script_pubkey();
+    let coins = vec![(utxo.outpoint, utxo.txout.clone())];
+    let mut taker = Taker::new(cfg.clone(), 0, coins, podle, cj, change).unwrap();
+    let mut client = Together {
+        channel,
+        command: "tx",
+        gate: Arc::new(tokio::sync::Barrier::new(2)),
+    };
+
+    // The makers, driven by hand: each answers what the taker sent it.
+    let driver = {
+        let chain = chain.clone();
+        tokio::spawn(async move {
+            let mut seen = 0;
+            loop {
+                let sent = handle.sent();
+                for line in &sent[seen..] {
+                    let Sent::Private {
+                        to, command, body, ..
+                    } = line
+                    else {
+                        continue;
+                    };
+                    let asked = makers.iter_mut().find(|(who, _)| who.nick() == to);
+                    let Some((identity, maker)) = asked else {
+                        continue;
+                    };
+                    for cmd in parse_plaintext(&format!("!{command} {body}")).unwrap_or_default() {
+                        for out in maker.handle("J5taker", cmd, &chain, unix_now()) {
+                            if let Outgoing::Private { command, body, .. } = out {
+                                handle.deliver_private(identity, "J5taker", &command, &body, "a");
+                            }
+                        }
+                    }
+                }
+                seen = sent.len();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+    };
+    let round = run_taker(
+        &mut taker,
+        &taker_wallet,
+        &mut client,
+        &chain,
+        &cfg,
+        Duration::from_secs(1),
+        Instant::now() + Duration::from_secs(20),
+    );
+    // Sent one at a time, the first waits for the other, which never starts.
+    let tx = tokio::time::timeout(Duration::from_secs(40), round)
+        .await
+        .expect("both are asked for before either has gone")
+        .unwrap();
+    driver.abort();
+    assert_eq!(tx.input.len(), 3);
 }
 
 /// What `scripted_round` found.
