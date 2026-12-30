@@ -70,7 +70,7 @@ use tokio::io::{
 };
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, mpsc, oneshot};
-use tokio::task::JoinHandle;
+use tokio::task::{AbortHandle, JoinHandle};
 use vortex_ng_channel::socks::{BoxedStream, NickConnector, Outbound};
 use vortex_ng_channel::{Channel, ChannelError, Incoming, MAX_UNLINKED, Next, SideSlot, SideTasks};
 use vortex_ng_core::bitcoin::hashes::{Hash, sha256};
@@ -349,8 +349,9 @@ struct Shared {
     writers: Vec<Mutex<Option<mpsc::Sender<String>>>>,
     inbox: mpsc::Sender<(Via, u64, String)>,
     stop: AtomicBool,
-    /// Held while the channel stops ([`Shared::halt`]), and while an unlinked line that waited for a place checks
-    /// that it has not and starts: a line still waiting when the channel stops never starts.
+    /// Held while the channel stops ([`Shared::halt`]), and while something checks that it has not and starts: an
+    /// unlinked line that waited for a place, or a direct connection. What has not started when the channel stops
+    /// never does, and a connection that has is there to be closed.
     starting: Mutex<()>,
     /// Where peers serve, as each directory named them.
     locations: Mutex<Vec<Locations>>,
@@ -360,8 +361,8 @@ struct Shared {
     inbound: Mutex<HashMap<u64, (String, mpsc::Sender<String>)>>,
     /// The places of those connections.
     room: Arc<Room>,
-    /// The tasks of the direct connections.
-    link_tasks: Mutex<Vec<JoinHandle<()>>>,
+    /// The tasks of the direct connections, also of those still being made.
+    link_tasks: Mutex<Vec<AbortHandle>>,
     /// Where we serve, if we do.
     location: Option<String>,
 }
@@ -466,7 +467,8 @@ impl Drop for Place {
 }
 
 impl Shared {
-    /// Mark the channel stopped. Once this returns, no unlinked line still waiting for a place starts.
+    /// Mark the channel stopped. Once this returns, no direct connection starts, nor does an unlinked line that is
+    /// still waiting for a place.
     fn halt(&self) {
         let _starting = self.starting.lock();
         self.stop.store(true, Ordering::SeqCst);
@@ -525,6 +527,14 @@ impl Shared {
         let outbound = self.links.lock().map(|l| l.len()).unwrap_or(MAX_LINKS);
         let inbound = self.inbound.lock().map(|l| l.len()).unwrap_or(MAX_LINKS);
         outbound + inbound
+    }
+
+    /// `task` belongs to a direct connection: it ends when the channel stops.
+    fn link_task(&self, task: AbortHandle) {
+        if let Ok(mut tasks) = self.link_tasks.lock() {
+            tasks.retain(|t| !t.is_finished());
+            tasks.push(task);
+        }
     }
 
     /// Close every direct connection.
@@ -788,11 +798,25 @@ async fn session(
     if let Some(ready) = ready.take() {
         let _ = ready.send(Ok(())).await;
     }
+    // Dropped with this session, also when the channel stops in the middle of it.
+    let (_reading, read) = oneshot::channel::<()>();
     let write_task = tokio::spawn(async move {
-        while let Some(line) = out_rx.recv().await {
-            if writer.write_all(line.as_bytes()).await.is_err() || writer.flush().await.is_err() {
-                break;
+        let write = async {
+            while let Some(line) = out_rx.recv().await {
+                if writer.write_all(line.as_bytes()).await.is_err() || writer.flush().await.is_err()
+                {
+                    break;
+                }
             }
+        };
+        // A directory that takes nothing more must not hold the connection open after that.
+        let cut_off = async {
+            let _ = read.await;
+            tokio::time::sleep(LINK_WRITE).await;
+        };
+        tokio::select! {
+            () = write => {}
+            () = cut_off => {}
         }
     });
     let result = loop {
@@ -1174,7 +1198,12 @@ impl Channel for OnionChannel {
             let shared = Arc::clone(&self.shared);
             let connector = self.outbound.connector();
             let nick = nick.to_string();
-            attempts.push(tokio::spawn(async move {
+            // As for a peer that connects to us ([`accept_peers`]).
+            let _starting = self.shared.starting.lock();
+            if self.shared.stop.load(Ordering::SeqCst) {
+                break;
+            }
+            let attempt = tokio::spawn(async move {
                 let opened = tokio::time::timeout(
                     limit,
                     open_peer(
@@ -1191,7 +1220,9 @@ impl Channel for OnionChannel {
                     Ok(Ok((reader, writer, first))) => Some((nick, reader, writer, first)),
                     _ => None,
                 }
-            }));
+            });
+            self.shared.link_task(attempt.abort_handle());
+            attempts.push(attempt);
         }
         for attempt in attempts {
             let Ok(Some((nick, reader, writer, first))) = attempt.await else {
@@ -1416,6 +1447,8 @@ async fn accept_peers(shared: Arc<Shared>, listener: TcpListener) {
                 continue;
             }
         };
+        // The check and the start are one step, which the channel's stop waits for: it closes what is in `link_tasks`.
+        let _starting = shared.starting.lock();
         if shared.stop.load(Ordering::SeqCst) {
             break;
         }
@@ -1432,10 +1465,7 @@ async fn accept_peers(shared: Arc<Shared>, listener: TcpListener) {
             let _waiting = waiting;
             greet_peer(task_shared, conn, place).await;
         });
-        if let Ok(mut tasks) = shared.link_tasks.lock() {
-            tasks.retain(|t| !t.is_finished());
-            tasks.push(task);
-        }
+        shared.link_task(task.abort_handle());
     }
 }
 
@@ -1511,6 +1541,11 @@ fn start_link(
     first: Option<(u64, String)>,
     place: Option<Place>,
 ) {
+    // A handshake can end while the channel stops. Either that finds this connection and closes it, or there is none.
+    let _starting = shared.starting.lock();
+    if shared.stop.load(Ordering::SeqCst) {
+        return;
+    }
     let (out_tx, mut out_rx) = mpsc::channel::<String>(OUTBOX);
     match &via {
         Via::Peer(nick) => {
@@ -1610,11 +1645,8 @@ fn start_link(
             Via::Directory(_) => {}
         }
     });
-    if let Ok(mut tasks) = shared.link_tasks.lock() {
-        tasks.retain(|t| !t.is_finished());
-        tasks.push(write_task);
-        tasks.push(read_task);
-    }
+    shared.link_task(write_task.abort_handle());
+    shared.link_task(read_task.abort_handle());
 }
 
 #[cfg(test)]
