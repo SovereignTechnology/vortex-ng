@@ -25,6 +25,8 @@ struct State {
     nicks: HashMap<String, mpsc::UnboundedSender<String>>,
     members: HashMap<String, HashSet<String>>,
     received: Vec<(String, String)>,
+    /// Connections whose other end is open.
+    connections: usize,
 }
 
 /// An IRC server on `127.0.0.1:<ephemeral>`.
@@ -104,6 +106,11 @@ impl TestIrc {
             .unwrap_or_default()
     }
 
+    /// Connections that the other end has not closed yet, also after a `QUIT`.
+    pub fn connections(&self) -> usize {
+        self.state.lock().map(|s| s.connections).unwrap_or_default()
+    }
+
     /// Every line received after registration: the nick, the line.
     pub fn received(&self) -> Vec<(String, String)> {
         self.state
@@ -141,6 +148,9 @@ async fn serve<S: AsyncRead + AsyncWrite + Send + 'static>(
             }
         }
     });
+    if let Ok(mut s) = state.lock() {
+        s.connections += 1;
+    }
     let mut nick: Option<String> = None;
     let mut user = false;
     let prefix = |n: &str| format!(":{n}!user@test");
@@ -232,5 +242,10 @@ async fn serve<S: AsyncRead + AsyncWrite + Send + 'static>(
         }
     }
     writer.abort();
+    // The other end closes its side, if it has not done so yet.
+    let _ = tokio::io::copy(&mut reader, &mut tokio::io::sink()).await;
+    if let Ok(mut s) = state.lock() {
+        s.connections -= 1;
+    }
     result
 }
