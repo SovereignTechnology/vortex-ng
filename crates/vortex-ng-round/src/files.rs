@@ -6,7 +6,10 @@ use std::io::{self, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, fchown};
 use std::path::{Path, PathBuf};
 
-use rustix::fs::{Access, OFlags, access};
+use rustix::fs::{Access, CWD, OFlags, RenameFlags, access, renameat_with, syncfs};
+use rustix::io::Errno;
+use rustix::process::geteuid;
+use vortex_ng_core::tx::random_u64;
 
 /// Times [`lock_plain`] opens a file that others keep replacing.
 const LOCK_TRIES: usize = 1000;
@@ -148,7 +151,9 @@ fn directory(path: &Path) -> &Path {
 
 /// Have the disk keep the name of `path`, a file that [`replace`] has written. Its last step can fail, and a crash can
 /// then bring the file back as it was before, though everybody reads the new one until then. Whoever can neither do
-/// this nor write to the directory is told of nothing: another user has put the file there, or nobody can change it.
+/// this nor write to the directory has the file and the whole file system written instead: another user may have put
+/// the file there, and nothing tells whether that user's last step failed. (Linux before 5.17 does not report every
+/// error of that.)
 pub fn settle(path: &Path) -> io::Result<()> {
     let dir = directory(path);
     let done = File::open(dir).and_then(|dir| dir.sync_all());
@@ -159,7 +164,16 @@ pub fn settle(path: &Path) -> io::Result<()> {
                 io::ErrorKind::PermissionDenied | io::ErrorKind::InvalidInput
             ) && access(dir, Access::WRITE_OK).is_err() =>
         {
-            Ok(())
+            // The file the name ends up at. Nobody has to wait for the lock while the disk is busy.
+            let file = lock_plain(path, false)?;
+            file.unlock()?;
+            // A file system that has given up after an error says so here, and not always to the other. One that is
+            // never written to does not know this.
+            match file.sync_all() {
+                Err(e) if e.kind() == io::ErrorKind::InvalidInput => {}
+                done => done?,
+            }
+            Ok(syncfs(&file)?)
         }
         done => done,
     }
@@ -168,32 +182,76 @@ pub fn settle(path: &Path) -> io::Result<()> {
 /// Make `path`, one of the files beside the wallet file `wallet`, unless it is there: empty, and for its owner alone.
 /// What root makes here is given to the user `wallet` belongs to, who could not open it otherwise. That is only ever
 /// the file made here, not one that somebody has put in its place.
+///
+/// Another command may write to `path` as soon as it is there, so nothing is ever taken back from it: what root makes
+/// for another user has a name of its own until it is that user's, and takes `path` only while nothing is there. (If it
+/// is killed in between, that name stays, and may be deleted: an empty file, or a second name of the one at `path`.)
 pub fn make_beside(wallet: &Path, path: &Path) -> io::Result<()> {
-    let made = OpenOptions::new()
+    if std::fs::symlink_metadata(path).is_ok() {
+        return Ok(());
+    }
+    let made = match other_owner(wallet)? {
+        None => new_file(path).map(drop),
+        Some(owner) => {
+            // Not made from `path`'s name, which may be as long as names can be.
+            let own = directory(path).join(format!(".vortex-ng-{:016x}", random_u64()));
+            let file = new_file(&own)?;
+            let made = hand_over(&file, owner).and_then(|()| rename_to_free(&own, path));
+            // Gone already when it was renamed.
+            let _ = std::fs::remove_file(&own);
+            made
+        }
+    };
+    match made {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        made => made,
+    }
+}
+
+/// A new file at `path`, for its owner alone. An error when anything is there.
+fn new_file(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(path);
-    let file = match made {
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
-        made => made?,
-    };
-    hand_over(&file, wallet).inspect_err(|_| {
-        // It would lock that user out of every command.
-        let _ = std::fs::remove_file(path);
-    })
+        .open(path)
 }
 
-/// Give `file`, if root has made it, to the user `wallet` belongs to: the file itself, also when `wallet` is a link.
-fn hand_over(file: &File, wallet: &Path) -> io::Result<()> {
+/// Rename `from` to `to` unless something is there.
+fn rename_to_free(from: &Path, to: &Path) -> io::Result<()> {
+    let renamed = renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE);
+    or_link(renamed, from, to)
+}
+
+/// What `renamed` says, unless the file system cannot rename like that: then `from` gets `to` as a second name, which
+/// takes no place that is not free either.
+fn or_link(renamed: Result<(), Errno>, from: &Path, to: &Path) -> io::Result<()> {
+    match renamed {
+        Err(Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) => std::fs::hard_link(from, to),
+        renamed => Ok(renamed?),
+    }
+}
+
+/// The user and the group of `wallet` (of the file itself, also when that is a link), if this process runs as root and
+/// the file is not root's.
+fn other_owner(wallet: &Path) -> io::Result<Option<(u32, u32)>> {
+    if !geteuid().is_root() {
+        return Ok(None);
+    }
+    match std::fs::metadata(wallet) {
+        Ok(wallet) if wallet.uid() != 0 => Ok(Some((wallet.uid(), wallet.gid()))),
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(None),
+    }
+}
+
+/// Give `file`, which root has made, to `user` and `group`. One that is not root's all the same, as the file system has
+/// it, stays as it is.
+fn hand_over(file: &File, (user, group): (u32, u32)) -> io::Result<()> {
     if file.metadata()?.uid() != 0 {
         return Ok(());
     }
-    match std::fs::metadata(wallet) {
-        Ok(wallet) => fchown(file, Some(wallet.uid()), Some(wallet.gid())),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
-    }
+    fchown(file, Some(user), Some(group))
 }
 
 /// Put a file holding `text` in `path`'s place: written and synced beside it as `<path>.new`, then renamed over
@@ -209,11 +267,7 @@ pub fn replace(path: &Path, text: &str) -> io::Result<()> {
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
         _ => {}
     }
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&fresh)?;
+    let mut file = new_file(&fresh)?;
     let put = keep_owner(&file, path)
         .and_then(|()| file.write_all(text.as_bytes()))
         .and_then(|()| file.sync_all())
@@ -396,6 +450,95 @@ mod tests {
         } else {
             eprintln!("not checked: this needs root");
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_is_made_beside_a_wallet_once_and_is_its_users_from_the_start() {
+        let (dir, elsewhere) = (new_dir("once"), new_dir("wallet"));
+        // The longest name that `replace` can take.
+        let (wallet, path) = (elsewhere.join("w"), dir.join("n".repeat(251)));
+        let nothing_else = || {
+            let names = std::fs::read_dir(&dir).unwrap();
+            names.count() == usize::from(path.exists())
+        };
+        std::fs::write(&wallet, "").unwrap();
+        for given in [false, true] {
+            if given && std::os::unix::fs::chown(&wallet, Some(4_321), Some(4_322)).is_err() {
+                eprintln!("not checked: this needs root");
+                break;
+            }
+            let user = std::fs::metadata(&wallet).unwrap().uid();
+            // Of many commands that make it at once, one does, and what each writes to it stays.
+            for _ in 0..50 {
+                std::thread::scope(|scope| {
+                    for _ in 0..8 {
+                        scope.spawn(|| {
+                            make_beside(&wallet, &path).unwrap();
+                            let mut file =
+                                open_plain(&path, OpenOptions::new().append(true)).unwrap();
+                            file.write_all(b"x").unwrap();
+                        });
+                    }
+                });
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), "xxxxxxxx");
+                assert!(nothing_else());
+                std::fs::remove_file(&path).unwrap();
+            }
+            // Nobody finds it there before it is the user's.
+            std::thread::scope(|scope| {
+                let making = scope.spawn(|| {
+                    for _ in 0..2_000 {
+                        make_beside(&wallet, &path).unwrap();
+                        std::fs::remove_file(&path).unwrap();
+                    }
+                });
+                while !making.is_finished() {
+                    if let Ok(made) = std::fs::metadata(&path) {
+                        assert_eq!(made.uid(), user);
+                    }
+                }
+            });
+            assert!(nothing_else());
+        }
+        // None is made for a wallet whose user cannot be told.
+        if geteuid().is_root() {
+            assert!(make_beside(Path::new("/dev/null/w"), &path).is_err());
+            assert!(!path.exists() && nothing_else());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(elsewhere).unwrap();
+    }
+
+    #[test]
+    fn a_new_file_takes_only_a_free_place() {
+        let dir = new_dir("free");
+        let (from, to, target) = (dir.join("from"), dir.join("to"), dir.join("elsewhere"));
+        // Also where the file system cannot rename like that.
+        for cannot in [None, Some(Errno::INVAL)] {
+            let take = || match cannot {
+                None => rename_to_free(&from, &to),
+                Some(e) => or_link(Err(e), &from, &to),
+            };
+            let taken = || take().unwrap_err().kind() == io::ErrorKind::AlreadyExists;
+            std::fs::write(&from, "new").unwrap();
+            std::fs::write(&to, "coin").unwrap();
+            assert!(taken());
+            assert_eq!(std::fs::read_to_string(&to).unwrap(), "coin");
+            // Nor does it replace a link, or make what one leads to.
+            std::fs::remove_file(&to).unwrap();
+            std::os::unix::fs::symlink(&target, &to).unwrap();
+            assert!(taken());
+            assert!(!target.exists());
+            std::fs::remove_file(&to).unwrap();
+            take().unwrap();
+            assert_eq!(std::fs::read_to_string(&to).unwrap(), "new");
+            std::fs::remove_file(&to).unwrap();
+        }
+        // Any other error stays one.
+        std::fs::write(&from, "new").unwrap();
+        assert!(or_link(Err(Errno::IO), &from, &to).is_err());
+        assert!(!to.exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
