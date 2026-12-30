@@ -38,7 +38,7 @@ impl ChainLookup for FakeChain {
 
 /// A wallet for `pit` (seed passphrase `who`) with one confirmed UTXO of `value` in mixdepth 0, also
 /// registered in `chain`.
-fn funded(pit: Pit, who: &str, value: u64, salt: u8, chain: &mut FakeChain) -> PitWallet {
+fn funded(pit: Pit, who: &str, value: u64, nth: u8, chain: &mut FakeChain) -> PitWallet {
     let mut wallet = PitWallet::new(
         &Seed::from_mnemonic(WORDS, who, Network::Regtest).unwrap(),
         pit,
@@ -50,7 +50,7 @@ fn funded(pit: Pit, who: &str, value: u64, salt: u8, chain: &mut FakeChain) -> P
         lock_time: absolute::LockTime::ZERO,
         input: vec![TxIn {
             previous_output: OutPoint {
-                txid: Txid::from_byte_array([salt; 32]),
+                txid: Txid::from_byte_array([nth; 32]),
                 vout: 0,
             },
             script_sig: ScriptBuf::new(),
@@ -70,7 +70,7 @@ fn funded(pit: Pit, who: &str, value: u64, salt: u8, chain: &mut FakeChain) -> P
             merkle_root: TxMerkleNode::all_zeros(),
             time: genesis.header.time + 600,
             bits: CompactTarget::from_consensus(0x207f_ffff),
-            nonce: u32::from(salt),
+            nonce: u32::from(nth),
         },
         txdata: vec![funding.clone()],
     };
@@ -434,12 +434,12 @@ fn round_with(min_makers: usize, twins: bool) -> Round {
     let mut makers = BTreeMap::new();
     let mut chosen = Vec::new();
     for (i, nick) in ["J5makerA", "J5makerB", MAKER_C].iter().enumerate() {
-        let (who, salt) = if twins && *nick == MAKER_C {
+        let (who, nth) = if twins && *nick == MAKER_C {
             ("J5makerA", 10)
         } else {
             (*nick, 10 + i as u8)
         };
-        let wallet = funded(pit, who, 500_000, salt, &mut chain);
+        let wallet = funded(pit, who, 500_000, nth, &mut chain);
         let maker = Maker::new(MakerConfig::new(vec![offer(pit, i as u64)]), wallet).unwrap();
         makers.insert(nick.to_string(), maker);
         chosen.push((nick.to_string(), offer(pit, i as u64)));
@@ -1509,7 +1509,7 @@ fn a_sweep_that_cannot_pay_its_way_is_refused() {
 
 /// A wallet for `pit` (seed passphrase `who`) with one confirmed coin per value in `values`, all in mixdepth 0
 /// and registered in `chain`.
-fn funded_coins(pit: Pit, who: &str, values: &[u64], salt: u8, chain: &mut FakeChain) -> PitWallet {
+fn funded_coins(pit: Pit, who: &str, values: &[u64], nth: u8, chain: &mut FakeChain) -> PitWallet {
     let mut wallet = PitWallet::new(
         &Seed::from_mnemonic(WORDS, who, Network::Regtest).unwrap(),
         pit,
@@ -1524,7 +1524,7 @@ fn funded_coins(pit: Pit, who: &str, values: &[u64], salt: u8, chain: &mut FakeC
         lock_time: absolute::LockTime::ZERO,
         input: vec![TxIn {
             previous_output: OutPoint {
-                txid: Txid::from_byte_array([salt; 32]),
+                txid: Txid::from_byte_array([nth; 32]),
                 vout: 0,
             },
             script_sig: ScriptBuf::new(),
@@ -1548,7 +1548,7 @@ fn funded_coins(pit: Pit, who: &str, values: &[u64], salt: u8, chain: &mut FakeC
             merkle_root: TxMerkleNode::all_zeros(),
             time: genesis.header.time + 600,
             bits: CompactTarget::from_consensus(0x207f_ffff),
-            nonce: u32::from(salt),
+            nonce: u32::from(nth),
         },
         txdata: vec![funding.clone()],
     };
