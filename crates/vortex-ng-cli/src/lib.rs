@@ -40,6 +40,7 @@ Usage:
                                 [--bip39-passphrase | --bip39-passphrase-file <file>] [--birthday <height>]
   vortex-ng wallet info         --wallet <file>
   vortex-ng wallet addresses    --wallet <file> [--pit sw0|tr0|wsh0] [--mixdepth 0-4] [--count <n>] [--change]
+                                [--new]
   vortex-ng wallet bond-address --wallet <file> --locktime <YYYY-MM>
   vortex-ng orderbook --network <network> where [--pit sw0|tr0|wsh0] [--wait <seconds>]
                       [node]
@@ -161,7 +162,8 @@ node's from `--rpc-password-file`). A node that goes away between rounds (a rest
 a day; one that goes away during a round can end it, and the mix with it.
 
 Commands on one wallet share <wallet>.claims: a coin held by a maker's round, a coinjoin or a pool is never put
-into another, and no address is handed out twice, so `maker` and `pool` can run on one wallet at once.
+into another, and no address is handed out twice, so `maker` and `pool` can run on one wallet at once. Keep its
+lines with your backup, all but the `coin` ones: the words cannot tell which addresses were handed out.
 
 node: --rpc-url http://<host>:<port> with --rpc-cookie-file <file>, or with --rpc-user <name>
 [--rpc-password-file <file>]. A Bitcoin Core compatible node on the wallet's network, asked over plain HTTP only.
@@ -172,12 +174,12 @@ macaroon must be in a file only you can read (mode 600): one that may sign can s
 wallet. Bake it by `uri:` permission, as the README shows, not with `signer:generate`.
 
 Channel closes: close a channel with one of the wallet's addresses as the delivery address (`vortex-ng wallet
-addresses` lists them; LND `closechannel --delivery_addr`, CLN `close <id> <timeout> <address>`). `coins` then
-marks what the close paid, and `coinjoin --from-closes` spends those coins and no others, so they are not
-merged with coins that have another history. Only the transaction that created a coin is read: a force close
-that the node sweeps into its own wallet, and the coin sent on from there, look like an ordinary payment and
-are not recognised here. The recognition is evidence, not proof, and a mutual close of a taproot channel is
-not recognised.
+addresses --new` shows one that nobody has; LND `closechannel --delivery_addr`, CLN `close <id> <timeout>
+<address>`). `coins` then marks what the close paid, and `coinjoin --from-closes` spends those coins and no
+others, so they are not merged with coins that have another history. Only the transaction that created a coin
+is read: a force close that the node sweeps into its own wallet, and the coin sent on from there, look like an
+ordinary payment and are not recognised here. The recognition is evidence, not proof, and a mutual close of a
+taproot channel is not recognised.
 
 A channel inside the round: `coinjoin --amount <capacity> --open-channel <node key>[@host:port]` with the lnd
 options makes the taker's own CoinJoin output the funding output of a channel from that LND node to the peer,

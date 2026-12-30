@@ -31,6 +31,20 @@ pub use bdk_wallet;
 
 /// Mixdepths per pit.
 pub const MIXDEPTHS: u32 = 5;
+/// How many addresses past the last one that was paid a wallet looks for coins, on each chain: as many as Bitcoin
+/// Core. Those between may have been handed out all the same: somebody who starts rounds with a maker and finishes
+/// none makes it hand out one after the other. `<wallet>.claims` knows them, but a wallet restored from its words
+/// comes without it.
+const LOOKAHEAD: u32 = 1_000;
+
+/// The change chain of a mixdepth (`internal`), or its receive chain.
+fn keychain(internal: bool) -> KeychainKind {
+    if internal {
+        KeychainKind::Internal
+    } else {
+        KeychainKind::External
+    }
+}
 
 /// Why a wallet operation failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -148,6 +162,7 @@ impl PitWallet {
                 let (external, internal) = seed.descriptors(pit, m);
                 Wallet::create(external, internal)
                     .network(seed.network)
+                    .lookahead(LOOKAHEAD)
                     .create_wallet_no_persist()
                     .map_err(|e| WalletError::Descriptor(e.to_string()))
             })
@@ -181,12 +196,10 @@ impl PitWallet {
     /// The address at `index` on mixdepth `m`'s external (`internal = false`) or internal chain, without
     /// revealing it.
     pub fn peek_address(&self, m: u32, internal: bool, index: u32) -> Result<Address, WalletError> {
-        let keychain = if internal {
-            KeychainKind::Internal
-        } else {
-            KeychainKind::External
-        };
-        Ok(self.mixdepth(m)?.peek_address(keychain, index).address)
+        Ok(self
+            .mixdepth(m)?
+            .peek_address(keychain(internal), index)
+            .address)
     }
 
     /// A fresh receive address on mixdepth `m`.
@@ -212,12 +225,9 @@ impl PitWallet {
         m: u32,
         internal: bool,
     ) -> Result<(u32, Address), WalletError> {
-        let keychain = if internal {
-            KeychainKind::Internal
-        } else {
-            KeychainKind::External
-        };
-        let info = self.mixdepth_mut(m)?.reveal_next_address(keychain);
+        let info = self
+            .mixdepth_mut(m)?
+            .reveal_next_address(keychain(internal));
         Ok((info.index, info.address))
     }
 
@@ -229,15 +239,15 @@ impl PitWallet {
         internal: bool,
         index: u32,
     ) -> Result<(), WalletError> {
-        let keychain = if internal {
-            KeychainKind::Internal
-        } else {
-            KeychainKind::External
-        };
         self.mixdepth_mut(m)?
-            .reveal_addresses_to(keychain, index)
+            .reveal_addresses_to(keychain(internal), index)
             .for_each(drop);
         Ok(())
+    }
+
+    /// The highest index of the chain that is issued here, or that a sync has found paid.
+    pub fn last_index(&self, m: u32, internal: bool) -> Result<Option<u32>, WalletError> {
+        Ok(self.mixdepth(m)?.derivation_index(keychain(internal)))
     }
 
     /// Mixdepth `m`'s unspent outputs.
@@ -394,10 +404,8 @@ mod tests {
         assert!(!format!("{:?}", seed(Network::Regtest)).contains("prv"));
     }
 
-    #[test]
-    fn applying_a_block_credits_the_mixdepth() {
-        let mut w = PitWallet::new(&seed(Network::Regtest), Pit::Tr0).unwrap();
-        let addr = w.next_receive_address(2).unwrap();
+    /// A first block that pays `address` 150,000 sat.
+    fn paying(address: &Address) -> Block {
         let tx = Transaction {
             version: Version::TWO,
             lock_time: absolute::LockTime::ZERO,
@@ -412,11 +420,11 @@ mod tests {
             }],
             output: vec![TxOut {
                 value: Amount::from_sat(150_000),
-                script_pubkey: addr.script_pubkey(),
+                script_pubkey: address.script_pubkey(),
             }],
         };
         let genesis = genesis_block(Network::Regtest);
-        let block = Block {
+        Block {
             header: Header {
                 version: BlockVersion::TWO,
                 prev_blockhash: genesis.block_hash(),
@@ -426,7 +434,27 @@ mod tests {
                 nonce: 0,
             },
             txdata: vec![tx],
-        };
+        }
+    }
+
+    #[test]
+    fn a_coin_behind_addresses_that_were_never_paid_is_found() {
+        // Restored from its words, it knows nothing of what was handed out.
+        for (index, found) in [(999, true), (1_000, false)] {
+            let mut w = PitWallet::new(&seed(Network::Regtest), Pit::Sw0).unwrap();
+            let far = w.peek_address(3, true, index).unwrap();
+            w.apply_block(&paying(&far), 1).unwrap();
+            let balance = w.confirmed_balance(3).unwrap().to_sat();
+            assert_eq!(balance, if found { 150_000 } else { 0 }, "{index}");
+            assert_eq!(w.last_index(3, true), Ok(found.then_some(index)));
+            assert_eq!(w.last_index(3, false), Ok(None));
+        }
+    }
+
+    #[test]
+    fn applying_a_block_credits_the_mixdepth() {
+        let mut w = PitWallet::new(&seed(Network::Regtest), Pit::Tr0).unwrap();
+        let block = paying(&w.next_receive_address(2).unwrap());
         w.apply_block(&block, 1).unwrap();
         assert_eq!(w.synced_height(), 1);
         assert_eq!(w.confirmed_balance(2).unwrap(), Amount::from_sat(150_000));

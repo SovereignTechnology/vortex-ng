@@ -11,18 +11,19 @@
 //!   given to a round that failed, or whose transaction is not confirmed yet, looks unused, and the next round
 //!   would get it again: two transactions paying one script, which links them for good, and makers that saw a
 //!   failed round could pick out the taker's outputs in the retry. Every wallet opened from the file starts
-//!   past what is recorded here, whichever command handed it out;
+//!   past what is recorded here, whichever command handed it out. An address that was only shown counts too: whoever
+//!   runs the wallet may have given it to somebody who will pay it. And so does one that was found paid: a wallet that
+//!   is restored from its words has no such file, and its next address to show would be a used one;
 //! - `ring <pit> <mixdepth> receive|change <index>`: the key at that index has signed in the recovery round of a
 //!   joinstr pool, for good. It signs in no other.
 //!
-//! Every read and write happens under an exclusive lock on the file, so commands in different processes see
-//! each other's claims at once. The file is replaced whole, never cut and written again: a write that fails (a
-//! full disk, say) or a crash leaves every claim that was there. Expired coin claims are dropped whenever it is
-//! rewritten. A line that is not a claim is an error: read as empty, the file would let a coin into two rounds
-//! and an address into two transactions. Indices and outpoints only: nothing here could spend.
+//! Every write happens under an exclusive lock on the file, and every read under one that readers share, so commands
+//! in different processes see each other's claims at once. The file is replaced whole, never cut and written again: a
+//! write that fails (a full disk, say) or a crash leaves every claim that was there. Expired coin claims are dropped
+//! whenever it is rewritten. A line that is not a claim is an error: read as empty, the file would let a coin into
+//! two rounds and an address into two transactions. Indices and outpoints only: nothing here could spend.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::fs::OpenOptions;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -35,14 +36,21 @@ use vortex_ng_maker::WalletClaims;
 use vortex_ng_nostr::client::unix_now;
 use vortex_ng_wallet::{MIXDEPTHS, PitWallet};
 
+use crate::files::beside;
+
 /// A claims file this large is not one this program wrote.
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
+/// The most addresses of a chain that one listing hands out. Those that nobody pays count towards the ones a wallet
+/// looks past for its coins when it is restored from its words.
+const MOST_SHOWN: u32 = 100;
 /// BIP32's first hardened index: the chains here are unhardened.
 const MAX_INDEX: u32 = (1 << 31) - 1;
 
 /// One process's view of the claims file of a wallet.
 pub struct Claims {
     path: PathBuf,
+    /// The wallet file it lies beside.
+    wallet: PathBuf,
     /// This process's token: which coin claims are its own.
     holder: String,
 }
@@ -154,13 +162,11 @@ impl State {
 }
 
 impl Claims {
-    /// The claims file of the wallet file `wallet`. Nothing is created until a claim is made, so a command
-    /// that only reads (`balance`, `coins`) works from a directory it cannot write to.
+    /// The claims file of the wallet file `wallet`. Nothing is created until there is something to write down.
     pub fn open(wallet: &Path) -> Result<Claims, String> {
-        let mut path = wallet.as_os_str().to_owned();
-        path.push(".claims");
         let claims = Claims {
-            path: PathBuf::from(path),
+            path: beside(wallet, ".claims")?,
+            wallet: wallet.to_owned(),
             holder: random_bytes::<8>().to_lower_hex_string(),
         };
         // A file that is not a claims file is an error now, not at the first claim.
@@ -195,6 +201,7 @@ impl Claims {
                 if !create {
                     return Ok(change(&mut State::default(), unix_now()).0);
                 }
+                crate::files::make_beside(&self.wallet, &self.path).map_err(|e| shown(&e))?;
             }
             Err(e) => return Err(shown(&e)),
             // A symbolic link is not followed: it is not a file this program wrote.
@@ -202,15 +209,7 @@ impl Claims {
             Ok(_) => {}
         }
         // Held until this returns: the lock goes with the file, also when another has taken its name.
-        let mut file = crate::files::lock_plain(
-            &self.path,
-            OpenOptions::new()
-                .read(true)
-                .write(create)
-                .create(create)
-                .truncate(false),
-        )
-        .map_err(|e| shown(&e))?;
+        let mut file = crate::files::lock_plain(&self.path, create).map_err(|e| shown(&e))?;
         if file.metadata().map_err(|e| shown(&e))?.len() > MAX_BYTES {
             return Err(shown(&"too large to be a claims file"));
         }
@@ -413,6 +412,83 @@ impl Claims {
         })
     }
 
+    /// Take down as handed out what a sync of `wallet` has found paid. When all of it is known already the file is only
+    /// read, so whoever may not write to it is told of nothing.
+    pub fn learn(&self, wallet: &PitWallet) -> Result<(), String> {
+        let mut paid = Vec::new();
+        for (mixdepth, internal) in (0..MIXDEPTHS).flat_map(|m| [(m, false), (m, true)]) {
+            let last = wallet.last_index(mixdepth, internal);
+            if let Some(index) = last.map_err(|e| e.to_string())? {
+                let chain: Chain = (wallet.pit().prefix().to_string(), mixdepth, internal);
+                paid.push((chain, index));
+            }
+        }
+        let known = self.with_lock(false, |state, _| {
+            let knows = |(chain, index): &(Chain, u32)| state.issued.get(chain) >= Some(index);
+            (paid.iter().all(knows), false)
+        })?;
+        if known {
+            return Ok(());
+        }
+        self.with_lock(true, |state, _| {
+            for (chain, index) in paid {
+                let highest = state.issued.entry(chain).or_insert(index);
+                *highest = (*highest).max(index);
+            }
+            ((), true)
+        })
+    }
+
+    /// Take down `count` addresses of a chain (its mixdepth, and whether it is the change chain) as handed out,
+    /// before they are shown: the first ones there are, or with `new` the first that nobody has. No more than
+    /// [`MOST_SHOWN`] of them may be new. Returns the index of the first of them, and the lowest that was not handed
+    /// out before.
+    pub fn show(
+        &self,
+        pit: Pit,
+        (mixdepth, internal): (u32, bool),
+        count: u32,
+        new: bool,
+    ) -> Result<(u32, u32), String> {
+        let key: Chain = (pit.prefix().to_string(), mixdepth, internal);
+        // What to return, and the index to take down, if any of them is new.
+        let wanted = |state: &State| {
+            let unused = state.issued.get(&key).map_or(0, |highest| highest + 1);
+            let first = if new { unused } else { 0 };
+            let end = first.saturating_add(count);
+            if end > MAX_INDEX + 1 {
+                return Err("this chain has no more addresses".to_string());
+            }
+            let fresh = end.saturating_sub(unused);
+            if fresh > MOST_SHOWN {
+                return Err(format!(
+                    "{fresh} of them would be new, and {MOST_SHOWN} is the most at a time"
+                ));
+            }
+            Ok(((first, unused), (fresh > 0).then(|| end - 1)))
+        };
+        // Whoever may not write to the file can still see those that are in it.
+        let (mut shown, last) = self.with_lock(false, |state, _| (wanted(state), false))??;
+        if last.is_some() {
+            let (now, written) = self.with_lock(true, |state, _| match wanted(state) {
+                Ok((shown, last)) => {
+                    if let Some(last) = last {
+                        state.issued.insert(key.clone(), last);
+                    }
+                    (Ok((shown, last.is_some())), last.is_some())
+                }
+                Err(why) => (Err(why), false),
+            })??;
+            if written {
+                return Ok(now);
+            }
+            shown = now;
+        }
+        // Another command took them all down. Its last step may have failed: the disk may not have the file for good.
+        crate::files::settle(&self.path).map_err(|e| format!("{}: {e}", self.path.display()))?;
+        Ok(shown)
+    }
+
     /// The next address of `mixdepth`'s receiving or change chain that no command has handed out, written
     /// down on disk before it is returned.
     pub fn fresh_address(
@@ -473,7 +549,7 @@ impl WalletClaims for Claims {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     use vortex_ng_core::bitcoin::Network;
     use vortex_ng_core::bitcoin::Txid;
@@ -773,6 +849,118 @@ mod tests {
         assert_eq!(next(0, false).unwrap().0, last + 1);
         assert_eq!(next(0, true).unwrap().0, 0);
         assert_eq!(next(1, false).unwrap().0, 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_address_that_was_shown_goes_into_no_round() {
+        let (dir, wallet) = wallet_in_new_dir("shown");
+        let claims = Claims::open(&wallet).unwrap();
+        let show = |count, new| claims.show(Pit::Sw0, (0, false), count, new);
+        let mut other = fresh_wallet();
+        let mut round = || {
+            let another = Claims::open(&wallet).unwrap();
+            another.fresh_address(&mut other, 0, false).unwrap()
+        };
+        let reference = fresh_wallet();
+        let at = |index| reference.peek_address(0, false, index).unwrap();
+        assert_eq!(show(3, false), Ok((0, 0)));
+        assert_eq!(round(), at(3));
+        // Shown again, they take nothing more. New ones start past the round's.
+        assert_eq!(show(3, false), Ok((0, 4)));
+        assert_eq!(show(2, true), Ok((4, 4)));
+        assert_eq!(round(), at(6));
+        assert_eq!(claims.show(Pit::Sw0, (0, true), 1, true), Ok((0, 0)));
+
+        // Not too many new ones at once, and any number of those that were handed out before.
+        for (count, new) in [(108, false), (101, true)] {
+            assert!(show(count, new).is_err());
+        }
+        assert_eq!(show(107, false), Ok((0, 7)));
+        assert_eq!(show(100, true), Ok((107, 107)));
+        assert_eq!(show(207, false), Ok((0, 207)));
+
+        let last = format!("address sw0 0 receive {MAX_INDEX}\n");
+        std::fs::write(dir.join("wallet.json.claims"), last).unwrap();
+        assert_eq!(show(5, false), Ok((0, MAX_INDEX + 1)));
+        assert!(show(1, true).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_address_is_shown_again_only_when_the_disk_has_it() {
+        let (dir, wallet) = wallet_in_new_dir("settled");
+        let claims = Claims::open(&wallet).unwrap();
+        let mode = |mode| std::fs::Permissions::from_mode(mode);
+        claims.show(Pit::Sw0, (0, false), 3, false).unwrap();
+        // A directory that takes files and cannot be opened: the last step of writing one fails, each time.
+        std::fs::set_permissions(&dir, mode(0o300)).unwrap();
+        if std::fs::read_dir(&dir).is_err() {
+            assert!(claims.show(Pit::Sw0, (0, false), 5, false).is_err());
+            assert!(claims.show(Pit::Sw0, (0, false), 5, false).is_err());
+        } else {
+            eprintln!("not checked: root opens every directory");
+        }
+        // Whoever may not write there sees what was taken down.
+        std::fs::set_permissions(&dir, mode(0o100)).unwrap();
+        assert!(claims.show(Pit::Sw0, (0, false), 3, false).is_ok());
+        std::fs::set_permissions(&dir, mode(0o700)).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_address_that_was_found_paid_is_not_shown_as_a_new_one() {
+        let (dir, wallet) = wallet_in_new_dir("paid");
+        let file = dir.join("wallet.json.claims");
+        // A wallet restored from its words, after a sync.
+        let claims = Claims::open(&wallet).unwrap();
+        let mut synced = fresh_wallet();
+        claims.learn(&synced).unwrap();
+        assert!(!file.exists(), "nothing was paid");
+        synced.reveal_through(2, true, 7).unwrap();
+        claims.learn(&synced).unwrap();
+        let show = |chain| claims.show(Pit::Sw0, chain, 1, true);
+        assert_eq!(show((2, true)), Ok((8, 8)));
+        assert_eq!(show((2, false)), Ok((0, 0)));
+        // What was handed out after the last one that was paid stays taken down, and nothing is written again: not even
+        // where that is not allowed.
+        let before = std::fs::metadata(&file).unwrap().ino();
+        let read_only = |yes| {
+            let mode = if yes { 0o400 } else { 0o600 };
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        read_only(true);
+        claims.learn(&synced).unwrap();
+        let again = claims.show(Pit::Sw0, (2, true), 9, false);
+        assert_eq!(again, Ok((0, 9)));
+        assert_eq!(std::fs::metadata(&file).unwrap().ino(), before);
+        read_only(false);
+        assert_eq!(show((2, true)), Ok((9, 9)));
+        // One further on is taken down, and a lower one of another chain beside it.
+        synced.reveal_through(2, true, 20).unwrap();
+        synced.reveal_through(0, false, 1).unwrap();
+        claims.learn(&synced).unwrap();
+        assert_eq!(show((2, true)), Ok((21, 21)));
+        assert_eq!(show((0, false)), Ok((2, 2)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_first_claims_file_belongs_to_the_wallets_user() {
+        let (dir, wallet) = wallet_in_new_dir("first");
+        let file = dir.join("wallet.json.claims");
+        std::fs::write(&wallet, "").unwrap();
+        // Only root can give a file away, and only root's commands need this.
+        if std::os::unix::fs::chown(&wallet, Some(4_321), Some(4_322)).is_err() {
+            eprintln!("not checked: this needs root");
+            return;
+        }
+        let claims = Claims::open(&wallet).unwrap();
+        for _ in 0..2 {
+            claims.show(Pit::Sw0, (0, false), 1, true).unwrap();
+            let made = std::fs::metadata(&file).unwrap();
+            assert_eq!((made.uid(), made.gid()), (4_321, 4_322));
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

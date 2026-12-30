@@ -116,6 +116,19 @@ debug = "line-tables-only"
 [profile.dev.package.argon2]
 opt-level = 3
 
+# So does deriving the addresses that a wallet looks for coins at, whenever it is opened.
+[profile.dev.package.secp256k1-sys]
+opt-level = 3
+
+[profile.dev.package.bitcoin_hashes]
+opt-level = 3
+
+[profile.dev.package.bitcoin]
+opt-level = 3
+
+[profile.dev.package.miniscript]
+opt-level = 3
+
 [profile.test]
 debug = "line-tables-only"
 

@@ -7,16 +7,15 @@
 //! - `bond <txid>:<vout> <until>`: leave out whichever nick shows this fidelity bond until `until` (a maker
 //!   takes a new nick when it restarts; its bond stays).
 //!
-//! Every read and write happens under an exclusive lock on the file, as for `<wallet>.claims`; expired lines are
-//! dropped whenever the file is rewritten. It is rewritten as a new file put in its place, so an interruption
-//! leaves the makers it held, which nothing else remembers. The lock covers the file, not a round: of two rounds
-//! that run at once, each may use a maker the other is using.
+//! Every write happens under an exclusive lock on the file, and every read under one that readers share, as for
+//! `<wallet>.claims`; expired lines are dropped whenever the file is rewritten. It is rewritten as a new file put in
+//! its place, so an interruption leaves the makers it held, which nothing else remembers. The lock covers the file,
+//! not a round: of two rounds that run at once, each may use a maker the other is using.
 //!
 //! A symbolic link is refused, and a line that is not one of the above is an error: read as empty, the file would
 //! let a mix go back to a maker it already used. Nicks and outpoints only: nothing here could spend.
 
 use std::collections::HashSet;
-use std::fs::OpenOptions;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -24,6 +23,8 @@ use std::str::FromStr;
 use vortex_ng_core::bitcoin::OutPoint;
 use vortex_ng_node::{Avoid, UsedMaker};
 use vortex_ng_nostr::client::unix_now;
+
+use crate::files::beside;
 
 /// How long a maker stays left out after a round it took part in.
 pub const AVOID_FOR_SECS: u64 = 7 * 24 * 3600;
@@ -35,6 +36,8 @@ const MAX_NICK: usize = 64;
 /// The avoid file of one wallet.
 pub struct AvoidLog {
     path: PathBuf,
+    /// The wallet file it lies beside.
+    wallet: PathBuf,
 }
 
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -111,10 +114,9 @@ impl State {
 impl AvoidLog {
     /// The avoid file of the wallet file `wallet`. Nothing is created until a round is recorded.
     pub fn open(wallet: &Path) -> Result<AvoidLog, String> {
-        let mut path = wallet.as_os_str().to_owned();
-        path.push(".avoid");
         let log = AvoidLog {
-            path: PathBuf::from(path),
+            path: beside(wallet, ".avoid")?,
+            wallet: wallet.to_owned(),
         };
         // A file that is not an avoid file is an error now, not after a round.
         log.with_lock(false, |_, _| ((), false))?;
@@ -134,21 +136,14 @@ impl AvoidLog {
                 if !create {
                     return Ok(change(&mut State::default(), unix_now()).0);
                 }
+                crate::files::make_beside(&self.wallet, &self.path).map_err(|e| shown(&e))?;
             }
             Err(e) => return Err(shown(&e)),
             // A symbolic link is not followed: it is not a file this program wrote.
             Ok(meta) if !meta.is_file() => return Err(shown(&"not a file")),
             Ok(_) => {}
         }
-        let mut file = crate::files::lock_plain(
-            &self.path,
-            OpenOptions::new()
-                .read(true)
-                .write(create)
-                .create(create)
-                .truncate(false),
-        )
-        .map_err(|e| shown(&e))?;
+        let mut file = crate::files::lock_plain(&self.path, create).map_err(|e| shown(&e))?;
         if file.metadata().map_err(|e| shown(&e))?.len() > MAX_BYTES {
             return Err(shown(&"too large to be an avoid file"));
         }

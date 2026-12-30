@@ -22,7 +22,7 @@ vortex-ng-maker = { workspace = true }
 vortex-ng-taker = { workspace = true }
 vortex-ng-node = { workspace = true }
 tokio = { workspace = true }
-rustix = { workspace = true }
+rustix = { workspace = true, features = ["process"] }
 
 [dev-dependencies]
 serde_json = { workspace = true }

@@ -90,6 +90,7 @@ vortex-ng wallet restore      --wallet <file> --network <network> [--mnemonic-fi
                               [--bip39-passphrase | --bip39-passphrase-file <file>] [--birthday <height>]
 vortex-ng wallet info         --wallet <file>
 vortex-ng wallet addresses    --wallet <file> [--pit sw0|tr0|wsh0] [--mixdepth 0-4] [--count <n>] [--change]
+                              [--new]
 vortex-ng wallet bond-address --wallet <file> --locktime <YYYY-MM>
 vortex-ng orderbook --network <network> where [--pit sw0|tr0|wsh0] [--wait <seconds>] [node]
 vortex-ng maker     --wallet <file> where node (--fee-rel <fraction> | --fee-abs <sats>)
@@ -247,6 +248,20 @@ and for LND, because its name would go to the system's DNS: give the local end o
   read (`--password-file`, `--mnemonic-file`). They are never taken from the command line or the environment.
 - Networks: `regtest`, `signet`, `testnet4`, `testnet`. Mainnet wallets are refused in this pre-release.
 - The words restore in joinmarket-ng too: same derivation paths (see `vortex-ng-wallet`).
+- Keep the lines of `<wallet>.claims` with your backup, all but the `coin` ones
+  (`grep -v '^coin ' <wallet>.claims`; a new wallet has none yet), and copy them again after rounds, listings
+  and addresses that `vortexd` gave out. The words bring the coins back, up to 1,000 addresses past the last one
+  that was paid on each chain. But they cannot tell which addresses were handed out, nor which coins may not go
+  into another pool (below). Without the newest of these lines a restored wallet hands some addresses out
+  again, and `wallet addresses` takes used ones for new until `balance` has found those that were paid. Run it
+  with each `--pit` that was used, and again until the total stays the same: a payment that came late can move
+  the search past coins of earlier blocks. Addresses that were handed out, or only shown, and never paid count
+  towards the 1,000. If a coin is missing after a restore, list 100 more addresses of its chain (`wallet
+  addresses --new --count 100`, with its `--pit`, `--mixdepth` and `--change`) and run `balance` for that pit
+  again. Repeat until it is there: each listing moves the search 100 further.
+- `<wallet>.claims` is not encrypted, and its `coin` lines name coins of your last rounds: leave those out of
+  copies. It has to belong to the user that the wallet file belongs to, and it lies beside that file, also when
+  `--wallet` names a link to it.
 - `maker` runs until stopped. Every `--upkeep` seconds (30 by default) it brings the wallet up to the chain's
   tip and sizes its one offer to what the wallet can put into a round; it renews its announcement before it
   expires and withdraws it when there is too little to offer. Coins the node already shows as spent are
@@ -265,8 +280,8 @@ and for LND, because its name would go to the system's DNS: give the local end o
   do, whatever route the `!fill` took, and joinmarket-clientserver's on IRC) cannot be filled at all. Off by
   default for that reason.
 - **Channel closes.** Close a channel with one of the wallet's addresses as the delivery address (LND
-  `closechannel --delivery_addr`, Core Lightning `close <id> <timeout> <address>`; `wallet addresses` lists
-  them). `coins` then marks what the close paid, `coins --closes-only` shows only those, and
+  `closechannel --delivery_addr`, Core Lightning `close <id> <timeout> <address>`; `wallet addresses --new` shows
+  one that nobody has). `coins` then marks what the close paid, `coins --closes-only` shows only those, and
   `coinjoin --from-closes` spends only those. Recognition reads the one transaction that created each coin
   (BOLT 3's shapes), so it needs no node's help. It is evidence, not proof, and it sees only what a close or
   a sweep pays this wallet *directly*: a force close that the node sweeps into its own wallet, and the coin
@@ -346,7 +361,11 @@ and for LND, because its name would go to the system's DNS: give the local end o
     ```
 - No command hands out an address twice: each is written to `<wallet>.claims` (the highest index per pit,
   mixdepth and chain) before it leaves the process, and every command starts past them, so a failed or
-  unconfirmed round's addresses do not come back in the next one, whichever command or process asks.
+  unconfirmed round's addresses do not come back in the next one, whichever command or process asks. What
+  `wallet addresses` shows counts as handed out too: no round uses it any more. It marks the addresses that
+  were handed out before, and `--new` shows one that was not (with `--count <n>` that many, 100 new ones at
+  most at a time). It goes by this file and does not look at the chain. An address that an older version
+  showed is not in it until it is listed once more.
 - By default `coinjoin` needs every maker it asked for. With `--min-makers <n>` it leaves out a maker that fails
   or does not answer within 60 seconds and goes on with at least `n`, up to the moment the transaction goes out;
   after that every maker in it has to sign. Fewer makers is a smaller anonymity set, and another maker in the
@@ -452,10 +471,8 @@ vortexd --socket <path> --wallet <file> where node lnd
   600, its directory must be yours and closed to everyone else (mode 700), and the program that asks must run as the
   same user as the daemon.
 - The wallet's password is asked for at the start, or read from `--password-file`. The wallet file itself is only read.
-  Name it by its own name, not by a symbolic link, here and in every other command on it: what they share goes by that
-  name. If a link was used until now, first stop those commands, and move what they keep beside the link (`.claims`,
-  `.podle`, `.commitments`, `.avoid`) beside the file. Its directory must be writable: the daemon and its rounds keep
-  `<wallet>.intents/`, `.claims`, `.podle`, `.avoid` and `.funding-<txid>.hex` beside it.
+  Name it by its own name: the daemon does not start with a symbolic link to it. Its directory must be writable: the
+  daemon and its rounds keep `<wallet>.intents/`, `.claims`, `.podle`, `.avoid` and `.funding-<txid>.hex` beside it.
 - Coins that another command on the same wallet holds are left alone. A channel's round that cannot do without them
   fails before anything is sent; a mix waits for them, until its deadline. The other commands leave alone what `vortexd`
   holds in turn: every coin that a transaction of an open request spends, and the one coin that a mix goes on with.
@@ -476,7 +493,7 @@ vortexd --socket <path> --wallet <file> where node lnd
   theirs. A mix whose round fails ends there, its coins where the round before left them.
 - **An address** to close a channel to is one of mixdepth 0, never given twice, and no more than 20 new ones are handed
   out in any 24 hours. A mix of that mixdepth sweeps what was paid there too. A wallet restored from its words alone
-  looks 25 addresses past the last one that was paid, so ask for no more than you use, and keep `<wallet>.claims` with
+  looks 1,000 addresses past the last one that was paid, so ask for no more than you use, and keep `<wallet>.claims` with
   the words: it says how far to look. If it was lost, or an older one was put back, start `vortexd` before you run any
   other command on the wallet, and wait until it says `listening on`. By then it has counted the addresses in it that
   were given out, and holds the coins that its open requests need: it does not start if it cannot. Before that, a `coinjoin` could pay to one of those

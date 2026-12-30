@@ -48,14 +48,14 @@ pub struct Session {
 impl Session {
     /// Check the options in `args` and open the wallet, asking for its password on the terminal unless
     /// `--password-file` names a file that holds it. The node's password must come from a file: nobody is there to
-    /// type it when the node has restarted. And the wallet must be named by its own name: what a program keeps beside
-    /// it goes by that name, so a link would hide it from whoever uses the other one.
+    /// type it when the node has restarted. And the wallet must be named by its own name: what a program like
+    /// `vortexd` keeps beside it goes by that name, so a link would hide it from one started with the other.
     pub fn open(args: Args) -> Result<Session, Failure> {
         args.required("rpc-url").map_err(Failure::Usage)?;
         let path = args.required("wallet").map_err(Failure::Usage)?;
         if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_symlink()) {
             return Err(Failure::Failed(format!(
-                "{path} is a symbolic link: name the wallet file itself, here and in every other command on it"
+                "{path} is a symbolic link: name the wallet file itself"
             )));
         }
         if args.get("rpc-user").is_some() && args.get("rpc-password-file").is_none() {
